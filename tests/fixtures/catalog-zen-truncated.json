@@ -1,0 +1,63 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "zen-test-sonnet",
+      "object": "model",
+      "created": 1797265238,
+      "owned_by": "opencode",
+      "name": "Zen Test Sonnet (truncated fixture)",
+      "type": "chat",
+      "cost": {
+        "text": {
+          "input": { "price": 3, "cache": { "read": 0.3, "write": 3.75 } },
+          "output": { "price": 15 }
+        },
+        "multipliers": [
+          { "when": { "batch": { "equals": true } }, "factor": { "text": 0.5 } }
+        ]
+      }
+    },
+    {
+      "id": "zen-test-tier",
+      "object": "model",
+      "created": 1797265238,
+      "owned_by": "opencode",
+      "name": "Zen Test Tier (truncated fixture)",
+      "canonical_id": "zen-test-tier-canonical",
+      "type": "chat",
+      "cost": {
+        "text": {
+          "input": {
+            "price": 2,
+            "cache": { "read": 0.2 },
+            "overrides": [
+              { "when": { "context": { "gt": 200000 } }, "price": 4, "cache": { "read": 1 } }
+            ]
+          },
+          "output": {
+            "price": 10,
+            "overrides": [
+              { "when": { "context": { "gt": 200000 } }, "price": 12 }
+            ]
+          }
+        },
+        "audio": { "input": { "price": 4 } }
+      }
+    },
+    {
+      "id": "zen-test-free",
+      "object": "model",
+      "created": 1797265238,
+      "owned_by": "opencode",
+      "name": "Zen Test Free (truncated fixture)",
+      "type": "chat",
+      "cost": {
+        "text": {
+          "input": { "price": 0, "cache": { "read": 0, "write": 0 } },
+          "output": { "price": 0 }
+        }
+      }
+    }
+  ]
+}

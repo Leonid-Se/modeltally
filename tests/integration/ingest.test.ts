@@ -113,6 +113,12 @@ describe("malformed source JSON becomes a norm error, never a zero price", () =>
         sidecar.store.countUnpricedRevisions(tx),
       );
       assert.equal(unpriced, 1);
+      const byProvider = sidecar.database.transaction((tx) =>
+        sidecar.store.countUnpricedByProvider(tx),
+      );
+      assert.deepEqual(byProvider, [
+        { providerId: "", reason: "unknown_token_semantics", count: 1 },
+      ]);
     } finally {
       sidecar.database.close();
     }

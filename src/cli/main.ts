@@ -20,9 +20,11 @@ import { readOpencodeGoAccessToken } from "../adapters/usage/credential-token.js
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
+import { policyForProvider } from "../core/policy.js";
 import {
   computedModelShares,
   countExcludedFromQuota,
+  exactScaledToUsdMicrosRounded,
   factQuotaShareScaled,
   reconcileWindows,
   totalComputedShare,
@@ -346,18 +348,26 @@ async function main(): Promise<void> {
       if (hasFlag(args, "dry-run")) {
         progress("dry-run: catalog fetch and pricing skipped");
       } else {
+      // Refresh every source that is missing or stale (Go + Zen +
+      // models.dev for BYOK), best-effort per source.
       const snapshotsBefore = opened.database.transaction((tx) =>
-        opened.store.listSnapshots(tx).filter((s) => s.sourceKind === "go"),
+        opened.store.listSnapshots(tx),
       );
-      const latestGo = snapshotsBefore[snapshotsBefore.length - 1];
-      if (latestGo === undefined || isSnapshotStale(latestGo, Date.now(), 24 * 3600_000)) {
+      for (const sourceKind of ["go", "zen", "modelsdev"] as const) {
+        const latest = snapshotsBefore
+          .filter((s) => s.sourceKind === sourceKind)
+          .at(-1);
+        if (latest !== undefined && !isSnapshotStale(latest, Date.now(), 24 * 3600_000)) {
+          continue;
+        }
         try {
           const snapshot = await fetchCatalogSnapshot({
-            sourceKind: "go", fetchedAtMs: Date.now(),
+            sourceKind, fetchedAtMs: Date.now(),
           });
           opened.database.transaction((tx) => opened.store.saveSnapshot(tx, snapshot));
+          progress(`catalog ${sourceKind} fetched (${snapshot.models.length} models)`);
         } catch (err) {
-          progress(`catalog fetch failed (continuing with existing snapshots): ${err instanceof Error ? err.message : String(err)}`);
+          progress(`catalog ${sourceKind} fetch failed (continuing): ${err instanceof Error ? err.message : String(err)}`);
         }
       }
       progress("price");
@@ -384,6 +394,7 @@ async function main(): Promise<void> {
         plans: opened.store.listPlans(tx),
         pricedRows: opened.store.countCostRows(tx, "priced"),
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+        unpricedByProvider: opened.store.countUnpricedByProvider(tx),
       }));
       // Latest plan version effective now across all stored plans.
       let version: Plan["versions"][number] | undefined;
@@ -449,6 +460,7 @@ async function main(): Promise<void> {
       const paces: ReturnType<typeof windowPace>[] = [];
       let monthlyShares: ReturnType<typeof computedModelShares> = [];
       let monthlyTotal = 0n;
+      let monthlyInterval = { startMs: 0, endMs: Number.MAX_SAFE_INTEGER };
       const monthlyBasisCounts: Record<string, number> = {};
       let monthlyExcludedFromQuota = 0;
       for (const spec of specs) {
@@ -477,6 +489,7 @@ async function main(): Promise<void> {
         if (spec.key === "monthly") {
           monthlyShares = shares;
           monthlyTotal = monthlyShareTotal;
+          monthlyInterval = interval;
           monthlyExcludedFromQuota = countExcludedFromQuota(windowFacts, data.snapshots, tier);
           for (const f of windowFacts) {
             monthlyBasisCounts[f.pricingBasis] = (monthlyBasisCounts[f.pricingBasis] ?? 0) + 1;
@@ -505,7 +518,7 @@ async function main(): Promise<void> {
             residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now }),
           ]
         : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
-      if (provider !== undefined) {
+      if (provider !== undefined && !hasFlag(args, "dry-run")) {
         opened.database.transaction((tx) =>
           opened.store.saveResidualObservation(tx, {
             id: createUlid(now, randomBytes(10)),
@@ -530,6 +543,31 @@ async function main(): Promise<void> {
       }
       const topShares = monthlyShares.slice(0, 5);
       const topTotal = totalComputedShare(topShares);
+      // List-USD spend by provider (all priced facts in the monthly
+      // window): Go quota shares above are derived from the same
+      // native costs; Zen/BYOK spend is visible here in balance USD.
+      const listByProvider = new Map<
+        string,
+        { scaled: bigint; facts: number; freeFacts: number }
+      >();
+      for (const f of data.facts) {
+        if (f.timestampMs < monthlyInterval.startMs || f.timestampMs >= monthlyInterval.endMs) continue;
+        if (f.providerId === undefined) continue; // zero-usage rows: no spend to show
+        const entry = listByProvider.get(f.providerId) ?? { scaled: 0n, facts: 0, freeFacts: 0 };
+        entry.scaled += f.exactScaledUsd;
+        entry.facts++;
+        if (f.exactScaledUsd === 0n) entry.freeFacts++;
+        listByProvider.set(f.providerId, entry);
+      }
+      const listUsdByProvider = [...listByProvider.entries()]
+        .sort((a, b) => (a[1].scaled === b[1].scaled ? 0 : a[1].scaled > b[1].scaled ? -1 : 1))
+        .map(([providerId, v]) => ({
+          providerId,
+          pricedFacts: v.facts,
+          freePricedFacts: v.freeFacts,
+          reasoningPolicyStatus: policyForProvider(providerId).reasoningStatus,
+          usdMicrosRounded: exactScaledToUsdMicrosRounded(v.scaled).toString(),
+        }));
       print({
         tier,
         basis,
@@ -538,12 +576,14 @@ async function main(): Promise<void> {
         windows: windowRows,
         computedMonthlyPercentScaled: monthlyTotal,
         topModelShares: topShares,
+        listUsdByProvider,
         otherModelsPercentScaled: monthlyTotal - topTotal,
         modelCount: monthlyShares.length,
         ...(hasFlag(args, "verbose") ? { modelShares: monthlyShares } : {}),
         pricingSummary: {
           pricedRows: data.pricedRows,
           unpricedRevisions: data.unpricedRevisions,
+          unpricedByProvider: data.unpricedByProvider,
           catalogStale: data.snapshots.some((s) => isSnapshotStale(s, now, 24 * 3600_000)),
           monthlyBasisCounts,
           excludedFromQuotaFacts: monthlyExcludedFromQuota,

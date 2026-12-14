@@ -28,6 +28,7 @@ import type {
   SidecarStorePort,
   SourceSessionRow,
   StoredRevision,
+  UnpricedByProviderRow,
 } from "../../core/ports.js";
 import type {
   SidecarDatabase,
@@ -344,6 +345,36 @@ export class SqliteSidecar implements SidecarStorePort {
       [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
     );
     return Number(row?.["c"] ?? 0);
+  }
+
+  countUnpricedByProvider(tx: StorageTransaction): UnpricedByProviderRow[] {
+    const rows = this.all(
+      tx,
+      `SELECT COALESCE(r.provider_id, '') AS provider_id,
+              COALESCE((
+                SELECT c.unknown_reason FROM msg_cost c
+                WHERE c.revision_id = r.revision_id AND c.status = 'unknown'
+                ORDER BY c.rowid DESC LIMIT 1), 'no_cost_row') AS reason,
+              COUNT(*) AS n
+       FROM src_message_revision r
+       WHERE NOT EXISTS (
+         SELECT 1 FROM src_message_revision newer
+         WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
+           AND (newer.created_at > r.created_at
+                OR (newer.created_at = r.created_at AND newer.rowid > r.rowid)))
+         AND NOT EXISTS (
+           SELECT 1 FROM msg_cost p
+           WHERE p.revision_id = r.revision_id AND p.status = 'priced'
+             AND p.algo_version = ? AND p.norm_version = ?)
+       GROUP BY provider_id, reason
+       ORDER BY n DESC`,
+      [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+    );
+    return rows.map((r) => ({
+      providerId: String(r["provider_id"] ?? ""),
+      reason: String(r["reason"] ?? "no_cost_row"),
+      count: Number(r["n"] ?? 0),
+    }));
   }
 
   countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number {

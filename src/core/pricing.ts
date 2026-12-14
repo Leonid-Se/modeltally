@@ -141,7 +141,13 @@ export function priceMessage(input: {
 }): PriceResult {
   const positive = input.counts.filter((c) => c.count > 0n);
   if (positive.length === 0) {
-    const snapshot = snapshotInEffectAt(input.snapshots, input.timestampMs);
+    // Zero-usage provenance respects the same source pinning.
+    const ownSource = sourceKindForProvider(input.providerId);
+    const pool =
+      input.options.sourceMode === "fallback_latest"
+        ? input.snapshots
+        : input.snapshots.filter((s) => s.sourceKind === ownSource);
+    const snapshot = snapshotInEffectAt(pool, input.timestampMs);
     return {
       status: "priced",
       snapshotId: snapshot?.id as EntityId,

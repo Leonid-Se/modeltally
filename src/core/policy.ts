@@ -25,12 +25,17 @@ export const DEFAULT_POLICY: ProviderPricingPolicy = {
   providerId: "*",
   sourceKind: "modelsdev",
   normVersion: "go-tokens-v1",
-  reasoningUsesOutputRate: false,
-  reasoningStatus: "unconfirmed",
+  // Major BYOK providers (Anthropic/OpenAI/Google) bill reasoning /
+  // thinking tokens as output tokens. Assumed globally for
+  // models.dev-sourced providers, not per-provider confirmed: the
+  // assumption is labelled here and quota share never applies (no
+  // denominators outside Go), so list-USD impact is bounded.
+  reasoningUsesOutputRate: true,
+  reasoningStatus: "assumed",
   contextTierDefinition: "input+cache_read+cache_write",
   peakAppliesToListUsd: false,
   peakAppliesToAllowance: "unconfirmed",
-  status: "unconfirmed",
+  status: "assumed",
 };
 
 const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {

@@ -154,6 +154,14 @@ export interface PricingStorePort {
   countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number;
   /** Revisions with no priced cost row (the honest "unknown" count). */
   countUnpricedRevisions(tx: StorageTransaction): number;
+  /** Unpriced latest-revisions broken down by provider and reason. */
+  countUnpricedByProvider(tx: StorageTransaction): UnpricedByProviderRow[];
+}
+
+export interface UnpricedByProviderRow {
+  readonly providerId: string;
+  readonly reason: string;
+  readonly count: number;
 }
 
 export interface CatalogStorePort {
