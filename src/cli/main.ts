@@ -368,6 +368,8 @@ async function main(): Promise<void> {
       return;
     }
 
+    const syncCatalogFailed: string[] = [];
+
     if (command === "sync") {
       if (sourceDbPath === undefined) fail("sync: source database not found (see doctor)");
       const progress = (msg: string) => process.stderr.write(`${JSON.stringify({ sync: msg })}\n`);
@@ -403,6 +405,7 @@ async function main(): Promise<void> {
           opened.database.transaction((tx) => opened.store.saveSnapshot(tx, snapshot));
           progress(`catalog ${sourceKind} fetched (${snapshot.models.length} models)`);
         } catch (err) {
+          syncCatalogFailed.push(sourceKind);
           progress(`catalog ${sourceKind} fetch failed (continuing): ${err instanceof Error ? err.message : String(err)}`);
         }
       }
@@ -640,6 +643,22 @@ async function main(): Promise<void> {
           provisionalWindows,
           toleranceVerdict,
         },
+        catalogStatus: {
+          stale: [
+            ...new Set(
+              data.snapshots
+                .filter((s) => isSnapshotStale(s, now, staleMs))
+                .map((s) => s.sourceKind),
+            ),
+          ],
+          missing: (["go", "zen", "modelsdev"] as const).filter(
+            (k) => !data.snapshots.some((s) => s.sourceKind === k),
+          ),
+          failed: syncCatalogFailed,
+        },
+        ...(Object.keys(CATALOG_PROVIDER_ALIASES).length > 0
+          ? { providerAliasesApplied: { ...CATALOG_PROVIDER_ALIASES } }
+          : {}),
         basis,
         coverage,
         tightestWindowKey: tightest?.spec.key ?? null,
@@ -677,6 +696,9 @@ async function main(): Promise<void> {
     if (command === "backup") {
       const out = flag(args, "out");
       if (out === undefined) fail("backup: --out <path.db> is required");
+      if (existsSync(out as string)) {
+        fail(`backup: refusing to overwrite existing file: ${out}`);
+      }
       opened.store.backupTo(out as string);
       print({ backup: out });
       return;
