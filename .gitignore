@@ -1,0 +1,35 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Local databases and derived caches (rebuildable, never committed)
+*.db
+*.db-wal
+*.db-shm
+.data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Local session data and exports
+opencode.db
+opencode.db-wal
+opencode.db-shm
+exports/
+sessions/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+auth.json
+*token*
+*secret*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
