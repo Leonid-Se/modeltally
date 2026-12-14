@@ -14,8 +14,10 @@ Status: design foundation. No runtime code yet.
 ## Principles
 
 - OpenCode's own database is a read-only source. ModelTally keeps a
-  separate, disposable SQLite sidecar built from it; the sidecar can
-  always be rebuilt.
+  separate SQLite sidecar built from it. Derived data can be rebuilt
+  from the source; historical snapshots, manual outcomes and residual
+  observations are backed up and exported instead of being assumed
+  disposable.
 - Money is not one thing. Subscription price per month, Go allowance
   units, list prices per token and balance dollars are stored
   separately and never silently converted into each other.
@@ -39,6 +41,21 @@ Status: design foundation. No runtime code yet.
   pricing engine, plan/window/residual model, decision journal.
 - Adapters: OpenCode database reader, catalog fetchers, CLI.
   A plugin-facing adapter may come later for model switching.
+
+## Language and compatibility
+
+- TypeScript for all product code: one language for the core, CLI
+  and the future OpenCode plugin, so the plugin can import the core
+  in-process instead of calling an external interpreter.
+- Node 26 is pinned for development and CI (`engines`, `.nvmrc`).
+  `node:sqlite` options (read-only, timeouts) are verified on
+  Windows and Linux before coding against them.
+- SQLite access sits behind a storage port; the domain never
+  depends on a specific driver.
+- Only OpenCode V2 APIs and schemas are supported; the reader
+  fails explicitly on unknown schemas instead of returning zeroes.
+- Python is welcome for ad-hoc analysis outside the product, but
+  is not part of the shipped runtime.
 
 ## License
 
