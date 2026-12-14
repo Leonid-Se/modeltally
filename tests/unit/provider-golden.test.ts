@@ -170,11 +170,16 @@ describe("BYOK golden providers (models.dev)", () => {
     assert.ok(resolveCatalogModel(snap, "google", "gemini-test"));
   });
 
-  test("policy: BYOK reasoning assumed at output rate, source modelsdev", () => {
-    const policy = policyForProvider("anthropic");
-    assert.equal(policy.sourceKind, "modelsdev");
-    assert.equal(policy.reasoningUsesOutputRate, true);
-    assert.equal(policy.reasoningStatus, "assumed");
+  test("policy: BYOK reasoning at output rate, confirmed by provider docs", () => {
+    for (const providerId of ["anthropic", "openai", "google"]) {
+      const policy = policyForProvider(providerId);
+      assert.equal(policy.sourceKind, "modelsdev");
+      assert.equal(policy.reasoningUsesOutputRate, true);
+      assert.equal(policy.reasoningStatus, "confirmed");
+    }
+    // Unlisted BYOK providers remain an explicitly labelled assumption.
+    assert.equal(policyForProvider("some-other-provider").reasoningStatus, "assumed");
+    assert.equal(policyForProvider("opencode").reasoningStatus, "assumed");
   });
 
   test("anthropic BYOK pricing incl. reasoning and cache kinds", () => {

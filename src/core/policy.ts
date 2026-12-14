@@ -38,7 +38,29 @@ export const DEFAULT_POLICY: ProviderPricingPolicy = {
   status: "assumed",
 };
 
+const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId"> = {
+  // Official provider documentation: reasoning/thinking tokens are
+  // billed as output tokens at the model's output rate — Anthropic
+  // (platform.claude.com/docs/en/build-with-claude/thinking: "the
+  // tokens Claude spends reasoning are billed as output tokens"),
+  // OpenAI (developers.openai.com/api/docs/guides/reasoning:
+  // reasoning tokens "are billed as output tokens"; included in
+  // usage.output_tokens), Google (ai.google.dev/gemini-api/docs/pricing:
+  // "Output price (including thinking tokens)").
+  sourceKind: "modelsdev",
+  normVersion: "go-tokens-v1",
+  reasoningUsesOutputRate: true,
+  reasoningStatus: "confirmed",
+  contextTierDefinition: "input+cache_read+cache_write",
+  peakAppliesToListUsd: false,
+  peakAppliesToAllowance: "unconfirmed",
+  status: "assumed",
+};
+
 const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
+  anthropic: { ...BYOK_REASONING_CONFIRMED, providerId: "anthropic" },
+  openai: { ...BYOK_REASONING_CONFIRMED, providerId: "openai" },
+  google: { ...BYOK_REASONING_CONFIRMED, providerId: "google" },
   "opencode-go": {
     providerId: "opencode-go",
     sourceKind: "go",
