@@ -17,12 +17,21 @@ jobs:
           cache: npm
       - name: Install locked deps
         run: npm ci
-      - name: Install latest OpenCode CLI (official install channel)
+      - name: Install latest OpenCode 2 CLI (GitHub release asset)
+        # The opencode.ai/install script and npm ship only the v1
+        # train (no session_v2 schema); the V2 schema the reader gates
+        # on ships in GitHub v2.x releases (owner's v2.5.1 channel).
         run: |
-          curl -fsSL https://opencode.ai/install | bash
+          TAG=$(curl -fsSL https://api.github.com/repos/anomalyco/opencode/releases/latest | grep '"tag_name"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "latest release: $TAG"
+          mkdir -p /tmp/oc-bin "$HOME/.opencode/bin"
+          curl -fsSL -o /tmp/oc-pkg.tar.gz "https://github.com/anomalyco/opencode/releases/download/$TAG/opencode-linux-x64.tar.gz"
+          tar -xzf /tmp/oc-pkg.tar.gz -C /tmp/oc-bin
+          BIN=$(find /tmp/oc-bin -type f -name opencode | head -n 1)
+          cp "$BIN" "$HOME/.opencode/bin/opencode"
+          chmod +x "$HOME/.opencode/bin/opencode"
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.opencode/bin:$PATH"
-          opencode --version
+          "$HOME/.opencode/bin/opencode" --version
       - name: Initialize OpenCode database (first session creates V2 storage)
         run: |
           export PATH="$HOME/.opencode/bin:$PATH"
