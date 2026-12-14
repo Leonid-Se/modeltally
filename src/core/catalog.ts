@@ -1,0 +1,164 @@
+// Versioned catalog snapshots: identity/alias resolution, diff and
+// staleness. Snapshots are immutable facts fetched at a moment in time;
+// pricing always references the snapshot in effect at message time.
+
+import type { EntityId } from "../domain/identity.js";
+import type { ListUsdMicrosPerMillionTokens } from "../domain/money.js";
+import type { TokenKind, TokenUnit } from "../domain/tokens.js";
+
+export type CatalogSourceKind = "go" | "zen" | "modelsdev";
+
+export interface RateEntry {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  /** List price per million tokens in the catalog's native money (USD micros). */
+  readonly usdMicrosPerMillionTokens: ListUsdMicrosPerMillionTokens;
+  /** Tier applies when context tokens exceed this threshold (0 = base rate). */
+  readonly tierMinContextTokens: number;
+}
+
+export interface TimeMultiplierRule {
+  /** Factor scaled by 10,000 (2.0 -> 20000). */
+  readonly factorScaled: number;
+  /** UTC weekday numbers, 0 = Sunday .. 6 = Saturday. */
+  readonly utcDays: readonly number[];
+  /** UTC "HH:MM" half-open windows. */
+  readonly utcWindows: ReadonlyArray<{ readonly start: string; readonly end: string }>;
+}
+
+export interface CatalogModel {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly canonicalId?: string;
+  readonly aliases: readonly string[];
+  readonly rates: readonly RateEntry[];
+  /** Go: monthly allowance denominator in USD micros per plan tier, if published. */
+  readonly goMonthlyUsageUsdMicros?: Readonly<Record<string, bigint>>;
+  readonly timeMultipliers: readonly TimeMultiplierRule[];
+  readonly privacy?: {
+    readonly training?: boolean;
+    readonly zdr?: boolean;
+    readonly limitedRegions?: boolean;
+  };
+}
+
+export interface CatalogSnapshot {
+  readonly id: EntityId;
+  readonly sourceKind: CatalogSourceKind;
+  readonly sourceUrl: string;
+  /** First time this exact content was fetched (snapshot-in-effect key). */
+  readonly fetchedAtMs: number;
+  /** Last time this content was seen again (staleness key); defaults to fetchedAtMs. */
+  readonly lastSeenAtMs?: number;
+  readonly contentHash: string;
+  readonly models: readonly CatalogModel[];
+}
+
+/**
+ * URL safe to record/store/export: strips query, fragment and
+ * userinfo so secrets embedded in user-configured URLs never leak
+ * into snapshots, error messages or exports.
+ */
+export function sanitizeRecordedUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.search = "";
+    parsed.hash = "";
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.href;
+  } catch {
+    return url.split(/[?#]/)[0] ?? url;
+  }
+}
+
+export function modelKey(providerId: string, modelId: string): string {
+  return `${providerId}\u0000${modelId}`;
+}
+
+/** Resolves a model id or alias to the catalog model within a snapshot. */
+export function resolveCatalogModel(
+  snapshot: CatalogSnapshot,
+  providerId: string,
+  modelIdOrAlias: string,
+): CatalogModel | undefined {
+  let byAlias: CatalogModel | undefined;
+  for (const model of snapshot.models) {
+    if (model.providerId !== providerId) continue;
+    if (model.modelId === modelIdOrAlias) return model;
+    if (model.canonicalId === modelIdOrAlias || model.aliases.includes(modelIdOrAlias)) {
+      byAlias ??= model;
+    }
+  }
+  return byAlias;
+}
+
+/** The last snapshot fetched no later than `atMs`, if any. */
+export function snapshotInEffectAt(
+  snapshots: readonly CatalogSnapshot[],
+  atMs: number,
+): CatalogSnapshot | undefined {
+  let best: CatalogSnapshot | undefined;
+  for (const snapshot of snapshots) {
+    if (
+      snapshot.fetchedAtMs <= atMs &&
+      (best === undefined || snapshot.fetchedAtMs > best.fetchedAtMs)
+    ) {
+      best = snapshot;
+    }
+  }
+  return best;
+}
+
+export interface CatalogDiff {
+  readonly added: readonly string[];
+  readonly removed: readonly string[];
+  readonly changed: readonly string[];
+}
+
+function ratesSignature(model: CatalogModel): string {
+  const rates = [...model.rates]
+    .sort((a, b) => a.kind.localeCompare(b.kind) || a.tierMinContextTokens - b.tierMinContextTokens)
+    .map((r) => `${r.kind}:${r.unit}:${r.usdMicrosPerMillionTokens}:${r.tierMinContextTokens}`)
+    .join(";");
+  const monthly = model.goMonthlyUsageUsdMicros
+    ? Object.entries(model.goMonthlyUsageUsdMicros)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => `${k}=${v}`)
+        .join(",")
+    : "";
+  return `${rates}|${monthly}|${JSON.stringify(model.timeMultipliers)}`;
+}
+
+/** Model-level diff between two snapshots of the same source. */
+export function diffSnapshots(
+  before: CatalogSnapshot,
+  after: CatalogSnapshot,
+): CatalogDiff {
+  const beforeMap = new Map(before.models.map((m) => [modelKey(m.providerId, m.modelId), m]));
+  const afterMap = new Map(after.models.map((m) => [modelKey(m.providerId, m.modelId), m]));
+  const added: string[] = [];
+  const removed: string[] = [];
+  const changed: string[] = [];
+  for (const [key, model] of afterMap) {
+    const prev = beforeMap.get(key);
+    if (prev === undefined) added.push(key);
+    else if (ratesSignature(prev) !== ratesSignature(model)) changed.push(key);
+  }
+  for (const key of beforeMap.keys()) {
+    if (!afterMap.has(key)) removed.push(key);
+  }
+  added.sort();
+  removed.sort();
+  changed.sort();
+  return { added, removed, changed };
+}
+
+/** A snapshot is stale once its age exceeds `maxAgeMs` at `nowMs`. */
+export function isSnapshotStale(
+  snapshot: CatalogSnapshot,
+  nowMs: number,
+  maxAgeMs: number,
+): boolean {
+  return nowMs - (snapshot.lastSeenAtMs ?? snapshot.fetchedAtMs) > maxAgeMs;
+}

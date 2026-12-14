@@ -1,0 +1,325 @@
+// Ingest use-case: append-only raw revisions from the read-only
+// source, chunked by rowid cursor, each chunk + cursor in one sidecar
+// transaction (a crash mid-chunk rolls both back). Tail recheck
+// re-reads the last window of rowids for in-place updates. A changed
+// source fingerprint forces a full resync (dedupe by raw hash keeps it
+// idempotent). Dry-run computes the plan without writing.
+
+import { createHash } from "node:crypto";
+import type { DeviceId } from "../domain/identity.js";
+import type { SidecarDatabase } from "../storage/port.js";
+import {
+  GO_TOKEN_NORM_VERSION,
+  TokenNormError,
+  normalizeGoTokens,
+} from "./token-shape-go.js";
+import type {
+  IngestStorePort,
+  MessageRevisionInput,
+  SourceFingerprint,
+  SourceMessageRow,
+  SourceReaderPort,
+} from "./ports.js";
+
+export interface IngestOptions {
+  readonly chunkSize?: number;
+  readonly tailRecheck?: number;
+  readonly dryRun?: boolean;
+  /** Force a full resync pass (periodic audit backstop for clock-skewed updates). */
+  readonly fullResync?: boolean;
+  /** Page size for the updated-since tail pass (default 1000). */
+  readonly updatedBatchSize?: number;
+}
+
+export interface IngestReport {
+  readonly dryRun: boolean;
+  readonly fingerprintChanged: boolean;
+  readonly messagesRead: number;
+  readonly revisionsInserted: number;
+  readonly revisionsUnchanged: number;
+  readonly sessionsUpserted: number;
+  readonly normErrors: number;
+  readonly cursorRowid: number;
+  readonly fingerprint: SourceFingerprint;
+}
+
+interface ParsedRow {
+  readonly row: SourceMessageRow;
+  readonly revision: Omit<MessageRevisionInput, "deviceId">;
+  readonly normOk: boolean;
+}
+
+function parseRow(row: SourceMessageRow): ParsedRow {
+  let data: Record<string, unknown> = {};
+  let jsonMalformed = false;
+  try {
+    const parsed: unknown = JSON.parse(row.dataJson);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    } else {
+      jsonMalformed = true;
+    }
+  } catch {
+    jsonMalformed = true;
+  }
+  const model = (data["model"] ?? {}) as Record<string, unknown>;
+  const providerId = typeof model["providerID"] === "string" ? model["providerID"] : undefined;
+  const modelId = typeof model["id"] === "string" ? model["id"] : undefined;
+  const variant = typeof model["variant"] === "string" ? model["variant"] : undefined;
+  const costRaw = data["cost"];
+  const storedCostText =
+    typeof costRaw === "number" && Number.isFinite(costRaw) ? String(costRaw) : undefined;
+
+  let tokenCounts: MessageRevisionInput["tokenCounts"] = [];
+  // Malformed JSON is a norm error (never a silent zero-priced row).
+  let normStatus: "ok" | "error" = jsonMalformed ? "error" : "ok";
+  try {
+    const rawTokens = data["tokens"];
+    if (rawTokens !== undefined && rawTokens !== null) {
+      tokenCounts = normalizeGoTokens(rawTokens).map((t) => ({
+        kind: t.kind,
+        unit: t.unit,
+        count: t.count,
+      }));
+    }
+  } catch (err) {
+    if (err instanceof TokenNormError) {
+      normStatus = "error";
+    } else {
+      throw err;
+    }
+  }
+  const rawHash = createHash("sha256").update(row.dataJson).digest("hex");
+  return {
+    row,
+    normOk: normStatus === "ok",
+    revision: {
+      messageId: row.id,
+      srcRowid: row.rowid,
+      sessionId: row.sessionId,
+      sourceType: row.type,
+      seq: row.seq,
+      timeCreatedMs: row.timeCreatedMs,
+      timeUpdatedMs: row.timeUpdatedMs,
+      ...(providerId !== undefined ? { providerId } : {}),
+      ...(modelId !== undefined ? { modelId } : {}),
+      ...(variant !== undefined ? { variant } : {}),
+      ...(storedCostText !== undefined ? { storedCostText } : {}),
+      rawDataJson: row.dataJson,
+      rawHash,
+      normVersion: GO_TOKEN_NORM_VERSION,
+      normStatus,
+      tokenCounts,
+    },
+  };
+}
+
+interface StoredIngestMeta {
+  readonly fingerprint: SourceFingerprint;
+  readonly updatedWatermarkMs: number;
+}
+
+function parseStoredMeta(json: string): StoredIngestMeta | undefined {
+  try {
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    if (typeof parsed["schemaHash"] === "string") {
+      // Legacy format: bare fingerprint, no watermark yet.
+      return { fingerprint: parsed as unknown as SourceFingerprint, updatedWatermarkMs: 0 };
+    }
+    const fp = parsed["fingerprint"] as Record<string, unknown> | undefined;
+    if (fp !== undefined && typeof fp["schemaHash"] === "string") {
+      return {
+        fingerprint: fp as unknown as SourceFingerprint,
+        updatedWatermarkMs: typeof parsed["updatedWatermarkMs"] === "number"
+          ? parsed["updatedWatermarkMs"]
+          : 0,
+      };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Identity vs change: schema/file identity changes force a full
+ * resync; WAL hash, file size and counters are change signals only
+ * and must NOT reset the rowid cursor on a live database.
+ */
+function sourceIdentityChanged(
+  stored: SourceFingerprint,
+  current: SourceFingerprint,
+): boolean {
+  return (
+    stored.schemaHash !== current.schemaHash ||
+    stored.userVersion !== current.userVersion ||
+    stored.headerSchemaCookie !== current.headerSchemaCookie ||
+    stored.fileInode !== current.fileInode
+  );
+}
+
+export function runIngest(input: {
+  readonly reader: SourceReaderPort;
+  readonly database: SidecarDatabase;
+  readonly store: IngestStorePort;
+  readonly deviceId: DeviceId;
+  readonly options?: IngestOptions;
+}): IngestReport {
+  const chunkSize = input.options?.chunkSize ?? 500;
+  const tailRecheck = input.options?.tailRecheck ?? 300;
+  const dryRun = input.options?.dryRun ?? false;
+
+  return input.reader.withSnapshot((reader) => {
+    const fingerprint = reader.fingerprint();
+
+    let cursor = 0;
+    let fingerprintChanged = false;
+    let watermark = 0;
+    const state = input.database.transaction((tx) =>
+      input.store.getIngestState(tx, input.deviceId),
+    );
+    if (state !== undefined) {
+      cursor = state.cursorRowid;
+      const meta = parseStoredMeta(state.fingerprintJson);
+      if (meta !== undefined) {
+        fingerprintChanged = sourceIdentityChanged(meta.fingerprint, fingerprint);
+        watermark = fingerprintChanged ? 0 : meta.updatedWatermarkMs;
+      }
+    }
+    if (fingerprintChanged) {
+      cursor = 0; // identity changed: full resync (raws dedupe by hash)
+    }
+    if (input.options?.fullResync === true) {
+      fingerprintChanged = true;
+      cursor = 0;
+      watermark = 0;
+    }
+    // VACUUM-style rowid renumbering can shrink max(rowid) below the
+    // stored cursor at unchanged identity -> treat as identity change.
+    if (!fingerprintChanged && cursor > 0 && reader.maxRowid() < cursor) {
+      fingerprintChanged = true;
+      cursor = 0;
+      watermark = 0;
+    }
+    // Watermark BEFORE this run: the updated-since tail must start
+    // from the previous watermark, not the one advanced by new rows
+    // read in this run (otherwise older in-place updates are missed).
+    const watermarkBefore = watermark;
+
+    let messagesRead = 0;
+    let revisionsInserted = 0;
+    let revisionsUnchanged = 0;
+    let sessionsUpserted = 0;
+    const normErrorMessages = new Set<string>();
+    const sessionCache = new Set<string>();
+    const plannedHashKeys = new Set<string>();
+
+    const applyRows = (rows: SourceMessageRow[], newCursor: number): void => {
+      const parsed = rows.map(parseRow);
+      for (const p of parsed) {
+        if (!p.normOk) normErrorMessages.add(p.row.id);
+        if (p.row.timeUpdatedMs > watermark) watermark = p.row.timeUpdatedMs;
+      }
+      if (dryRun) {
+        // Plan only: count inserts against a read of the store, and
+        // dedupe rows seen twice within this run (cursor + tail).
+        const existing = input.database.transaction((tx) =>
+          parsed.map((p) => input.store.latestRawHash(tx, input.deviceId, p.revision.messageId)),
+        );
+        parsed.forEach((p, i) => {
+          const key = `${p.revision.messageId}\u0000${p.revision.rawHash}`;
+          if (existing[i] === p.revision.rawHash || plannedHashKeys.has(key)) {
+            revisionsUnchanged++;
+          } else {
+            revisionsInserted++;
+            plannedHashKeys.add(key);
+          }
+        });
+        return;
+      }
+      input.database.transaction((tx) => {
+        for (const p of parsed) {
+          const inserted = input.store.insertRevision(tx, {
+            ...p.revision,
+            deviceId: input.deviceId,
+          });
+          if (inserted) revisionsInserted++;
+          else revisionsUnchanged++;
+        }
+        for (const p of parsed) {
+          if (!sessionCache.has(p.row.sessionId)) {
+            sessionCache.add(p.row.sessionId);
+            const session = reader.readSession(p.row.sessionId);
+            if (session !== undefined) {
+              input.store.upsertSession(tx, input.deviceId, session);
+              sessionsUpserted++;
+            }
+          }
+        }
+        input.store.setIngestState(tx, input.deviceId, {
+          cursorRowid: newCursor,
+          fingerprintJson: JSON.stringify({ fingerprint, updatedWatermarkMs: watermark }),
+        });
+      });
+    };
+
+    // Main cursor pass, chunk by chunk.
+    let after = cursor;
+    for (;;) {
+      const rows = reader.readMessages(after, chunkSize);
+      if (rows.length === 0) break;
+      messagesRead += rows.length;
+      const lastRowid = rows[rows.length - 1]?.rowid ?? after;
+      applyRows(rows, lastRowid);
+      after = lastRowid;
+      if (rows.length < chunkSize) break;
+    }
+
+    // Tail recheck: rows at/below the cursor may have been updated in
+    // place (streaming completion). Two nets, deduped by raw hash:
+    // last-N by rowid, and rows updated since the watermark (1h
+    // overlap). The watermark pass catches old-row updates whose
+    // time_updated advanced; clock-skewed timestamps older than the
+    // overlap remain a known limitation (periodic full audit is the
+    // backstop, not implemented in phase 0).
+    if (tailRecheck > 0 && after > 0) {
+      const tailRows = reader.readLastMessages(tailRecheck);
+      if (tailRows.length > 0) {
+        messagesRead += tailRows.length;
+        applyRows(tailRows, after);
+      }
+      // On identity resync the main pass already read everything;
+      // the updated-since pass is only for cursor-retained runs.
+      // Paginate by (time_updated, rowid) until exhausted: a single
+      // capped batch would permanently skip rows beyond the cap.
+      if (!fingerprintChanged) {
+        const batchSize = input.options?.updatedBatchSize ?? 1000;
+        let updMs = Math.max(0, watermarkBefore - 3600_000);
+        let updRowid = 0;
+        for (;;) {
+          const updatedRows = reader.readMessagesUpdatedSince(updMs, updRowid, batchSize);
+          if (updatedRows.length === 0) break;
+          messagesRead += updatedRows.length;
+          applyRows(updatedRows, after);
+          const last = updatedRows[updatedRows.length - 1];
+          if (last === undefined) break;
+          updMs = last.timeUpdatedMs;
+          updRowid = last.rowid;
+          if (updatedRows.length < batchSize) break;
+        }
+      }
+    }
+
+    return {
+      dryRun,
+      fingerprintChanged,
+      messagesRead,
+      revisionsInserted,
+      revisionsUnchanged,
+      sessionsUpserted,
+      normErrors: normErrorMessages.size,
+      cursorRowid: after,
+      fingerprint,
+    };
+  });
+}

@@ -1,0 +1,30 @@
+{
+  // ModelTally example configuration (copy parts you need; CLI flags
+  // and environment variables take precedence where applicable).
+  "paths": {
+    // Explicit OpenCode database path (highest priority, then
+    // `opencode db path`, then OPENCODE_DB, then standard locations).
+    "opencodeDb": null,
+    // Sidecar database path. Default: ./.data/modeltally.db in development.
+    "sidecarDb": null
+  },
+  "catalogs": {
+    "go": "https://opencode.ai/zen/go/v1/models",
+    "zen": "https://opencode.ai/zen/v1/models",
+    "modelsdev": "https://models.dev/api.json",
+    // Snapshot is stale after this many hours (default 24).
+    "maxAgeHours": 24
+  },
+  "usage": {
+    "goUrl": "https://opencode.ai/inference/go/v1/usage",
+    // API key resolution: MODELTTALLY_GO_API_KEY env first, then the
+    // local OpenCode credential store. Never put a key in this file.
+    "apiKeyEnv": "MODELTTALLY_GO_API_KEY"
+  },
+  "ingest": {
+    // Rows per sidecar transaction chunk (default 500).
+    "chunkSize": 500,
+    // Tail recheck window size in rows (default 300).
+    "tailRecheck": 300
+  }
+}

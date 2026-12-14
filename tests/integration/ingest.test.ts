@@ -1,0 +1,583 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import { asDeviceId, createUlid } from "../../src/domain/identity.js";
+import { OpencodeDbReader } from "../../src/adapters/opencode-db/reader.js";
+import { SchemaGateError } from "../../src/adapters/opencode-db/reader.js";
+import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
+import { parseOpenAiCatalog } from "../../src/adapters/catalog/normalize.js";
+import { runIngest } from "../../src/core/ingest.js";
+import { runPricing } from "../../src/core/pricing-run.js";
+import { snapshotInEffectAt } from "../../src/core/catalog.js";
+import { PRICE_ALGO_VERSION } from "../../src/core/pricing.js";
+import { GO_TOKEN_NORM_VERSION } from "../../src/core/token-shape-go.js";
+import {
+  createSourceDb,
+  insertMessage,
+  insertRawMessage,
+  insertSession,
+} from "../helpers/sourceDb.js";
+
+const FETCHED_AT = Date.UTC(2026, 0, 1);
+const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
+
+function tmpRoot(): string {
+  return mkdtempSync(join(tmpdir(), "modeltally test-"));
+}
+
+function seedMessages(db: DatabaseSync): void {
+  insertSession(db, "sess-1", FETCHED_AT);
+  // Monday 2026-01-05 02:00 UTC — deepseek peak window (factor 2)
+  insertMessage(db, {
+    id: "msg-deepseek-peak", sessionId: "sess-1", providerId: "opencode-go",
+    modelId: "deepseek-v4.1-flash", timeCreatedMs: Date.UTC(2026, 0, 5, 2),
+    tokens: { input: 1_000_000, output: 500_000, reasoning: 100_000, cacheRead: 200_000 },
+  });
+  insertMessage(db, {
+    id: "msg-glm", sessionId: "sess-1", providerId: "opencode-go",
+    modelId: "glm-5.3", timeCreatedMs: Date.UTC(2026, 0, 7, 12),
+    tokens: { input: 100_000, output: 20_000, cacheRead: 10_000, cacheWrite: 5_000 },
+  });
+  insertMessage(db, {
+    id: "msg-grok-tier", sessionId: "sess-1", providerId: "opencode-go",
+    modelId: "grok-4.7", timeCreatedMs: Date.UTC(2026, 0, 7, 13),
+    tokens: { input: 300_000, cacheRead: 50_000 },
+  });
+  insertMessage(db, {
+    id: "msg-compaction", sessionId: "sess-1", type: "compaction",
+    providerId: "opencode-go", modelId: "glm-5.3",
+    timeCreatedMs: Date.UTC(2026, 0, 7, 14),
+    tokens: { input: 2_000, output: 500 },
+  });
+  insertRawMessage(db, {
+    id: "msg-user", sessionId: "sess-1", type: "user",
+    timeMs: Date.UTC(2026, 0, 5, 1), data: JSON.stringify({ text: "hello" }),
+  });
+  // Before the fixture snapshot: pricing must be unknown, never zero.
+  insertMessage(db, {
+    id: "msg-before-snapshot", sessionId: "sess-1", providerId: "opencode-go",
+    modelId: "glm-5.3", timeCreatedMs: FETCHED_AT - 3600_000,
+    tokens: { input: 1_000 },
+  });
+}
+
+function loadFixtureSnapshot() {
+  const path = join(process.cwd(), "tests", "fixtures", "catalog-go-truncated.json");
+  const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
+  return parseOpenAiCatalog({
+    payload,
+    sourceKind: "go",
+    providerId: "opencode-go",
+    sourceUrl: "https://example.invalid/go/models",
+    fetchedAtMs: FETCHED_AT,
+    contentHash: "fixture-hash",
+    snapshotId: createUlid(FETCHED_AT, new Uint8Array(10).fill(3)),
+  });
+}
+
+describe("malformed source JSON becomes a norm error, never a zero price", () => {
+  test("broken assistant row ingests as error and prices unknown", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-broken", FETCHED_AT);
+    insertRawMessage(db, {
+      id: "msg-broken", sessionId: "sess-broken", type: "assistant",
+      timeMs: FETCHED_AT + 1000, data: "{not json",
+    });
+    insertMessage(db, {
+      id: "msg-good", sessionId: "sess-broken", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 2000,
+      tokens: { input: 1000 },
+    });
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const report = runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+      });
+      assert.equal(report.normErrors, 1);
+      const snapshot = loadFixtureSnapshot();
+      sidecar.database.transaction((tx) => sidecar.store.saveSnapshot(tx, snapshot));
+      const pricing = runPricing({
+        database: sidecar.database, store: sidecar.store, snapshots: [snapshot],
+      });
+      assert.equal(pricing.priced, 1);
+      assert.equal(pricing.unknown, 1);
+      const unpriced = sidecar.database.transaction((tx) =>
+        sidecar.store.countUnpricedRevisions(tx),
+      );
+      assert.equal(unpriced, 1);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+});
+
+describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () => {
+  test("ingests usage rows, is idempotent, tail update appends a revision", () => {
+    const root = tmpRoot();
+    const cyrillicDir = join(root, "проект с пробелами");
+    const sourcePath = join(cyrillicDir, "opencode.db");
+    const sidecarPath = join(cyrillicDir, "sidecar", "modeltally.db");
+    const sourceDb = createSourceDb(sourcePath);
+    seedMessages(sourceDb);
+
+    const sidecar = openSidecar(sidecarPath, { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      const first = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(first.revisionsInserted, 5); // 4 usage + compaction, user excluded... plus before-snapshot = 5 usage rows
+      assert.equal(first.normErrors, 0);
+
+      const second = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(second.revisionsInserted, 0);
+      assert.equal(second.fingerprintChanged, false); // identity stable, cursor path
+
+      const countAfterTwo = sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx));
+      assert.equal(countAfterTwo, 5);
+
+      // Live writer updates msg-glm in place (same rowid, new tokens).
+      const updated = JSON.stringify({
+        model: { id: "glm-5.3", providerID: "opencode-go" },
+        tokens: { input: 222_000, output: 33_000, reasoning: 0, cache: { read: 0, write: 0 } },
+        cost: 0,
+        time: { created: Date.UTC(2026, 0, 7, 12), completed: Date.UTC(2026, 0, 7, 12, 1) },
+      });
+      sourceDb.prepare("UPDATE session_message SET data = ?, time_updated = ? WHERE id = 'msg-glm'")
+        .run(updated, Date.UTC(2026, 0, 7, 15));
+
+      const third = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      // WAL changed but source identity did not: cursor retained,
+      // the in-place update is caught by the tail/watermark passes.
+      assert.equal(third.fingerprintChanged, false);
+      assert.equal(third.revisionsInserted, 1);
+      const countAfterUpdate = sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx));
+      assert.equal(countAfterUpdate, 6);
+    } finally {
+      sidecar.database.close();
+      sourceDb.close();
+    }
+  });
+
+  test("dry-run writes nothing", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    seedMessages(db);
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const report = runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+        options: { dryRun: true },
+      });
+      assert.equal(report.dryRun, true);
+      assert.equal(report.revisionsInserted, 5);
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx)), 0);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("live writer: rows committed between ingests are picked up by cursor", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const writer = createSourceDb(sourcePath);
+    insertSession(writer, "s-live", FETCHED_AT);
+    insertMessage(writer, {
+      id: "live-1", sessionId: "s-live", providerId: "opencode-go", modelId: "glm-5.3",
+      timeCreatedMs: FETCHED_AT + 1000, tokens: { input: 10 },
+    });
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      const first = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(first.revisionsInserted, 1);
+      insertMessage(writer, {
+        id: "live-2", sessionId: "s-live", providerId: "opencode-go", modelId: "glm-5.3",
+        timeCreatedMs: FETCHED_AT + 2000, tokens: { input: 20 },
+      });
+      const second = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(second.revisionsInserted, 1);
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx)), 2);
+    } finally {
+      sidecar.database.close();
+      writer.close();
+    }
+  });
+
+  test("kill between chunk insert and cursor write rolls back both", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      assert.throws(() =>
+        sidecar.database.transaction((tx) => {
+          sidecar.store.insertRevision(tx, {
+            deviceId: DEVICE, messageId: "m1", srcRowid: 1, sessionId: "s1",
+            sourceType: "assistant", seq: 1, timeCreatedMs: 1, timeUpdatedMs: 1,
+            rawDataJson: "{}", rawHash: "h1", normVersion: "v1", normStatus: "ok",
+            tokenCounts: [],
+          });
+          sidecar.store.setIngestState(tx, DEVICE, { cursorRowid: 1, fingerprintJson: "{}" });
+          throw new Error("simulated kill");
+        }),
+      );
+      const after = sidecar.database.transaction((tx) => ({
+        revisions: sidecar.store.countRevisions(tx),
+        state: sidecar.store.getIngestState(tx, DEVICE),
+      }));
+      assert.equal(after.revisions, 0);
+      assert.equal(after.state, undefined);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("old-row update beyond the last-300 tail is caught by the watermark pass", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-bulk", FETCHED_AT);
+    for (let i = 0; i < 350; i++) {
+      insertMessage(db, {
+        id: `bulk-${i}`, sessionId: "sess-bulk", providerId: "opencode-go",
+        modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + (i + 1) * 60_000,
+        tokens: { input: 10 },
+      });
+    }
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      const first = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(first.revisionsInserted, 350);
+      // Old row updated in place at +355m (within previous watermark
+      // overlap), plus one brand-new row at +500m advancing the watermark.
+      const updatedData = JSON.stringify({
+        model: { id: "glm-5.3", providerID: "opencode-go" },
+        tokens: { input: 999, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        cost: 0,
+        time: { created: FETCHED_AT + 60_000, completed: FETCHED_AT + 355 * 60_000 },
+      });
+      db.prepare("UPDATE session_message SET data = ?, time_updated = ? WHERE id = 'bulk-0'")
+        .run(updatedData, FETCHED_AT + 355 * 60_000);
+      insertMessage(db, {
+        id: "bulk-new", sessionId: "sess-bulk", providerId: "opencode-go",
+        modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 500 * 60_000,
+        tokens: { input: 10 },
+      });
+      const second = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(second.fingerprintChanged, false);
+      assert.equal(second.revisionsInserted, 2); // new row + updated old row
+    } finally {
+      sidecar.database.close();
+      db.close();
+    }
+  });
+
+  test("updated-since pass paginates instead of stopping at a cap", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-page", FETCHED_AT);
+    // 2100 rows within 35 minutes: all inside the 1h overlap window.
+    for (let i = 0; i < 2100; i++) {
+      insertMessage(db, {
+        id: `page-${i}`, sessionId: "sess-page", providerId: "opencode-go",
+        modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + (i + 1) * 1000,
+        tokens: { input: 10 },
+      });
+    }
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      const opts = { updatedBatchSize: 1000 };
+      const first = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE, options: opts });
+      assert.equal(first.revisionsInserted, 2100);
+      // The oldest row (first in updated order would be page-0 after
+      // its update jumps it to the END of the updated ordering —
+      // beyond a single 1000-row batch capped implementation).
+      const updatedData = JSON.stringify({
+        model: { id: "glm-5.3", providerID: "opencode-go" },
+        tokens: { input: 777, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        cost: 0,
+        time: { created: FETCHED_AT + 1000, completed: FETCHED_AT + 2200 * 1000 },
+      });
+      db.prepare("UPDATE session_message SET data = ?, time_updated = ? WHERE id = 'page-0'")
+        .run(updatedData, FETCHED_AT + 2200 * 1000);
+      insertMessage(db, {
+        id: "page-new", sessionId: "sess-page", providerId: "opencode-go",
+        modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 2300 * 1000,
+        tokens: { input: 10 },
+      });
+      const second = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE, options: opts });
+      assert.equal(second.revisionsInserted, 2); // updated page-0 + new row
+    } finally {
+      sidecar.database.close();
+      db.close();
+    }
+  });
+
+  test("snapshot refetch preserves fetched_at (in-effect key) and updates last_seen", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const mk = (fetchedAtMs: number, hash: string, seed: number) => ({
+        id: createUlid(fetchedAtMs, new Uint8Array(10).fill(seed)),
+        sourceKind: "go" as const, sourceUrl: "https://example.invalid/models",
+        fetchedAtMs, contentHash: hash, models: [],
+      });
+      sidecar.database.transaction((tx) => {
+        assert.equal(sidecar.store.saveSnapshot(tx, mk(1000, "hash-a", 1)), true);
+        assert.equal(sidecar.store.saveSnapshot(tx, mk(3000, "hash-b", 2)), true);
+        // Refetch of A at t=5000 (new ULID, same content hash)
+        assert.equal(sidecar.store.saveSnapshot(tx, mk(5000, "hash-a", 3)), false);
+      });
+      const snaps = sidecar.database.transaction((tx) => sidecar.store.listSnapshots(tx));
+      const a = snaps.find((s) => s.contentHash === "hash-a");
+      assert.equal(a?.fetchedAtMs, 1000);
+      assert.equal(a?.lastSeenAtMs, 5000);
+      // Historical lookup at t=2000 must still find A.
+      assert.equal(snapshotInEffectAt(snaps, 2000)?.contentHash, "hash-a");
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("facts view prefers at_time over retroactive/fallback rows (no double count)", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const revisionId = sidecar.database.transaction((tx) => {
+        sidecar.store.insertRevision(tx, {
+          deviceId: DEVICE, messageId: "m-basis", srcRowid: 1, sessionId: "s1",
+          sourceType: "assistant", seq: 1, timeCreatedMs: 1000, timeUpdatedMs: 1000,
+          providerId: "opencode-go", modelId: "glm-5.3",
+          rawDataJson: "{}", rawHash: "hb", normVersion: GO_TOKEN_NORM_VERSION,
+          normStatus: "ok", tokenCounts: [],
+        });
+        const factsStart = sidecar.store.listRevisionsForPricing(tx, "", 10);
+        return factsStart[0]?.revisionId as never;
+      });
+      sidecar.database.transaction((tx) => {
+        for (const [basis, amount] of [
+          ["fallback_assumption", 555n],
+          ["retroactive_estimate", 999n],
+          ["at_time", 100n],
+        ] as const) {
+          sidecar.store.insertCostRow(tx, {
+            revisionId, normVersion: GO_TOKEN_NORM_VERSION,
+            algoVersion: PRICE_ALGO_VERSION, status: "priced",
+            exactScaledUsd: amount, pricingBasis: basis,
+          });
+        }
+      });
+      const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      assert.equal(facts.length, 1);
+      assert.equal(facts[0]?.exactScaledUsd, 100n);
+      assert.equal(facts[0]?.pricingBasis, "at_time");
+
+      // A newer revision of the same message supersedes the old one
+      // in the facts view (no double count from mid-stream ingests).
+      const rev2 = sidecar.database.transaction((tx) => {
+        sidecar.store.insertRevision(tx, {
+          deviceId: DEVICE, messageId: "m-basis", srcRowid: 1, sessionId: "s1",
+          sourceType: "assistant", seq: 1, timeCreatedMs: 1000, timeUpdatedMs: 2000,
+          providerId: "opencode-go", modelId: "glm-5.3",
+          rawDataJson: "{}", rawHash: "h2", normVersion: GO_TOKEN_NORM_VERSION,
+          normStatus: "ok", tokenCounts: [],
+        });
+        return sidecar.store.listRevisionsForPricing(tx, "", 10)
+          .find((r) => r.messageId === "m-basis" && r.revisionId !== revisionId)?.revisionId as never;
+      });
+      sidecar.database.transaction((tx) =>
+        sidecar.store.insertCostRow(tx, {
+          revisionId: rev2, normVersion: GO_TOKEN_NORM_VERSION,
+          algoVersion: PRICE_ALGO_VERSION, status: "priced",
+          exactScaledUsd: 200n, pricingBasis: "at_time",
+        }),
+      );
+      const facts2 = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      assert.equal(facts2.length, 1);
+      assert.equal(facts2[0]?.exactScaledUsd, 200n);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("export/import round-trip is idempotent", async () => {
+    const { buildExportEnvelope, verifyExportEnvelope } =
+      await import("../../src/core/export.js");
+    const { createHash } = await import("node:crypto");
+    const hash = (t: string) => createHash("sha256").update(t).digest("hex");
+    const root = tmpRoot();
+    const source = openSidecar(join(root, "a.db"), { create: true });
+    const target = openSidecar(join(root, "b.db"), { create: true });
+    try {
+      const snapshot = loadFixtureSnapshot();
+      source.database.transaction((tx) => {
+        source.store.saveSnapshot(tx, snapshot);
+        source.store.insertRevision(tx, {
+          deviceId: DEVICE, messageId: "m-export", srcRowid: 1, sessionId: "s1",
+          sourceType: "assistant", seq: 1, timeCreatedMs: 1000, timeUpdatedMs: 1000,
+          providerId: "opencode-go", modelId: "glm-5.3",
+          rawDataJson: JSON.stringify({ secret: "must-not-export" }),
+          rawHash: "hx", normVersion: GO_TOKEN_NORM_VERSION, normStatus: "ok",
+          tokenCounts: [{ kind: "input", unit: "tokens", count: 10n }],
+        });
+      });
+      const revId = source.database.transaction((tx) =>
+        source.store.listRevisionsForPricing(tx, "", 1),
+      )[0]?.revisionId as never;
+      source.database.transaction((tx) =>
+        source.store.insertCostRow(tx, {
+          revisionId: revId, normVersion: GO_TOKEN_NORM_VERSION,
+          algoVersion: PRICE_ALGO_VERSION, status: "priced",
+          exactScaledUsd: 100n, pricingBasis: "at_time",
+        }),
+      );
+      const payload = source.database.transaction((tx) => source.store.exportTables(tx));
+      assert.equal(JSON.stringify(payload).includes("must-not-export"), false);
+      const envelope = buildExportEnvelope({
+        deviceId: DEVICE, cursor: "1", exportedAtMs: 2000, payload, hash,
+      });
+      assert.equal(verifyExportEnvelope(envelope, hash), true);
+
+      const first = target.database.transaction((tx) =>
+        target.store.importTables(tx, payload),
+      );
+      assert.ok((first["msg_cost"] ?? 0) > 0);
+      assert.ok((first["price_snapshot"] ?? 0) > 0);
+      const second = target.database.transaction((tx) =>
+        target.store.importTables(tx, payload),
+      );
+      for (const [table, n] of Object.entries(second)) {
+        assert.equal(n, 0, `second import inserted into ${table}`);
+      }
+      const facts = target.database.transaction((tx) => target.store.listPricedFacts(tx));
+      assert.equal(facts.length, 1);
+    } finally {
+      source.database.close();
+      target.database.close();
+    }
+  });
+
+  test("read-only open of an outdated sidecar fails explicitly", () => {
+    const root = tmpRoot();
+    const path = join(root, "old.db");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '1');
+      CREATE TABLE msg_cost (revision_id TEXT NOT NULL, norm_version TEXT NOT NULL,
+        algo_version TEXT NOT NULL, snapshot_id TEXT, plan_version_id TEXT,
+        status TEXT NOT NULL, unknown_reason TEXT, exact_scaled_usd TEXT,
+        lines_json TEXT, priced_at INTEGER NOT NULL);
+      CREATE TABLE price_snapshot (id TEXT PRIMARY KEY, source_kind TEXT NOT NULL,
+        source_url TEXT NOT NULL, fetched_at INTEGER NOT NULL, content_hash TEXT NOT NULL);
+    `);
+    old.close();
+    assert.throws(
+      () => openSidecar(path, { create: false }),
+      /schema outdated.*pricing_basis/,
+    );
+    // create=true migrates it in place.
+    const opened = openSidecar(path, { create: true });
+    opened.database.close();
+  });
+
+  test("fullResync option forces an audit pass without duplicating revisions", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-audit", FETCHED_AT);
+    insertMessage(db, {
+      id: "audit-1", sessionId: "sess-audit", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 1000, tokens: { input: 10 },
+    });
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const reader = new OpencodeDbReader(sourcePath);
+      const base = { reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE };
+      assert.equal(runIngest(base).revisionsInserted, 1);
+      const audit = runIngest({ ...base, options: { fullResync: true } });
+      assert.equal(audit.fingerprintChanged, true);
+      assert.equal(audit.revisionsInserted, 0);
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx)), 1);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("schema gate rejects a database without the pinned V2 columns", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "broken.db");
+    const db = createSourceDb(sourcePath, { brokenSchema: true });
+    db.close();
+    const reader = new OpencodeDbReader(sourcePath);
+    assert.throws(() => reader.withSnapshot((r) => r.maxRowid()), SchemaGateError);
+  });
+
+  test("missing source file is never created by the reader", () => {
+    const root = tmpRoot();
+    const missing = join(root, "nope", "opencode.db");
+    assert.throws(() => new OpencodeDbReader(missing).withSnapshot((r) => r.maxRowid()));
+  });
+
+  test("end-to-end: ingest -> snapshot -> price (peak/tier/unknown)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    seedMessages(db);
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+      });
+      const snapshot = loadFixtureSnapshot();
+      const saved = sidecar.database.transaction((tx) => sidecar.store.saveSnapshot(tx, snapshot));
+      assert.equal(saved, true);
+      const savedAgain = sidecar.database.transaction((tx) => sidecar.store.saveSnapshot(tx, snapshot));
+      assert.equal(savedAgain, false); // same snapshot id dedupes
+
+      const report = runPricing({
+        database: sidecar.database, store: sidecar.store, snapshots: [snapshot],
+      });
+      assert.equal(report.priced, 4);
+      assert.equal(report.unknown, 1);
+      assert.equal(report.unknownByReason["before_first_snapshot"], 1);
+
+      const rerun = runPricing({
+        database: sidecar.database, store: sidecar.store, snapshots: [snapshot],
+      });
+      assert.equal(rerun.priced, 0);
+      assert.equal(rerun.unknown, 0);
+
+      const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      const peak = facts.find((f) => f.messageId === "msg-deepseek-peak");
+      assert.ok(peak);
+      // input 150000*1e6 + output 600000*5e5 + reasoning(output rate) 600000*1e5
+      // + cache_read 3000*2e5, peak factor 20000
+      const expectedPeak =
+        (150_000n * 1_000_000n + 600_000n * 500_000n + 600_000n * 100_000n + 3_000n * 200_000n) * 20_000n;
+      assert.equal(peak.exactScaledUsd, expectedPeak);
+
+      const grok = facts.find((f) => f.messageId === "msg-grok-tier");
+      assert.ok(grok);
+      // context 350k > 200k -> tier: input 4_000_000*300_000 + cache_read 1_000_000*50_000, factor 10000
+      const expectedGrok = (4_000_000n * 300_000n + 1_000_000n * 50_000n) * 10_000n;
+      assert.equal(grok.exactScaledUsd, expectedGrok);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+});

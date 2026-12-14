@@ -1,0 +1,363 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import { asUlid } from "../../src/domain/identity.js";
+import { listPriceUsdMicrosPerMillionTokens } from "../../src/domain/money.js";
+import { tokenCount, type TokenCount } from "../../src/domain/tokens.js";
+import {
+  diffSnapshots,
+  isSnapshotStale,
+  resolveCatalogModel,
+  snapshotInEffectAt,
+  type CatalogSnapshot,
+} from "../../src/core/catalog.js";
+import { parseOpenAiCatalog, parseModelsDevCatalog } from "../../src/adapters/catalog/normalize.js";
+import {
+  exactScaledToUsdMicrosRounded,
+  priceMessage,
+  quotaSharePercentScaled,
+} from "../../src/core/pricing.js";
+
+const SNAPSHOT_ID = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+const FETCHED_AT = Date.UTC(2026, 0, 1); // 2026-01-01T00:00:00Z (Thursday)
+
+function loadGoFixture(): CatalogSnapshot {
+  const path = join(process.cwd(), "tests", "fixtures", "catalog-go-truncated.json");
+  const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
+  return parseOpenAiCatalog({
+    payload,
+    sourceKind: "go",
+    providerId: "opencode-go",
+    sourceUrl: "https://example.invalid/go/models",
+    fetchedAtMs: FETCHED_AT,
+    contentHash: "fixture-hash",
+    snapshotId: SNAPSHOT_ID,
+  });
+}
+
+describe("Go catalog normalization (golden fixture)", () => {
+  test("parses models, denominators, privacy and peak rules", () => {
+    const snap = loadGoFixture();
+    assert.equal(snap.models.length, 3);
+    const deepseek = resolveCatalogModel(snap, "opencode-go", "deepseek-v4.1-flash");
+    assert.ok(deepseek);
+    assert.equal(deepseek.goMonthlyUsageUsdMicros?.["go"], 100_000_000n);
+    assert.equal(deepseek.goMonthlyUsageUsdMicros?.["go-plus"], 200_000_000n);
+    assert.equal(deepseek.privacy?.training, false);
+    assert.equal(deepseek.timeMultipliers.length, 1);
+    assert.equal(deepseek.timeMultipliers[0]?.factorScaled, 20000);
+    assert.deepEqual(deepseek.timeMultipliers[0]?.utcDays, [1, 2, 3, 4, 5]);
+    assert.equal(deepseek.timeMultipliers[0]?.utcWindows.length, 2);
+    const glm = resolveCatalogModel(snap, "opencode-go", "glm-5.3");
+    assert.equal(glm?.privacy?.training, true);
+    const grok = resolveCatalogModel(snap, "opencode-go", "grok-4.7");
+    const grokInputRates = grok?.rates.filter((r) => r.kind === "input") ?? [];
+    assert.equal(grokInputRates.length, 2);
+    assert.equal(grokInputRates[1]?.tierMinContextTokens, 200001);
+    assert.equal(grokInputRates[1]?.usdMicrosPerMillionTokens, 4_000_000n);
+  });
+
+  test("TTL-banded cache write yields no rate (unknown later, not a guess)", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [{
+          id: "ttl-model",
+          cost: { text: { input: { price: 1, cache: { write: { "30m": 1.25, "12h": 2.5 } } }, output: { price: 2 } } },
+        }],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/zen/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "h",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const model = snap.models[0];
+    assert.equal(model?.rates.some((r) => r.kind === "cache_write"), false);
+    assert.equal(model?.rates.some((r) => r.kind === "input"), true);
+  });
+
+  test("models.dev payload normalizes per-million prices", () => {
+    const snap = parseModelsDevCatalog({
+      payload: {
+        anthropic: {
+          models: {
+            "claude-test": {
+              cost: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
+              canonical_model_id: "claude-test-canonical",
+            },
+          },
+        },
+      },
+      sourceUrl: "https://example.invalid/api.json",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "h2",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const model = resolveCatalogModel(snap, "anthropic", "claude-test");
+    assert.ok(model);
+    assert.equal(model.canonicalId, "claude-test-canonical");
+    assert.equal(
+      model.rates.find((r) => r.kind === "output")?.usdMicrosPerMillionTokens,
+      15_000_000n,
+    );
+    assert.equal(
+      model.rates.find((r) => r.kind === "cache_write")?.usdMicrosPerMillionTokens,
+      3_750_000n,
+    );
+    assert.equal(resolveCatalogModel(snap, "anthropic", "claude-test-canonical")?.modelId, "claude-test");
+  });
+});
+
+describe("snapshot selection, diff, staleness", () => {
+  test("snapshotInEffectAt picks the last fetched no later than the message", () => {
+    const snap = loadGoFixture();
+    assert.equal(snapshotInEffectAt([snap], FETCHED_AT - 1), undefined);
+    assert.equal(snapshotInEffectAt([snap], FETCHED_AT)?.id, SNAPSHOT_ID);
+    assert.equal(snapshotInEffectAt([snap], FETCHED_AT + 1000)?.id, SNAPSHOT_ID);
+  });
+
+  test("diff reports added/removed/changed models", () => {
+    const before = loadGoFixture();
+    const after: CatalogSnapshot = {
+      ...before,
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV"),
+      fetchedAtMs: FETCHED_AT + 1000,
+      models: before.models
+        .filter((m) => m.modelId !== "glm-5.3")
+        .map((m) =>
+          m.modelId === "grok-4.7"
+            ? { ...m, rates: m.rates.map((r) => (r.kind === "output" && r.tierMinContextTokens === 0 ? { ...r, usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(11_000_000) } : r)) }
+            : m,
+        ),
+    };
+    const diff = diffSnapshots(before, after);
+    assert.deepEqual(diff.removed, ["opencode-go\u0000glm-5.3"]);
+    assert.deepEqual(diff.changed, ["opencode-go\u0000grok-4.7"]);
+    assert.deepEqual(diff.added, []);
+  });
+
+  test("staleness is strictly older than max age", () => {
+    const snap = loadGoFixture();
+    assert.equal(isSnapshotStale(snap, FETCHED_AT + 1000, 2000), false);
+    assert.equal(isSnapshotStale(snap, FETCHED_AT + 2000, 2000), false);
+    assert.equal(isSnapshotStale(snap, FETCHED_AT + 2001, 2000), true);
+  });
+});
+
+function counts(spec: {
+  readonly input?: number;
+  readonly output?: number;
+  readonly reasoning?: number;
+  readonly cacheRead?: number;
+  readonly cacheWrite?: number;
+}): TokenCount[] {
+  const out: TokenCount[] = [];
+  const mapping = [
+    ["input", spec.input],
+    ["output", spec.output],
+    ["reasoning", spec.reasoning],
+    ["cache_read", spec.cacheRead],
+    ["cache_write", spec.cacheWrite],
+  ] as const;
+  for (const [kind, v] of mapping) {
+    if (v !== undefined && v > 0) out.push(tokenCount(kind, "tokens", v));
+  }
+  return out;
+}
+
+describe("pricing engine", () => {
+  const snap = loadGoFixture();
+
+  test("exact scaled cost without peak (Wednesday noon)", () => {
+    const result = priceMessage({
+      counts: counts({ input: 1_000_000, output: 500_000, reasoning: 100_000, cacheRead: 200_000 }),
+      timestampMs: Date.UTC(2026, 0, 7, 12), // Wed 2026-01-07 12:00 UTC
+      providerId: "opencode-go",
+      modelId: "deepseek-v4.1-flash",
+      snapshots: [snap],
+      options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(result.status, "priced");
+    if (result.status !== "priced") return;
+    // input 150000*1e6 + output 600000*5e5 + reasoning at output rate
+    // 600000*1e5 + cache_read 3000*2e5, all x factor 10000
+    const expected =
+      (150_000n * 1_000_000n + 600_000n * 500_000n + 600_000n * 100_000n + 3_000n * 200_000n) * 10_000n;
+    assert.equal(result.exactScaledUsd, expected);
+    assert.equal(result.lines.length, 4);
+  });
+
+  test("peak multiplier doubles on Monday 02:00 UTC", () => {
+    const base = counts({ input: 1_000_000 });
+    const peak = priceMessage({
+      counts: base, timestampMs: Date.UTC(2026, 0, 5, 2),
+      providerId: "opencode-go", modelId: "deepseek-v4.1-flash",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    const offPeak = priceMessage({
+      counts: base, timestampMs: Date.UTC(2026, 0, 5, 12),
+      providerId: "opencode-go", modelId: "deepseek-v4.1-flash",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(peak.status, "priced");
+    assert.equal(offPeak.status, "priced");
+    if (peak.status === "priced" && offPeak.status === "priced") {
+      assert.equal(peak.exactScaledUsd, offPeak.exactScaledUsd * 2n);
+      assert.equal(peak.lines[0]?.factorScaled, 20000);
+      assert.equal(offPeak.lines[0]?.factorScaled, 10000);
+    }
+  });
+
+  test("context tier override applies above the threshold", () => {
+    const small = priceMessage({
+      counts: counts({ input: 100_000, output: 10_000 }),
+      timestampMs: Date.UTC(2026, 0, 7, 12),
+      providerId: "opencode-go", modelId: "grok-4.7",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    const large = priceMessage({
+      counts: counts({ input: 300_000, output: 10_000 }),
+      timestampMs: Date.UTC(2026, 0, 7, 12),
+      providerId: "opencode-go", modelId: "grok-4.7",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(small.status, "priced");
+    assert.equal(large.status, "priced");
+    if (small.status === "priced" && large.status === "priced") {
+      assert.equal(small.lines.find((l) => l.kind === "input")?.rateUsdMicrosPerMillionTokens, 2_000_000n);
+      assert.equal(large.lines.find((l) => l.kind === "input")?.rateUsdMicrosPerMillionTokens, 4_000_000n);
+      assert.equal(large.lines.find((l) => l.kind === "output")?.rateUsdMicrosPerMillionTokens, 12_000_000n);
+    }
+  });
+
+  test("unknown cases stay unknown with reasons, never zero", () => {
+    const before = priceMessage({
+      counts: counts({ input: 100 }),
+      timestampMs: FETCHED_AT - 1,
+      providerId: "opencode-go", modelId: "glm-5.3",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    assert.deepEqual(before, { status: "unknown", reason: "before_first_snapshot" });
+
+    const unknownModel = priceMessage({
+      counts: counts({ input: 100 }),
+      timestampMs: FETCHED_AT + 1000,
+      providerId: "opencode-go", modelId: "no-such-model",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(unknownModel.status, "unknown");
+    if (unknownModel.status === "unknown") assert.equal(unknownModel.reason, "unknown_model");
+
+    // deepseek fixture has no cache-write rate: positive cache_write -> unknown
+    const unpricedKind = priceMessage({
+      counts: counts({ input: 100, cacheWrite: 5 }),
+      timestampMs: FETCHED_AT + 1000,
+      providerId: "opencode-go", modelId: "deepseek-v4.1-flash",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(unpricedKind.status, "unknown");
+    if (unpricedKind.status === "unknown") assert.equal(unpricedKind.reason, "unknown_token_semantics");
+
+    // reasoning without the output-rate option and without its own rate -> unknown
+    const reasoningNoFallback = priceMessage({
+      counts: counts({ input: 100, reasoning: 10 }),
+      timestampMs: FETCHED_AT + 1000,
+      providerId: "opencode-go", modelId: "glm-5.3",
+      snapshots: [snap], options: { reasoningUsesOutputRate: false },
+    });
+    assert.equal(reasoningNoFallback.status, "unknown");
+  });
+
+  test("retroactive latest mode prices pre-snapshot history and flags it", () => {
+    const result = priceMessage({
+      counts: counts({ input: 100_000 }),
+      timestampMs: FETCHED_AT - 1000,
+      providerId: "opencode-go", modelId: "glm-5.3",
+      snapshots: [snap],
+      options: { reasoningUsesOutputRate: true, snapshotMode: "latest" },
+    });
+    assert.equal(result.status, "priced");
+    if (result.status === "priced") {
+      assert.equal(result.retroactive, true);
+      assert.ok(result.exactScaledUsd > 0n);
+    }
+  });
+
+  test("snapshot selection resolves per model across sources", () => {
+    const zenSnap: CatalogSnapshot = {
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FDV"),
+      sourceKind: "zen", sourceUrl: "x", fetchedAtMs: FETCHED_AT - 10_000,
+      contentHash: "zen",
+      models: [{
+        providerId: "opencode", modelId: "zen-only-model", aliases: [],
+        rates: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(1_000_000), tierMinContextTokens: 0 }],
+        timeMultipliers: [],
+      }],
+    };
+    const result = priceMessage({
+      counts: counts({ input: 100_000 }),
+      timestampMs: FETCHED_AT + 1000,
+      providerId: "opencode", modelId: "zen-only-model",
+      snapshots: [snap, zenSnap], // go snapshot is newer but lacks this model
+      options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(result.status, "priced");
+    if (result.status === "priced") assert.equal(result.snapshotId, zenSnap.id);
+  });
+
+  test("fallback mode still prefers the pinned billing source", () => {
+    const mkSnap = (id: string, sourceKind: "go" | "modelsdev", fetchedAtMs: number, price: number): CatalogSnapshot => ({
+      id: asUlid(id),
+      sourceKind, sourceUrl: "x", fetchedAtMs, contentHash: id,
+      models: [{
+        providerId: "opencode-go", modelId: "shared-model", aliases: [],
+        rates: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(price), tierMinContextTokens: 0 }],
+        timeMultipliers: [],
+      }],
+    });
+    const goSnap = mkSnap("01ARZ3NDEKTSV4RRFFQ69G5FAV", "go", FETCHED_AT, 1_000_000);
+    const mdSnap = mkSnap("01ARZ3NDEKTSV4RRFFQ69G5FBV", "modelsdev", FETCHED_AT + 10_000, 9_000_000);
+    const result = priceMessage({
+      counts: counts({ input: 1000 }),
+      timestampMs: FETCHED_AT + 20_000,
+      providerId: "opencode-go", modelId: "shared-model",
+      snapshots: [mdSnap, goSnap],
+      options: { reasoningUsesOutputRate: true, snapshotMode: "latest", sourceMode: "fallback_latest" },
+    });
+    assert.equal(result.status, "priced");
+    if (result.status === "priced") {
+      assert.equal(result.snapshotId, goSnap.id);
+      // Resolved in the pinned source: not a fallback assumption.
+      assert.equal(result.pricingBasis, "at_time");
+    }
+  });
+
+  test("zero-usage message prices to exact zero", () => {
+    const result = priceMessage({
+      counts: [],
+      timestampMs: FETCHED_AT - 1000,
+      providerId: "opencode-go", modelId: "anything",
+      snapshots: [snap], options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(result.status, "priced");
+    if (result.status === "priced") assert.equal(result.exactScaledUsd, 0n);
+  });
+
+  test("exactScaled presentation rounds half-even only at the end", () => {
+    // $0.015 exactly = 15000 micros; exactScaled = micros * 1e10 / 1e6? No:
+    // micros = exactScaled / 1e10, so 15000 * 1e10 = 1.5e14.
+    assert.equal(exactScaledToUsdMicrosRounded(15_000n * 10_000_000_000n), 15_000n);
+    // 1.5 micros worth -> half-even to 2
+    assert.equal(exactScaledToUsdMicrosRounded(15_000_000_000n), 2n);
+    // 2.5 micros -> half-even to 2
+    assert.equal(exactScaledToUsdMicrosRounded(25_000_000_000n), 2n);
+  });
+
+  test("quota share: $1.50 of a $15 monthly limit is 10%", () => {
+    const exactScaled = 1_500_000n * 10_000_000_000n;
+    assert.equal(quotaSharePercentScaled(exactScaled, 15_000_000n), 10_000_000n);
+  });
+});

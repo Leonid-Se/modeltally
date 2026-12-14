@@ -1,0 +1,33 @@
+{
+  "name": "modeltally",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Model usage accounting and quota-aware model selection for OpenCode.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "modeltally": "dist/src/cli/main.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "LICENSE",
+    "config/modeltally.example.jsonc"
+  ],
+  "engines": {
+    "node": ">=26 <27"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint src tests",
+    "test": "tsc -p tsconfig.json && node --test dist/tests/",
+    "verify": "npm run typecheck && npm run lint && npm run test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "eslint": "^9.0.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.0.0"
+  }
+}

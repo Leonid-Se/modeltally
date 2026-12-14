@@ -1,0 +1,165 @@
+// Pricing run use-case: walk stored revisions in ULID order, price
+// each with the snapshot in effect at its timestamp, append immutable
+// cost rows. Already-priced revisions under (norm, algo) are skipped,
+// so reruns are idempotent; a new algo/snapshot appends new rows.
+// Unknown rows are retried when new snapshots arrive. Pricing rules
+// (reasoning, source pinning) come from the per-provider policy.
+
+import type { TokenCount } from "../domain/tokens.js";
+import { planVersionAt, type Plan } from "../domain/plans.js";
+import type { SidecarDatabase } from "../storage/port.js";
+import { PRICE_ALGO_VERSION, priceMessage, type PricingBasis } from "./pricing.js";
+import { GO_TOKEN_NORM_VERSION } from "./token-shape-go.js";
+import { policyForProvider } from "./policy.js";
+import type { SidecarStorePort } from "./ports.js";
+import type { CatalogSnapshot } from "./catalog.js";
+
+export interface PricingRunReport {
+  readonly priced: number;
+  readonly unknown: number;
+  readonly unknownByReason: Readonly<Record<string, number>>;
+  readonly skippedAlreadyPriced: number;
+  readonly plansPriced: number;
+}
+
+export function runPricing(input: {
+  readonly database: SidecarDatabase;
+  readonly store: SidecarStorePort;
+  readonly snapshots: readonly CatalogSnapshot[];
+  readonly plans?: readonly Plan[];
+  readonly batchSize?: number;
+  /** Retroactive bootstrap pricing with the latest pinned snapshot. */
+  readonly retroactive?: boolean;
+  /** Cross-source fallback estimates (labelled, never quota-bearing). */
+  readonly fallback?: boolean;
+}): PricingRunReport {
+  const batchSize = input.batchSize ?? 500;
+  let priced = 0;
+  let unknown = 0;
+  let skipped = 0;
+  let plansPriced = 0;
+  const unknownByReason: Record<string, number> = {};
+
+  const runBasis: PricingBasis = input.fallback === true
+    ? "fallback_assumption"
+    : input.retroactive === true
+      ? "retroactive_estimate"
+      : "at_time";
+
+  // A strict run may supersede retroactive/fallback estimates (the
+  // facts view then prefers at_time); a fallback run never replaces
+  // an existing priced row of any basis.
+  const acceptableBasis =
+    input.fallback === true
+      ? ["at_time", "retroactive_estimate", "fallback_assumption"]
+      : input.retroactive === true
+        ? ["at_time", "retroactive_estimate"]
+        : ["at_time"];
+  const already = input.database.transaction((tx) =>
+    input.store.pricedRevisionKeys(tx, GO_TOKEN_NORM_VERSION, PRICE_ALGO_VERSION, acceptableBasis),
+  );
+
+  let after = "";
+  for (;;) {
+    const batch = input.database.transaction((tx) =>
+      input.store.listRevisionsForPricing(tx, after, batchSize),
+    );
+    if (batch.length === 0) break;
+    after = batch[batch.length - 1]?.revisionId ?? after;
+    const toPrice = batch.filter((r) => !already.has(r.revisionId));
+    skipped += batch.length - toPrice.length;
+    if (toPrice.length === 0) continue;
+    input.database.transaction((tx) => {
+      for (const rev of toPrice) {
+        const plan = (input.plans ?? []).find((p) => p.providerId === rev.providerId);
+        const planVersion =
+          plan !== undefined ? planVersionAt(plan, rev.timeCreatedMs) : undefined;
+        const planFields =
+          planVersion !== undefined ? { planVersionId: planVersion.id } : {};
+
+        if (rev.normStatus === "error") {
+          const inserted = input.store.insertCostRow(tx, {
+            revisionId: rev.revisionId,
+            normVersion: GO_TOKEN_NORM_VERSION,
+            algoVersion: PRICE_ALGO_VERSION,
+            ...planFields,
+            status: "unknown",
+            unknownReason: "unknown_token_semantics",
+            pricingBasis: runBasis,
+          });
+          if (inserted) {
+            unknown++;
+            unknownByReason["unknown_token_semantics"] =
+              (unknownByReason["unknown_token_semantics"] ?? 0) + 1;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+
+        const counts: TokenCount[] = rev.tokenCounts.map((t) => ({
+          kind: t.kind as TokenCount["kind"],
+          unit: t.unit as TokenCount["unit"],
+          count: t.count,
+        }));
+        const policy = policyForProvider(rev.providerId ?? "");
+        const result = priceMessage({
+          counts,
+          timestampMs: rev.timeCreatedMs,
+          providerId: rev.providerId ?? "",
+          modelId: rev.modelId ?? "",
+          snapshots: input.snapshots,
+          options: {
+            reasoningUsesOutputRate: policy.reasoningUsesOutputRate,
+            applyTimeMultipliers: policy.peakAppliesToListUsd,
+            ...(input.retroactive === true || input.fallback === true
+              ? { snapshotMode: "latest" as const }
+              : {}),
+            ...(input.fallback === true ? { sourceMode: "fallback_latest" as const } : {}),
+          },
+        });
+        if (result.status === "priced") {
+          const inserted = input.store.insertCostRow(tx, {
+            revisionId: rev.revisionId,
+            normVersion: GO_TOKEN_NORM_VERSION,
+            algoVersion: PRICE_ALGO_VERSION,
+            ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
+            ...planFields,
+            status: "priced",
+            exactScaledUsd: result.exactScaledUsd,
+            pricingBasis: result.pricingBasis,
+            linesJson: JSON.stringify(
+              { retroactive: result.retroactive ?? false, lines: result.lines },
+              (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v),
+            ),
+          });
+          if (inserted) {
+            priced++;
+            if (planVersion !== undefined) plansPriced++;
+          } else {
+            skipped++;
+          }
+        } else {
+          const inserted = input.store.insertCostRow(tx, {
+            revisionId: rev.revisionId,
+            normVersion: GO_TOKEN_NORM_VERSION,
+            algoVersion: PRICE_ALGO_VERSION,
+            ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
+            ...planFields,
+            status: "unknown",
+            unknownReason: result.reason,
+            pricingBasis: runBasis,
+          });
+          if (inserted) {
+            unknown++;
+            unknownByReason[result.reason] = (unknownByReason[result.reason] ?? 0) + 1;
+          } else {
+            skipped++;
+          }
+        }
+      }
+    });
+    if (batch.length < batchSize) break;
+  }
+  return { priced, unknown, unknownByReason, skippedAlreadyPriced: skipped, plansPriced };
+}

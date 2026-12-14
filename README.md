@@ -9,7 +9,13 @@ local models), prices that usage from versioned catalog snapshots,
 and turns the owner's own practice into per-task-class recommendations
 for which model and variant to use next.
 
-Status: design foundation. No runtime code yet.
+Status: phase-0 vertical slice implemented — domain money/token/
+identity/plan types, storage port, OpenCode V2 schema-gated reader,
+append-only ingest, catalog snapshots (Go/Zen/models.dev), pricing,
+reconcile, plan windows/residual, versioned export envelope and a CLI
+(`doctor|ingest|catalog|price|plan|reconcile|report|export`). Live
+`/usage` reconciliation needs a Go API key in `MODELTTALLY_GO_API_KEY`.
+No plugin or UI yet.
 
 ## Principles
 

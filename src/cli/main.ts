@@ -1,0 +1,616 @@
+#!/usr/bin/env node
+// ModelTally CLI (phase 0). JSON output on stdout; errors on stderr.
+// Raw message content, titles with secrets and tokens are never printed.
+
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createUlid, asDeviceId, type DeviceId } from "../domain/identity.js";
+import type { Plan } from "../domain/plans.js";
+import { parseSubscriptionPriceUsd } from "../domain/money.js";
+import { resolvePaths } from "../adapters/fs/path.js";
+import { OpencodeDbReader } from "../adapters/opencode-db/reader.js";
+import { openSidecar, type OpenedSidecar } from "../adapters/sidecar/sidecar.js";
+import { fetchCatalogSnapshot } from "../adapters/catalog/fetch.js";
+import { fetchGoUsage } from "../adapters/usage/go-usage.js";
+import { readOpencodeGoAccessToken } from "../adapters/usage/credential-token.js";
+import { runIngest } from "../core/ingest.js";
+import { runPricing } from "../core/pricing-run.js";
+import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
+import {
+  computedModelShares,
+  countExcludedFromQuota,
+  factQuotaShareScaled,
+  reconcileWindows,
+  totalComputedShare,
+  windowPercentFromMonthlyShare,
+  type Coverage,
+  type ProviderUsageSnapshot,
+} from "../core/reconcile.js";
+import {
+  residualEstimated,
+  residualFromProvider,
+  tightestWindow,
+  windowPace,
+} from "../core/plan.js";
+import { planVersionAt, windowInterval, type WindowSpec } from "../domain/plans.js";
+import {
+  buildExportEnvelope,
+  verifyExportEnvelope,
+  type ExportEnvelope,
+} from "../core/export.js";
+
+interface Args {
+  readonly positionals: string[];
+  readonly flags: Map<string, string | true>;
+}
+
+function parseArgs(argv: string[]): Args {
+  const positionals: string[] = [];
+  const flags = new Map<string, string | true>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] as string;
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq > 2) {
+        flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      } else {
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          flags.set(arg.slice(2), next);
+          i++;
+        } else {
+          flags.set(arg.slice(2), true);
+        }
+      }
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+function flag(args: Args, name: string): string | undefined {
+  const v = args.flags.get(name);
+  return typeof v === "string" ? v : undefined;
+}
+
+function hasFlag(args: Args, name: string): boolean {
+  return args.flags.has(name);
+}
+
+function print(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v), 2)}\n`);
+}
+
+function fail(message: string): never {
+  process.stderr.write(`${JSON.stringify({ error: message })}\n`);
+  process.exit(1);
+}
+
+function tryOpencodeDbPath(): string | undefined {
+  try {
+    const out = execFileSync("opencode", ["db", "path"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const trimmed = out.trim();
+    return trimmed === "" ? undefined : trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+function ensureDevice(opened: OpenedSidecar): DeviceId {
+  return opened.database.transaction((tx) => {
+    const existing = opened.store.deviceId(tx);
+    if (existing !== undefined) return existing;
+    const created = asDeviceId(createUlid(Date.now(), randomBytes(10)));
+    opened.store.setDeviceId(tx, created);
+    return created;
+  });
+}
+
+function openCli(args: Args): { opened: OpenedSidecar; deviceId: DeviceId; sourceDbPath?: string; candidates: string[] } {
+  const cliDbPath = flag(args, "db") !== undefined ? undefined : tryOpencodeDbPath();
+  const resolved = resolvePaths({
+    ...(flag(args, "db") !== undefined ? { explicitDbPath: flag(args, "db") } : {}),
+    ...(flag(args, "sidecar") !== undefined ? { explicitSidecarPath: flag(args, "sidecar") } : {}),
+    ...(cliDbPath !== undefined ? { opencodeCliDbPath: cliDbPath } : {}),
+    env: process.env,
+    homeDir: homedir(),
+    cwd: process.cwd(),
+    exists: existsSync,
+  });
+  const opened = openSidecar(resolved.sidecarDbPath, { create: true });
+  const deviceId = ensureDevice(opened);
+  return {
+    opened,
+    deviceId,
+    ...(resolved.sourceDbPath !== undefined ? { sourceDbPath: resolved.sourceDbPath } : {}),
+    candidates: resolved.sourceDbCandidates,
+  };
+}
+
+function mondayAnchorMs(atMs: number): number {
+  const d = new Date(atMs);
+  const day = d.getUTCDay();
+  const diff = (day + 6) % 7;
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diff);
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+  const command = args.positionals[0] ?? "doctor";
+  if (command === "--version" || command === "version" || hasFlag(args, "version")) {
+    try {
+      const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "package.json");
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+      process.stdout.write(`${pkg.version ?? "0.0.0"}\n`);
+    } catch {
+      process.stdout.write("0.0.0\n");
+    }
+    return;
+  }
+  const sub = args.positionals[1];
+
+  if (command === "doctor") {
+    const { opened, deviceId, sourceDbPath, candidates } = openCli(args);
+    try {
+      let fingerprint: unknown;
+      if (sourceDbPath === undefined) {
+        fingerprint = { error: "source database not found", candidates };
+      } else {
+        const full = new OpencodeDbReader(sourceDbPath).withSnapshot((r) => r.fingerprint());
+        fingerprint = hasFlag(args, "verbose")
+          ? full
+          : {
+              schemaHash: `${full.schemaHash.slice(0, 12)}…`,
+              dataVersion: full.dataVersion,
+              walSize: full.walSize,
+            };
+      }
+      const counts = opened.database.transaction((tx) => ({
+        revisions: opened.store.countRevisions(tx),
+        snapshots: opened.store.countSnapshots(tx),
+        staleSnapshots: opened.store
+          .listSnapshots(tx)
+          .filter((s) => isSnapshotStale(s, Date.now(), 24 * 3600_000)).length,
+        pricedRevisions: opened.store.countRevisions(tx) - opened.store.countUnpricedRevisions(tx),
+        unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+      }));
+      print({
+        sourceDbPath: sourceDbPath ?? null,
+        fingerprint,
+        sidecarDbPath: flag(args, "sidecar") ?? process.env["MODELTTALLY_DB"] ?? null,
+        deviceId,
+        counts,
+      });
+    } finally {
+      opened.database.close();
+    }
+    return;
+  }
+
+  const { opened, deviceId, sourceDbPath } = openCli(args);
+  try {
+    if (command === "ingest") {
+      if (sourceDbPath === undefined) fail("ingest: source database not found (see doctor)");
+      const report = runIngest({
+        reader: new OpencodeDbReader(sourceDbPath as string),
+        database: opened.database,
+        store: opened.store,
+        deviceId,
+        options: {
+          dryRun: hasFlag(args, "dry-run"),
+          fullResync: hasFlag(args, "full-audit"),
+          ...(flag(args, "chunk") !== undefined ? { chunkSize: Number(flag(args, "chunk")) } : {}),
+          ...(flag(args, "tail") !== undefined ? { tailRecheck: Number(flag(args, "tail")) } : {}),
+        },
+      });
+      print(report);
+      return;
+    }
+
+    if (command === "catalog") {
+      if (sub === "fetch") {
+        const sourceKind = (flag(args, "source") ?? "go") as "go" | "zen" | "modelsdev";
+        if (!["go", "zen", "modelsdev"].includes(sourceKind)) fail(`catalog: unknown source ${sourceKind}`);
+        const now = Date.now();
+        const snapshot = await fetchCatalogSnapshot({
+          sourceKind,
+          ...(flag(args, "url") !== undefined ? { url: flag(args, "url") } : {}),
+          fetchedAtMs: now,
+        });
+        const diff = opened.database.transaction((tx) => {
+          const existing = opened.store.listSnapshots(tx).filter((s) => s.sourceKind === sourceKind);
+          const prev = existing[existing.length - 1];
+          const inserted = opened.store.saveSnapshot(tx, snapshot);
+          // On content dedupe the stored snapshot keeps its original
+          // id (fetched_at refreshed): report the stored id.
+          const storedId = inserted
+            ? snapshot.id
+            : existing.find((s) => s.contentHash === snapshot.contentHash)?.id ??
+              snapshot.id;
+          return {
+            inserted,
+            snapshotId: storedId,
+            diff: prev !== undefined ? diffSnapshots(prev, snapshot) : null,
+          };
+        });
+        print({
+          sourceKind,
+          models: snapshot.models.length,
+          contentHash: snapshot.contentHash,
+          stale: isSnapshotStale(snapshot, now, 24 * 3600_000),
+          ...diff,
+        });
+        return;
+      }
+      if (sub === "list" || sub === undefined) {
+        const snapshots = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+        print(snapshots.map((s) => ({
+          id: s.id, sourceKind: s.sourceKind, fetchedAtMs: s.fetchedAtMs,
+          models: s.models.length, stale: isSnapshotStale(s, Date.now(), 24 * 3600_000),
+        })));
+        return;
+      }
+      fail(`catalog: unknown subcommand ${sub ?? ""}`);
+    }
+
+    if (command === "price") {
+      const data = opened.database.transaction((tx) => ({
+        snapshots: opened.store.listSnapshots(tx),
+        plans: opened.store.listPlans(tx),
+      }));
+      print(runPricing({
+        database: opened.database, store: opened.store,
+        snapshots: data.snapshots, plans: data.plans,
+        retroactive: hasFlag(args, "retroactive"),
+        fallback: hasFlag(args, "fallback"),
+      }));
+      return;
+    }
+
+    if (command === "plan" && sub === "set") {
+      const tier = flag(args, "tier") ?? "go";
+      const priceUsd = flag(args, "monthly-price-usd") ?? "20";
+      const anchorRaw = flag(args, "anchor");
+      const now = Date.now();
+      if (anchorRaw === undefined) {
+        fail("plan set: --anchor <provider monthly resetsAt ISO> is required (no silent default window)");
+      }
+      const anchorMs = Date.parse(anchorRaw as string);
+      if (!Number.isFinite(anchorMs)) fail("plan set: --anchor must be an ISO timestamp from the provider resetsAt");
+      const rollingAnchorRaw = flag(args, "rolling-anchor");
+      const rollingAnchorMs =
+        rollingAnchorRaw !== undefined ? Date.parse(rollingAnchorRaw) : anchorMs;
+      if (!Number.isFinite(rollingAnchorMs)) {
+        fail("plan set: --rolling-anchor must be an ISO timestamp (provider rolling resetsAt)");
+      }
+      let monthlyPriceUsdMicros: ReturnType<typeof parseSubscriptionPriceUsd>;
+      try {
+        monthlyPriceUsdMicros = parseSubscriptionPriceUsd(priceUsd);
+      } catch {
+        fail("plan set: --monthly-price-usd must be a decimal dollar amount (max 6 fractional digits)");
+      }
+      // Upsert: one plan per provider/tier; each set appends a version.
+      const existing = opened.database
+        .transaction((tx) => opened.store.listPlans(tx))
+        .find((p) => p.providerId === "opencode-go" && p.tierKey === tier);
+      const planId = existing?.id ?? createUlid(now, randomBytes(10));
+      const nextVersion =
+        existing !== undefined && existing.versions.length > 0
+          ? Math.max(...existing.versions.map((v) => v.version)) + 1
+          : 1;
+      const versionId = createUlid(now, randomBytes(10));
+      const plan: Plan = {
+        id: planId,
+        providerId: "opencode-go",
+        tierKey: tier,
+        versions: [{
+          id: versionId,
+          version: nextVersion,
+          monthlyPriceUsdMicros: monthlyPriceUsdMicros as Plan["versions"][number]["monthlyPriceUsdMicros"],
+          effectiveFromMs: now,
+          tierKey: tier,
+          windows: [
+            { key: "rolling", kind: "fixed", lengthMs: 5 * 3600_000, anchorMs: rollingAnchorMs as number, capPercent: 20 },
+            { key: "weekly", kind: "fixed", lengthMs: 7 * 24 * 3600_000, anchorMs: mondayAnchorMs(now), capPercent: 50 },
+            { key: "monthly", kind: "calendarMonthly", anchorMs: anchorMs as number, capPercent: 100 },
+          ],
+        }],
+      };
+      opened.database.transaction((tx) => opened.store.savePlan(tx, plan));
+      print({ planId, planVersionId: versionId, version: nextVersion, tier });
+      return;
+    }
+
+    if (command === "sync") {
+      if (sourceDbPath === undefined) fail("sync: source database not found (see doctor)");
+      const progress = (msg: string) => process.stderr.write(`${JSON.stringify({ sync: msg })}\n`);
+      progress("ingest");
+      runIngest({
+        reader: new OpencodeDbReader(sourceDbPath as string),
+        database: opened.database, store: opened.store, deviceId,
+        options: {
+          dryRun: hasFlag(args, "dry-run"),
+          fullResync: hasFlag(args, "full-audit"),
+        },
+      });
+      progress("catalog");
+      if (hasFlag(args, "dry-run")) {
+        progress("dry-run: catalog fetch and pricing skipped");
+      } else {
+      const snapshotsBefore = opened.database.transaction((tx) =>
+        opened.store.listSnapshots(tx).filter((s) => s.sourceKind === "go"),
+      );
+      const latestGo = snapshotsBefore[snapshotsBefore.length - 1];
+      if (latestGo === undefined || isSnapshotStale(latestGo, Date.now(), 24 * 3600_000)) {
+        try {
+          const snapshot = await fetchCatalogSnapshot({
+            sourceKind: "go", fetchedAtMs: Date.now(),
+          });
+          opened.database.transaction((tx) => opened.store.saveSnapshot(tx, snapshot));
+        } catch (err) {
+          progress(`catalog fetch failed (continuing with existing snapshots): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      progress("price");
+      const snapshotsAll = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      const plansAll = opened.database.transaction((tx) => opened.store.listPlans(tx));
+      const pricedBefore = opened.database.transaction((tx) =>
+        opened.store.countCostRows(tx, "priced"),
+      );
+      runPricing({
+        database: opened.database, store: opened.store,
+        snapshots: snapshotsAll, plans: plansAll,
+        retroactive: pricedBefore === 0,
+      });
+      }
+      progress("reconcile");
+      // Fall through into the reconcile block below.
+    }
+
+    if (command === "reconcile" || command === "report" || command === "sync") {
+      const now = Date.now();
+      const data = opened.database.transaction((tx) => ({
+        facts: opened.store.listPricedFacts(tx),
+        snapshots: opened.store.listSnapshots(tx),
+        plans: opened.store.listPlans(tx),
+        pricedRows: opened.store.countCostRows(tx, "priced"),
+        unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+      }));
+      // Latest plan version effective now across all stored plans.
+      let version: Plan["versions"][number] | undefined;
+      for (const p of data.plans) {
+        const v = planVersionAt(p, now);
+        if (v !== undefined && (version === undefined || v.effectiveFromMs > version.effectiveFromMs)) {
+          version = v;
+        }
+      }
+      const tier = flag(args, "tier") ?? version?.tierKey ?? "go";
+      const coverage: Coverage = {
+        devicesIncluded: [deviceId],
+        complete: hasFlag(args, "coverage-complete"),
+      };
+      let provider: ProviderUsageSnapshot | undefined;
+      const usageFile = flag(args, "usage-file");
+      if (usageFile !== undefined) {
+        provider = JSON.parse(readFileSync(usageFile, "utf8")) as ProviderUsageSnapshot;
+      } else {
+        // Key resolution: explicit env first, then the owner's local
+        // OpenCode credential store. The token is never printed.
+        const apiKey =
+          process.env["MODELTTALLY_GO_API_KEY"] ??
+          (sourceDbPath !== undefined
+            ? readOpencodeGoAccessToken(sourceDbPath)
+            : undefined);
+        if (apiKey !== undefined && apiKey !== "") {
+          provider = await fetchGoUsage({ apiKey, capturedAtMs: now });
+        }
+      }
+
+      // Window specs: stored plan wins; otherwise derive grids from
+      // provider resetsAt (labelled); otherwise all-history (labelled).
+      const resetsOf = (key: string) =>
+        provider?.windows.find((w) => w.key === key)?.resetsAtMs;
+      let specs: readonly WindowSpec[];
+      let basis: string;
+      if (version !== undefined && version.windows.length > 0) {
+        specs = version.windows;
+        basis = "plan";
+      } else if (provider !== undefined) {
+        specs = [
+          { key: "rolling", kind: "fixed", lengthMs: 5 * 3600_000, anchorMs: resetsOf("rolling") ?? now, capPercent: 20 },
+          { key: "weekly", kind: "fixed", lengthMs: 7 * 24 * 3600_000, anchorMs: resetsOf("weekly") ?? mondayAnchorMs(now), capPercent: 50 },
+          { key: "monthly", kind: "calendarMonthly", anchorMs: resetsOf("monthly") ?? now, capPercent: 100 },
+        ];
+        basis = "derived_from_provider_resetsAt";
+      } else {
+        specs = [{ key: "monthly", kind: "calendarMonthly", anchorMs: now, capPercent: 100 }];
+        basis = "all_history_no_plan";
+      }
+      // Rolling grid anchored at the provider's actual rolling reset
+      // when known (plan-set time is not a provider window boundary).
+      const rollingReset = resetsOf("rolling");
+      if (rollingReset !== undefined) {
+        specs = specs.map((s) =>
+          s.key === "rolling" ? { ...s, anchorMs: rollingReset } : s,
+        );
+      }
+
+      const computedByWindow: Record<string, bigint> = {};
+      const windowRows: Array<Record<string, unknown>> = [];
+      const paces: ReturnType<typeof windowPace>[] = [];
+      let monthlyShares: ReturnType<typeof computedModelShares> = [];
+      let monthlyTotal = 0n;
+      const monthlyBasisCounts: Record<string, number> = {};
+      let monthlyExcludedFromQuota = 0;
+      for (const spec of specs) {
+        const interval =
+          basis === "all_history_no_plan"
+            ? { startMs: 0, endMs: Number.MAX_SAFE_INTEGER }
+            : windowInterval(spec, now);
+        const windowFacts = data.facts.filter(
+          (f) => f.timestampMs >= interval.startMs && f.timestampMs < interval.endMs,
+        );
+        const shares = computedModelShares({ facts: windowFacts, snapshots: data.snapshots, tierKey: tier });
+        const monthlyShareTotal = totalComputedShare(shares);
+        const windowPercent = windowPercentFromMonthlyShare(monthlyShareTotal, spec.capPercent);
+        computedByWindow[spec.key] = windowPercent;
+        const points = windowFacts.flatMap((f) => {
+          const share = factQuotaShareScaled(f, data.snapshots, tier);
+          return share === undefined
+            ? []
+            : [{ timestampMs: f.timestampMs, sharePercentScaled: share }];
+        });
+        const pace = windowPace({
+          spec, atMs: now, usage: points,
+          ...(basis === "all_history_no_plan" ? { intervalOverride: interval } : {}),
+        });
+        paces.push(pace);
+        if (spec.key === "monthly") {
+          monthlyShares = shares;
+          monthlyTotal = monthlyShareTotal;
+          monthlyExcludedFromQuota = countExcludedFromQuota(windowFacts, data.snapshots, tier);
+          for (const f of windowFacts) {
+            monthlyBasisCounts[f.pricingBasis] = (monthlyBasisCounts[f.pricingBasis] ?? 0) + 1;
+          }
+        }
+        windowRows.push({
+          key: spec.key,
+          interval,
+          capPercent: spec.capPercent,
+          computedPercentScaled: windowPercent,
+          monthlySharePercentScaled: monthlyShareTotal,
+          pace: {
+            capUsedPercentScaled: pace.capUsedPercentScaled,
+            minutesToReset: pace.minutesToReset,
+            ...(pace.minutesToExhaustionAtPace !== undefined
+              ? { minutesToExhaustionAtPace: pace.minutesToExhaustionAtPace }
+              : {}),
+          },
+        });
+      }
+      const tightest = tightestWindow(paces);
+
+      const residual = provider !== undefined
+        ? [
+            residualFromProvider({ provider, windowKey: "monthly", coverage }),
+            residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now }),
+          ]
+        : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
+      if (provider !== undefined) {
+        opened.database.transaction((tx) =>
+          opened.store.saveResidualObservation(tx, {
+            id: createUlid(now, randomBytes(10)),
+            accountScope: "opencode-go",
+            kind: "observed",
+            observedAtMs: now,
+            payloadJson: JSON.stringify(provider),
+          }),
+        );
+      }
+      const windowReconcile =
+        provider !== undefined
+          ? reconcileWindows({ computedByWindow, provider, coverage })
+          : [];
+      for (const row of windowRows) {
+        const match = windowReconcile.find((r) => r.windowKey === row["key"]);
+        if (match !== undefined) {
+          if (match.providerPercentScaled !== undefined) row["providerPercentScaled"] = match.providerPercentScaled;
+          if (match.diffPercentScaled !== undefined) row["diffPercentScaled"] = match.diffPercentScaled;
+          if (match.withinTolerance !== undefined) row["withinTolerance"] = match.withinTolerance;
+        }
+      }
+      const topShares = monthlyShares.slice(0, 5);
+      const topTotal = totalComputedShare(topShares);
+      print({
+        tier,
+        basis,
+        coverage,
+        tightestWindowKey: tightest?.spec.key ?? null,
+        windows: windowRows,
+        computedMonthlyPercentScaled: monthlyTotal,
+        topModelShares: topShares,
+        otherModelsPercentScaled: monthlyTotal - topTotal,
+        modelCount: monthlyShares.length,
+        ...(hasFlag(args, "verbose") ? { modelShares: monthlyShares } : {}),
+        pricingSummary: {
+          pricedRows: data.pricedRows,
+          unpricedRevisions: data.unpricedRevisions,
+          catalogStale: data.snapshots.some((s) => isSnapshotStale(s, now, 24 * 3600_000)),
+          monthlyBasisCounts,
+          excludedFromQuotaFacts: monthlyExcludedFromQuota,
+          ...(data.unpricedRevisions > 0
+            ? { note: "unpriced revisions are excluded from computed shares; strict-mode history needs price --retroactive" }
+            : {}),
+          ...((monthlyBasisCounts["retroactive_estimate"] ?? 0) > 0 ||
+          (monthlyBasisCounts["fallback_assumption"] ?? 0) > 0
+            ? {
+                seriesNote:
+                  "monthly shares include retroactive/fallback estimates — treat the comparison as an estimate, not proven drift",
+              }
+            : {}),
+        },
+        ...(provider !== undefined ? {} : { provider: null }),
+        residual,
+      });
+      return;
+    }
+
+    if (command === "import") {
+      const file = flag(args, "file");
+      if (file === undefined) fail("import: --file <envelope.json> is required");
+      let envelope: ReturnType<typeof buildExportEnvelope>;
+      try {
+        envelope = JSON.parse(readFileSync(file as string, "utf8")) as typeof envelope;
+      } catch {
+        fail(`import: cannot read envelope ${file}`);
+      }
+      const typed = envelope as unknown as ExportEnvelope;
+      const ok = verifyExportEnvelope(
+        typed,
+        (text) => createHash("sha256").update(text).digest("hex"),
+      );
+      if (!ok) fail("import: envelope checksum mismatch (tampered or wrong schema version)");
+      const payload = typed.payload as Record<string, unknown[]>;
+      const counts = opened.database.transaction((tx) =>
+        opened.store.importTables(tx, payload),
+      );
+      print({ imported: counts, sourceDeviceId: typed.deviceId, cursor: typed.cursor });
+      return;
+    }
+
+    if (command === "export") {
+      const out = flag(args, "out") ?? "modeltally-export.json";
+      const payload = opened.database.transaction((tx) => opened.store.exportTables(tx));
+      const state = opened.database.transaction((tx) =>
+        opened.store.getIngestState(tx, deviceId),
+      );
+      const envelope = buildExportEnvelope({
+        deviceId,
+        cursor: String(state?.cursorRowid ?? 0),
+        exportedAtMs: Date.now(),
+        payload,
+        hash: (text) => createHash("sha256").update(text).digest("hex"),
+      });
+      writeFileSync(out, JSON.stringify(envelope), "utf8");
+      print({ out, payloadChecksum: envelope.payloadChecksum, schemaVersion: envelope.schemaVersion });
+      return;
+    }
+
+    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|export|import)`);
+  } finally {
+    opened.database.close();
+  }
+}
+
+main().catch((err: unknown) => {
+  fail(err instanceof Error ? err.message : String(err));
+});

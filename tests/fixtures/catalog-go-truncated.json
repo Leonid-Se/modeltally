@@ -1,0 +1,89 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "object": "model",
+      "created": 1797265238,
+      "owned_by": "opencode",
+      "name": "DeepSeek V4.1 Flash (truncated fixture)",
+      "canonical_id": "deepseek-v4.1-flash",
+      "type": "chat",
+      "go": {
+        "monthly_usage": { "go": 100, "go-plus": 200, "go-teams": 105 },
+        "training": false,
+        "zdr": false,
+        "limited_regions": false,
+        "featured": true
+      },
+      "cost": {
+        "text": {
+          "input": { "price": 0.15, "cache": { "read": 0.003 } },
+          "output": { "price": 0.6 }
+        },
+        "multipliers": [
+          {
+            "when": {
+              "utc_days": { "in": ["mon", "tue", "wed", "thu", "fri"] },
+              "any": [
+                { "all": [ { "utc_hours": { "gte": "01:00" } }, { "utc_hours": { "lt": "04:00" } } ] },
+                { "all": [ { "utc_hours": { "gte": "06:00" } }, { "utc_hours": { "lt": "10:00" } } ] }
+              ]
+            },
+            "factor": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "glm-5.3",
+      "object": "model",
+      "created": 1797265238,
+      "owned_by": "opencode",
+      "name": "GLM 5.3 (truncated fixture)",
+      "go": {
+        "monthly_usage": { "go": 200, "go-plus": 400, "go-teams": 205 },
+        "training": true,
+        "zdr": false,
+        "limited_regions": false
+      },
+      "cost": {
+        "text": {
+          "input": { "price": 0.5, "cache": { "read": 0.05, "write": 0.625 } },
+          "output": { "price": 2 }
+        }
+      }
+    },
+    {
+      "id": "grok-4.7",
+      "object": "model",
+      "created": 1797265238,
+      "owned_by": "opencode",
+      "name": "Grok 4.7 (truncated fixture)",
+      "canonical_id": "grok-4.7",
+      "go": {
+        "monthly_usage": { "go": 15, "go-plus": 60, "go-teams": 20 },
+        "training": false,
+        "zdr": true,
+        "limited_regions": false
+      },
+      "cost": {
+        "text": {
+          "input": {
+            "price": 2,
+            "cache": { "read": 0.25 },
+            "overrides": [
+              { "when": { "context": { "gt": 200000 } }, "price": 4, "cache": { "read": 1 } }
+            ]
+          },
+          "output": {
+            "price": 10,
+            "overrides": [
+              { "when": { "context": { "gt": 200000 } }, "price": 12 }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+name: OpenCode schema nightly
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  schema-diff:
+    name: V2 schema diff vs committed snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install locked deps
+        run: npm ci
+      - name: Install latest OpenCode CLI
+        run: npm install -g opencode-ai@latest
+      - name: Probe OpenCode version
+        run: opencode --version || true
+      - name: Initialize OpenCode database (server boot creates storage)
+        run: |
+          timeout 25 opencode serve --port 4096 &> /tmp/opencode-serve.log || true
+          ls -la ~/.local/share/opencode/ || true
+      - name: Diff live schema against pinned snapshot
+        run: node scripts/schema-snapshot.mjs --check

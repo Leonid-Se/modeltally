@@ -1,0 +1,233 @@
+// Ports the core depends on. Adapters implement these; the domain
+// knows none of them. The source reader is read-only and runs each
+// ingest inside one read snapshot (one transaction).
+
+import type { DeviceId } from "../domain/identity.js";
+import type { EntityId } from "../domain/identity.js";
+import type { CatalogSnapshot } from "./catalog.js";
+import type { Plan, PlanVersion } from "../domain/plans.js";
+import type { StorageTransaction } from "../storage/port.js";
+import type { UnknownPriceReason } from "../domain/money.js";
+
+export interface SourceFingerprint {
+  readonly schemaHash: string;
+  readonly userVersion: number;
+  readonly dataVersion: number;
+  readonly fileSize: number;
+  readonly fileInode: number;
+  readonly headerChangeCounter: number;
+  readonly headerSchemaCookie: number;
+  /** WAL sidecar size + content hash (main-file header lags until checkpoint). */
+  readonly walSize: number;
+  readonly walHash: string;
+}
+
+/** One usage-bearing source row (assistant/compaction message). */
+export interface SourceMessageRow {
+  readonly rowid: number;
+  readonly id: string;
+  readonly sessionId: string;
+  readonly type: string;
+  readonly seq: number;
+  readonly timeCreatedMs: number;
+  readonly timeUpdatedMs: number;
+  readonly dataJson: string;
+}
+
+export interface SourceSessionRow {
+  readonly id: string;
+  readonly projectId: string;
+  readonly parentId?: string;
+  readonly title?: string;
+  readonly directory?: string;
+  readonly agent?: string;
+  readonly modelJson?: string;
+  readonly timeCreatedMs: number;
+  readonly timeUpdatedMs: number;
+}
+
+/** Read view inside one source snapshot transaction. */
+export interface SourceSnapshotReader {
+  fingerprint(): SourceFingerprint;
+  readMessages(afterRowid: number, limit: number): SourceMessageRow[];
+  /** Last `limit` usage-bearing rows in rowid order (tail recheck). */
+  readLastMessages(limit: number): SourceMessageRow[];
+  /** Usage rows after (afterUpdatedMs, afterRowid) in (time_updated,rowid) order (update tail). */
+  readMessagesUpdatedSince(
+    afterUpdatedMs: number,
+    afterRowid: number,
+    limit: number,
+  ): SourceMessageRow[];
+  maxTimeUpdated(): number;
+  readSession(id: string): SourceSessionRow | undefined;
+  maxRowid(): number;
+}
+
+export interface SourceReaderPort {
+  withSnapshot<T>(work: (reader: SourceSnapshotReader) => T): T;
+}
+
+/** Raw revision to append (identity/hash computed by the store layer). */
+export interface MessageRevisionInput {
+  readonly deviceId: DeviceId;
+  readonly messageId: string;
+  readonly srcRowid: number;
+  readonly sessionId: string;
+  readonly sourceType: string;
+  readonly seq: number;
+  readonly timeCreatedMs: number;
+  readonly timeUpdatedMs: number;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly variant?: string;
+  readonly storedCostText?: string;
+  readonly rawDataJson: string;
+  readonly rawHash: string;
+  readonly normVersion: string;
+  readonly normStatus: "ok" | "error";
+  readonly tokenCounts: ReadonlyArray<{
+    readonly kind: string;
+    readonly unit: string;
+    readonly count: bigint;
+  }>;
+}
+
+export interface IngestState {
+  readonly cursorRowid: number;
+  readonly fingerprintJson: string;
+}
+
+export interface IngestStorePort {
+  getIngestState(tx: StorageTransaction, deviceId: DeviceId): IngestState | undefined;
+  /** Returns true when a new revision row was inserted. */
+  insertRevision(tx: StorageTransaction, revision: MessageRevisionInput): boolean;
+  latestRawHash(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    messageId: string,
+  ): string | undefined;
+  setIngestState(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    state: IngestState,
+  ): void;
+  upsertSession(tx: StorageTransaction, deviceId: DeviceId, session: SourceSessionRow): void;
+  countRevisions(tx: StorageTransaction): number;
+}
+
+export interface CostRowInput {
+  readonly revisionId: EntityId;
+  readonly normVersion: string;
+  readonly algoVersion: string;
+  readonly snapshotId?: EntityId;
+  readonly planVersionId?: EntityId;
+  readonly status: "priced" | "unknown";
+  readonly unknownReason?: UnknownPriceReason;
+  readonly exactScaledUsd?: bigint;
+  readonly linesJson?: string;
+  /** at_time | retroactive_estimate | fallback_assumption. */
+  readonly pricingBasis?: string;
+}
+
+export interface StoredRevision {
+  readonly revisionId: EntityId;
+  readonly deviceId: DeviceId;
+  readonly messageId: string;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly timeCreatedMs: number;
+  readonly normStatus: "ok" | "error";
+  readonly tokenCounts: ReadonlyArray<{
+    readonly kind: string;
+    readonly unit: string;
+    readonly count: bigint;
+  }>;
+}
+
+export interface PricingStorePort {
+  listRevisionsForPricing(
+    tx: StorageTransaction,
+    afterRevisionId: string,
+    limit: number,
+  ): StoredRevision[];
+  insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean;
+  countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number;
+  /** Revisions with no priced cost row (the honest "unknown" count). */
+  countUnpricedRevisions(tx: StorageTransaction): number;
+}
+
+export interface CatalogStorePort {
+  saveSnapshot(tx: StorageTransaction, snapshot: CatalogSnapshot): boolean;
+  listSnapshots(tx: StorageTransaction): CatalogSnapshot[];
+  countSnapshots(tx: StorageTransaction): number;
+}
+
+export interface PlanStorePort {
+  savePlan(tx: StorageTransaction, plan: Plan): void;
+  listPlans(tx: StorageTransaction): Plan[];
+  planVersionById(
+    tx: StorageTransaction,
+    planVersionId: EntityId,
+  ): (PlanVersion & { readonly planId: string }) | undefined;
+}
+
+export interface ResidualObservationInput {
+  readonly id: EntityId;
+  readonly accountScope: string;
+  readonly kind: "observed" | "estimated";
+  readonly observedAtMs: number;
+  readonly payloadJson: string;
+}
+
+export interface SidecarStorePort
+  extends IngestStorePort, PricingStorePort, CatalogStorePort, PlanStorePort {
+  deviceId(tx: StorageTransaction): DeviceId | undefined;
+  setDeviceId(tx: StorageTransaction, deviceId: DeviceId): void;
+  saveResidualObservation(tx: StorageTransaction, row: ResidualObservationInput): boolean;
+  /**
+   * Revision ids already priced under (norm, algo), optionally only
+   * for the given pricing bases — lets a strict run supersede a
+   * retroactive estimate without double-counting (facts view picks
+   * the best basis per revision).
+   */
+  pricedRevisionKeys(
+    tx: StorageTransaction,
+    normVersion: string,
+    algoVersion: string,
+    bases?: readonly string[],
+  ): Set<string>;
+  /** All priced cost rows joined with revision facts, for reports/reconcile. */
+  listPricedFacts(tx: StorageTransaction): PricedFact[];
+  insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
+  exportTables(tx: StorageTransaction): Record<string, unknown[]>;
+  /** Idempotent import of an exported payload; returns inserted counts per table. */
+  importTables(
+    tx: StorageTransaction,
+    payload: Record<string, unknown[]>,
+  ): Record<string, number>;
+}
+
+export interface PricedFact {
+  readonly revisionId: EntityId;
+  readonly deviceId: DeviceId;
+  readonly messageId: string;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly timestampMs: number;
+  readonly exactScaledUsd: bigint;
+  readonly snapshotId?: EntityId;
+  readonly pricingBasis: string;
+}
+
+export interface DecisionEventInput {
+  readonly id: EntityId;
+  readonly shownAtMs: number;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly variant?: string;
+  readonly taskClass?: string;
+  readonly recommendationJson: string;
+  readonly reaction?: string;
+  readonly source: "manual" | "automatic";
+  readonly reason?: string;
+}

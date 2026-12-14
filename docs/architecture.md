@@ -1,7 +1,8 @@
 # Architecture
 
-Design foundation, recorded 2026-12-14. No runtime code yet; this
-document fixes the decisions that are expensive to retrofit.
+Design foundation, recorded 2026-12-14; phase-0 vertical slice
+implemented afterwards (see README status). This document fixes the
+decisions that are expensive to retrofit.
 
 ## Repository layout
 
