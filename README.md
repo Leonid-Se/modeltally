@@ -41,6 +41,7 @@ Status: design foundation. No runtime code yet.
   pricing engine, plan/window/residual model, decision journal.
 - Adapters: OpenCode database reader, catalog fetchers, CLI.
   A plugin-facing adapter may come later for model switching.
+- Fixed layout, pipeline and invariants: [docs/architecture.md](docs/architecture.md).
 
 ## Language and compatibility
 

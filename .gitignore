@@ -21,12 +21,17 @@ exports/
 sessions/
 
 # Secrets and local configuration
+# NOTE: keep these patterns narrow (no *token* / *secret* globs):
+# they would silently ignore legitimate sources such as tokens.ts.
 .env
 .env.*
 !.env.example
 auth.json
-*token*
-*secret*
+credentials.json
+*.token
+*.secret
+*.key
+*.pem
 
 # OS / editor noise
 .DS_Store

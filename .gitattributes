@@ -1,0 +1,21 @@
+* text=auto eol=lf
+
+# Windows batch files keep CRLF if they ever appear.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Binary artifacts: never normalize line endings.
+*.db binary
+*.db-wal binary
+*.db-shm binary
+*.sqlite binary
+*.sqlite-wal binary
+*.sqlite-shm binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.zip binary
+*.tar binary
+*.gz binary
