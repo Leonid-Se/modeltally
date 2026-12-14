@@ -14,6 +14,7 @@ import type { TokenKind } from "../../domain/tokens.js";
 import type {
   CatalogModel,
   CatalogSnapshot,
+  DateMultiplierRule,
   RateEntry,
   TimeMultiplierRule,
 } from "../../core/catalog.js";
@@ -22,7 +23,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-function dollarsToMicrosPerMillion(value: unknown): ListUsdMicrosPerMillionTokens | undefined {
+function dollarsToScaledMicros(value: unknown): ListUsdMicrosPerMillionTokens | undefined {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
   try {
     return parseListPriceUsdPerMillionTokens(String(value));
@@ -37,6 +38,25 @@ const WEEKDAY_INDEX: Record<string, number> = {
 
 function hhmm(v: unknown): string | undefined {
   return typeof v === "string" && /^\d{2}:\d{2}$/.test(v) ? v : undefined;
+}
+
+function parseDateMultipliers(cost: Record<string, unknown>): DateMultiplierRule[] {
+  const raw = cost["multipliers"];
+  if (!Array.isArray(raw)) return [];
+  const rules: DateMultiplierRule[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const factor = entry["factor"];
+    if (typeof factor !== "number" || !Number.isFinite(factor) || factor <= 0) continue;
+    const when = entry["when"];
+    if (!isRecord(when) || !isRecord(when["date"])) continue;
+    const gte = when["date"]["gte"];
+    if (typeof gte !== "string") continue;
+    const fromMs = Date.parse(gte);
+    if (!Number.isFinite(fromMs)) continue;
+    rules.push({ factorScaled: Math.round(factor * 10_000), fromMs });
+  }
+  return rules;
 }
 
 function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule[] {
@@ -122,27 +142,27 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
   const input = isRecord(textCost["input"]) ? textCost["input"] : undefined;
   const output = isRecord(textCost["output"]) ? textCost["output"] : undefined;
   if (input !== undefined) {
-    pushRate(rates, "input", dollarsToMicrosPerMillion(input["price"]), 0);
+    pushRate(rates, "input", dollarsToScaledMicros(input["price"]), 0);
     const cache = isRecord(input["cache"]) ? input["cache"] : undefined;
     if (cache !== undefined) {
-      pushRate(rates, "cache_read", dollarsToMicrosPerMillion(cache["read"]), 0);
+      pushRate(rates, "cache_read", dollarsToScaledMicros(cache["read"]), 0);
       // TTL-banded write prices (object) cannot be represented exactly
       // from aggregated counts: no rate -> pricing reports unknown.
-      pushRate(rates, "cache_write", dollarsToMicrosPerMillion(cache["write"]), 0);
+      pushRate(rates, "cache_write", dollarsToScaledMicros(cache["write"]), 0);
     }
     for (const tier of tiersOf(input)) {
-      pushRate(rates, "input", dollarsToMicrosPerMillion(tier.price), tier.minContext);
+      pushRate(rates, "input", dollarsToScaledMicros(tier.price), tier.minContext);
       const cache = isRecord(tier.cache) ? tier.cache : undefined;
       if (cache !== undefined) {
-        pushRate(rates, "cache_read", dollarsToMicrosPerMillion(cache["read"]), tier.minContext);
-        pushRate(rates, "cache_write", dollarsToMicrosPerMillion(cache["write"]), tier.minContext);
+        pushRate(rates, "cache_read", dollarsToScaledMicros(cache["read"]), tier.minContext);
+        pushRate(rates, "cache_write", dollarsToScaledMicros(cache["write"]), tier.minContext);
       }
     }
   }
   if (output !== undefined) {
-    pushRate(rates, "output", dollarsToMicrosPerMillion(output["price"]), 0);
+    pushRate(rates, "output", dollarsToScaledMicros(output["price"]), 0);
     for (const tier of tiersOf(output)) {
-      pushRate(rates, "output", dollarsToMicrosPerMillion(tier.price), tier.minContext);
+      pushRate(rates, "output", dollarsToScaledMicros(tier.price), tier.minContext);
     }
   }
   return rates;
@@ -178,7 +198,7 @@ export function parseOpenAiCatalog(input: {
       for (const [modality, kind] of Object.entries(MODALITY_KIND)) {
         const mod = cost[modality];
         if (isRecord(mod) && isRecord(mod["input"])) {
-          pushRate(rates, kind, dollarsToMicrosPerMillion(mod["input"]["price"]), 0);
+          pushRate(rates, kind, dollarsToScaledMicros(mod["input"]["price"]), 0);
         }
       }
     }
@@ -187,7 +207,7 @@ export function parseOpenAiCatalog(input: {
     if (go !== undefined && isRecord(go["monthly_usage"])) {
       goMonthlyUsageUsdMicros = {};
       for (const [tier, dollars] of Object.entries(go["monthly_usage"])) {
-        const micros = dollarsToMicrosPerMillion(dollars);
+        const micros = dollarsToScaledMicros(dollars);
         if (micros !== undefined) goMonthlyUsageUsdMicros[tier] = micros;
       }
       if (Object.keys(goMonthlyUsageUsdMicros).length === 0) goMonthlyUsageUsdMicros = undefined;
@@ -202,6 +222,9 @@ export function parseOpenAiCatalog(input: {
       rates,
       ...(goMonthlyUsageUsdMicros !== undefined ? { goMonthlyUsageUsdMicros } : {}),
       timeMultipliers: cost !== undefined ? parseTimeMultipliers(cost) : [],
+      ...(cost !== undefined && parseDateMultipliers(cost).length > 0
+        ? { dateMultipliers: parseDateMultipliers(cost) }
+        : {}),
       ...(go !== undefined
         ? {
             privacy: {
@@ -242,11 +265,39 @@ export function parseModelsDevCatalog(input: {
       if (!isRecord(modelRaw)) continue;
       const rates: RateEntry[] = [];
       const cost = isRecord(modelRaw["cost"]) ? modelRaw["cost"] : undefined;
+      const pushKinds = (c: Record<string, unknown>, tierMin: number) => {
+        pushRate(rates, "input", dollarsToScaledMicros(c["input"]), tierMin);
+        pushRate(rates, "output", dollarsToScaledMicros(c["output"]), tierMin);
+        pushRate(rates, "cache_read", dollarsToScaledMicros(c["cache_read"]), tierMin);
+        pushRate(rates, "cache_write", dollarsToScaledMicros(c["cache_write"]), tierMin);
+        // Explicit per-model reasoning rate wins over output fallback.
+        pushRate(rates, "reasoning", dollarsToScaledMicros(c["reasoning"]), tierMin);
+        pushRate(rates, "audio", dollarsToScaledMicros(c["input_audio"]), tierMin);
+      };
       if (cost !== undefined) {
-        pushRate(rates, "input", dollarsToMicrosPerMillion(cost["input"]), 0);
-        pushRate(rates, "output", dollarsToMicrosPerMillion(cost["output"]), 0);
-        pushRate(rates, "cache_read", dollarsToMicrosPerMillion(cost["cache_read"]), 0);
-        pushRate(rates, "cache_write", dollarsToMicrosPerMillion(cost["cache_write"]), 0);
+        pushKinds(cost, 0);
+        // Context tiers: [{..., tier:{type:"context", size:N}}] apply
+        // above the size threshold. Legacy context_over_200k is used
+        // only when no tiers array is present.
+        const tiersRaw = cost["tiers"];
+        if (Array.isArray(tiersRaw)) {
+          let unknownBound = false;
+          for (const tier of tiersRaw) {
+            if (!isRecord(tier) || !isRecord(tier["tier"])) { unknownBound = true; continue; }
+            if (tier["tier"]["type"] !== "context") { unknownBound = true; continue; }
+            const size = tier["tier"]["size"];
+            if (typeof size !== "number" || !Number.isFinite(size)) { unknownBound = true; continue; }
+            // models.dev tier bound is inclusive: the tier starts
+            // applying AT `size` tokens (SDK schema docs), unlike
+            // Zen/Go `when.context.gt` overrides which are strict.
+            pushKinds(tier, size);
+          }
+          // An uninterpretable tier bound cannot be safely ignored:
+          // base rates would misprice every long-context call.
+          if (unknownBound) rates.length = 0;
+        } else if (isRecord(cost["context_over_200k"])) {
+          pushKinds(cost["context_over_200k"], 200_001);
+        }
       }
       const canonicalRaw = modelRaw["canonical_model_id"];
       const canonicalId = typeof canonicalRaw === "string" ? canonicalRaw : undefined;

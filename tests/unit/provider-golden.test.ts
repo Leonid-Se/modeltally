@@ -131,6 +131,30 @@ describe("Zen golden provider", () => {
     }
   });
 
+  test("Zen date multiplier applies only on/after its date (UTC)", () => {
+    const snap = loadZen();
+    const model = resolveCatalogModel(snap, "opencode", "zen-test-tier");
+    assert.equal(model?.dateMultipliers?.length, 1);
+    const at = (ms: number) =>
+      priceMessage({
+        counts: counts({ input: 100_000 }),
+        timestampMs: ms,
+        providerId: "opencode",
+        modelId: "zen-test-tier",
+        snapshots: [snap],
+        options: { reasoningUsesOutputRate: true },
+      });
+    const before = at(Date.UTC(2026, 11, 31, 23, 59));
+    const after = at(Date.UTC(2027, 0, 1, 0, 0));
+    assert.equal(before.status, "priced");
+    assert.equal(after.status, "priced");
+    if (before.status === "priced" && after.status === "priced") {
+      assert.equal(before.lines[0]?.factorScaled, 10_000);
+      assert.equal(after.lines[0]?.factorScaled, 20_000);
+      assert.equal(after.exactScaledUsd, before.exactScaledUsd * 2n);
+    }
+  });
+
   test("zero-usage pricing respects source pinning (no cross-source snapshot)", () => {
     const zen = loadZen();
     // Zen snapshot contains no opencode-go model; a zero-usage Go
@@ -238,6 +262,148 @@ describe("BYOK golden providers (models.dev)", () => {
     });
     assert.equal(result.status, "unknown");
     if (result.status === "unknown") assert.equal(result.reason, "unknown_model");
+  });
+
+  test("models.dev tiers, legacy context_over_200k, explicit reasoning and audio rates", () => {
+    const snap = loadModelsDev();
+    const policy = policyForProvider("tiertest");
+    const opts = { reasoningUsesOutputRate: policy.reasoningUsesOutputRate };
+    // Below tier threshold: base rates; explicit reasoning rate (6) wins over output (10).
+    const small = priceMessage({
+      counts: counts({ input: 100_000, reasoning: 10_000 }),
+      timestampMs: FETCHED_AT + 60_000,
+      providerId: "tiertest",
+      modelId: "tiered-model",
+      snapshots: [snap],
+      options: opts,
+    });
+    assert.equal(small.status, "priced");
+    if (small.status === "priced") {
+      assert.equal(
+        small.lines.find((l) => l.kind === "reasoning")?.rateUsdMicrosPerMillionTokens,
+        6_000_000n,
+      );
+    }
+    // Above 200k context: tier rates apply (input 5, reasoning 12).
+    const large = priceMessage({
+      counts: counts({ input: 300_000, reasoning: 10_000 }),
+      timestampMs: FETCHED_AT + 60_000,
+      providerId: "tiertest",
+      modelId: "tiered-model",
+      snapshots: [snap],
+      options: opts,
+    });
+    assert.equal(large.status, "priced");
+    if (large.status === "priced") {
+      assert.equal(large.lines.find((l) => l.kind === "input")?.rateUsdMicrosPerMillionTokens, 5_000_000n);
+      assert.equal(large.lines.find((l) => l.kind === "reasoning")?.rateUsdMicrosPerMillionTokens, 12_000_000n);
+    }
+    // Audio input rate from input_audio.
+    const audio = priceMessage({
+      counts: [...counts({ input: 1000 }), tokenCount("audio", "tokens", 5000)],
+      timestampMs: FETCHED_AT + 60_000,
+      providerId: "tiertest",
+      modelId: "tiered-model",
+      snapshots: [snap],
+      options: opts,
+    });
+    assert.equal(audio.status, "priced");
+    if (audio.status === "priced") {
+      assert.equal(audio.lines.find((l) => l.kind === "audio")?.rateUsdMicrosPerMillionTokens, 3_000_000n);
+    }
+    // Boundary is inclusive: exactly 200_000 context tokens already
+    // price at the tier rate.
+    const boundary = priceMessage({
+      counts: counts({ input: 200_000 }),
+      timestampMs: FETCHED_AT + 60_000,
+      providerId: "tiertest",
+      modelId: "tiered-model",
+      snapshots: [snap],
+      options: opts,
+    });
+    assert.equal(boundary.status, "priced");
+    if (boundary.status === "priced") {
+      assert.equal(boundary.lines[0]?.rateUsdMicrosPerMillionTokens, 5_000_000n);
+    }
+    // Legacy context_over_200k applies when no tiers array exists.
+    const legacy = priceMessage({
+      counts: counts({ input: 250_000 }),
+      timestampMs: FETCHED_AT + 60_000,
+      providerId: "tiertest",
+      modelId: "legacy-model",
+      snapshots: [snap],
+      options: opts,
+    });
+    assert.equal(legacy.status, "priced");
+    if (legacy.status === "priced") {
+      assert.equal(legacy.lines[0]?.rateUsdMicrosPerMillionTokens, 2_500_000n);
+    }
+  });
+
+  test("unknown tier bound type drops model pricing instead of guessing", () => {
+    const snap = parseModelsDevCatalog({
+      payload: {
+        weird: {
+          models: {
+            "weird-model": {
+              cost: {
+                input: 1,
+                output: 2,
+                tiers: [{ input: 5, output: 9, tier: { type: "requests", size: 1000 } }],
+              },
+            },
+          },
+        },
+      },
+      sourceUrl: "https://example.invalid/api.json",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "weird",
+      snapshotId: ID,
+    });
+    const model = resolveCatalogModel(snap, "weird", "weird-model");
+    assert.equal(model?.rates.length, 0);
+  });
+
+  test("date multipliers use latest applicable rule; peak windows wrap midnight", () => {
+    const snap: CatalogSnapshot = {
+      id: ID,
+      sourceKind: "zen",
+      sourceUrl: "x",
+      fetchedAtMs: FETCHED_AT - 1000,
+      contentHash: "h",
+      models: [{
+        providerId: "opencode",
+        modelId: "wrap-model",
+        aliases: [],
+        rates: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: 1_000_000n as never, tierMinContextTokens: 0 }],
+        timeMultipliers: [{
+          factorScaled: 20_000,
+          utcDays: [0, 1, 2, 3, 4, 5, 6],
+          utcWindows: [{ start: "23:00", end: "01:00" }],
+        }],
+        dateMultipliers: [
+          { factorScaled: 30_000, fromMs: Date.UTC(2026, 0, 1) },
+          { factorScaled: 50_000, fromMs: Date.UTC(2026, 5, 1) },
+        ],
+      }],
+    };
+    const opts = { reasoningUsesOutputRate: true };
+    const infos = (ms: number) => {
+      const r = priceMessage({
+        counts: counts({ input: 1000 }),
+        timestampMs: ms,
+        providerId: "opencode",
+        modelId: "wrap-model",
+        snapshots: [snap],
+        options: opts,
+      });
+      assert.equal(r.status, "priced");
+      return r.status === "priced" ? r.lines[0]?.factorScaled : undefined;
+    };
+    // 2026-07-01 00:30 UTC: inside wrapped peak window, latest date rule = 5x, peak 2x -> 10x
+    assert.equal(infos(Date.UTC(2026, 6, 1, 0, 30)), 100_000);
+    // 2026-02-01 noon: no peak, latest date rule = 3x
+    assert.equal(infos(Date.UTC(2026, 1, 1, 12, 0)), 30_000);
   });
 
   test("pinned: anthropic message is not priced by a Zen-only snapshot set", () => {

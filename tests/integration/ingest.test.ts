@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -9,7 +10,10 @@ import { asDeviceId, createUlid } from "../../src/domain/identity.js";
 import { OpencodeDbReader } from "../../src/adapters/opencode-db/reader.js";
 import { SchemaGateError } from "../../src/adapters/opencode-db/reader.js";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { parseOpenAiCatalog } from "../../src/adapters/catalog/normalize.js";
+import {
+  parseModelsDevCatalog,
+  parseOpenAiCatalog,
+} from "../../src/adapters/catalog/normalize.js";
 import { runIngest } from "../../src/core/ingest.js";
 import { runPricing } from "../../src/core/pricing-run.js";
 import { snapshotInEffectAt } from "../../src/core/catalog.js";
@@ -231,7 +235,9 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
             rawDataJson: "{}", rawHash: "h1", normVersion: "v1", normStatus: "ok",
             tokenCounts: [],
           });
-          sidecar.store.setIngestState(tx, DEVICE, { cursorRowid: 1, fingerprintJson: "{}" });
+          sidecar.store.setIngestState(tx, DEVICE, {
+            cursorRowid: 1, updatedWatermarkMs: 0, identityJson: "{}", changeJson: "{}",
+          });
           throw new Error("simulated kill");
         }),
       );
@@ -379,7 +385,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         ] as const) {
           sidecar.store.insertCostRow(tx, {
             revisionId, normVersion: GO_TOKEN_NORM_VERSION,
-            algoVersion: PRICE_ALGO_VERSION, status: "priced",
+            algoVersion: PRICE_ALGO_VERSION,
             exactScaledUsd: amount, pricingBasis: basis,
           });
         }
@@ -405,7 +411,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       sidecar.database.transaction((tx) =>
         sidecar.store.insertCostRow(tx, {
           revisionId: rev2, normVersion: GO_TOKEN_NORM_VERSION,
-          algoVersion: PRICE_ALGO_VERSION, status: "priced",
+          algoVersion: PRICE_ALGO_VERSION,
           exactScaledUsd: 200n, pricingBasis: "at_time",
         }),
       );
@@ -444,7 +450,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       source.database.transaction((tx) =>
         source.store.insertCostRow(tx, {
           revisionId: revId, normVersion: GO_TOKEN_NORM_VERSION,
-          algoVersion: PRICE_ALGO_VERSION, status: "priced",
+          algoVersion: PRICE_ALGO_VERSION,
           exactScaledUsd: 100n, pricingBasis: "at_time",
         }),
       );
@@ -474,6 +480,56 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("fork copies are excluded from facts; deleted source rows are revoked on audit", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-parent", FETCHED_AT);
+    insertSession(db, "sess-fork", FETCHED_AT + 100_000, {
+      forkSessionId: "sess-parent",
+      forkBoundary: "msg-copied",
+    });
+    // Copied pre-fork history inside the fork session (time before fork creation)
+    insertMessage(db, {
+      id: "msg-copied", sessionId: "sess-fork", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 1000, tokens: { input: 5000 },
+    });
+    // Genuinely new work after the fork
+    insertMessage(db, {
+      id: "msg-after-fork", sessionId: "sess-fork", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 200_000, tokens: { input: 7000 },
+    });
+    insertMessage(db, {
+      id: "msg-will-delete", sessionId: "sess-parent", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 3000, tokens: { input: 9000 },
+    });
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      const snapshot = loadFixtureSnapshot();
+      sidecar.database.transaction((tx) => sidecar.store.saveSnapshot(tx, snapshot));
+      runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      runPricing({ database: sidecar.database, store: sidecar.store, snapshots: [snapshot] });
+      const facts1 = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      assert.deepEqual(
+        facts1.map((f) => f.messageId).sort(),
+        ["msg-after-fork", "msg-will-delete"],
+      );
+      // Delete a source row, then full-audit: it must leave the facts view.
+      db.prepare("DELETE FROM session_message WHERE id = 'msg-will-delete'").run();
+      const audit = runIngest({
+        reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+        options: { fullResync: true },
+      });
+      assert.equal(audit.revokedRevisions, 1);
+      const facts2 = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      assert.deepEqual(facts2.map((f) => f.messageId), ["msg-after-fork"]);
+    } finally {
+      sidecar.database.close();
+      db.close();
+    }
+  });
+
   test("read-only open of an outdated sidecar fails explicitly", () => {
     const root = tmpRoot();
     const path = join(root, "old.db");
@@ -491,7 +547,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     old.close();
     assert.throws(
       () => openSidecar(path, { create: false }),
-      /schema outdated.*pricing_basis/,
+      /schema_version 1 needs migration to 2/,
     );
     // create=true migrates it in place.
     const opened = openSidecar(path, { create: true });
@@ -520,6 +576,110 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     } finally {
       sidecar.database.close();
     }
+  });
+
+  test("clock moving backwards on an updated row is still caught within overlap", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-skew", FETCHED_AT);
+    insertMessage(db, {
+      id: "skew-1", sessionId: "sess-skew", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 60_000, tokens: { input: 10 },
+    });
+    insertMessage(db, {
+      id: "skew-2", sessionId: "sess-skew", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 120_000, tokens: { input: 10 },
+    });
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      // time_updated moves BACKWARD (+60k -> +30k) with changed data.
+      const updated = JSON.stringify({
+        model: { id: "glm-5.3", providerID: "opencode-go" },
+        tokens: { input: 4242, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        cost: 0,
+        time: { created: FETCHED_AT + 60_000, completed: FETCHED_AT + 30_000 },
+      });
+      db.prepare("UPDATE session_message SET data = ?, time_updated = ? WHERE id = 'skew-1'")
+        .run(updated, FETCHED_AT + 30_000);
+      const second = runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(second.revisionsInserted, 1);
+    } finally {
+      sidecar.database.close();
+      db.close();
+    }
+  });
+
+  test("sync command runs ingest+price+reconcile end to end (offline, seeded snapshots)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    const msgNow = Date.now();
+    insertSession(db, "sess-sync", msgNow - 7200_000);
+    insertMessage(db, {
+      id: "sync-go", sessionId: "sess-sync", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: msgNow - 3600_000, tokens: { input: 100_000, output: 10_000 },
+    });
+    insertMessage(db, {
+      id: "sync-zen", sessionId: "sess-sync", providerId: "opencode",
+      modelId: "zen-test-sonnet", timeCreatedMs: msgNow - 3300_000, tokens: { input: 50_000, output: 5_000 },
+    });
+    insertMessage(db, {
+      id: "sync-byok", sessionId: "sess-sync", providerId: "anthropic",
+      modelId: "claude-test", timeCreatedMs: msgNow - 3000_000, tokens: { input: 80_000, output: 8_000 },
+    });
+    db.close();
+    const sidecarPath = join(root, "sidecar.db");
+    const sidecar = openSidecar(sidecarPath, { create: true });
+    const now = Date.now();
+    const loadJson = (name: string) =>
+      JSON.parse(readFileSync(join(process.cwd(), "tests", "fixtures", name), "utf8")) as unknown;
+    const goSnap = loadFixtureSnapshot();
+    const zenSnap = parseOpenAiCatalog({
+      payload: loadJson("catalog-zen-truncated.json"),
+      sourceKind: "zen", providerId: "opencode",
+      sourceUrl: "https://example.invalid/zen/models",
+      fetchedAtMs: now, contentHash: "zen-seed", snapshotId: createUlid(now, new Uint8Array(10).fill(5)),
+    });
+    const mdSnap = parseModelsDevCatalog({
+      payload: loadJson("catalog-modelsdev-truncated.json"),
+      sourceUrl: "https://example.invalid/api.json",
+      fetchedAtMs: now, contentHash: "md-seed", snapshotId: createUlid(now, new Uint8Array(10).fill(6)),
+    });
+    sidecar.database.transaction((tx) => {
+      sidecar.store.saveSnapshot(tx, { ...goSnap, fetchedAtMs: now });
+      sidecar.store.saveSnapshot(tx, zenSnap);
+      sidecar.store.saveSnapshot(tx, mdSnap);
+    });
+    sidecar.database.close();
+    const usageFile = join(root, "usage.json");
+    writeFileSync(usageFile, JSON.stringify({
+      capturedAtMs: now,
+      windows: [
+        { key: "rolling", status: "ok", percent: 0, resetsAtMs: now + 3600_000 },
+        { key: "weekly", status: "ok", percent: 10, resetsAtMs: now + 3 * 86400_000 },
+        { key: "monthly", status: "ok", percent: 5, resetsAtMs: now + 20 * 86400_000 },
+      ],
+    }));
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const stdout = execFileSync(
+      process.execPath,
+      [cliPath, "sync", "--db", sourcePath, "--sidecar", sidecarPath, "--usage-file", usageFile],
+      { encoding: "utf8", env: { ...process.env, MODELTTALLY_GO_API_KEY: "" } },
+    );
+    const out = JSON.parse(stdout) as {
+      basis: string;
+      windows: Array<{ key: string }>;
+      listUsdByProvider: Array<{ providerId: string }>;
+      pricingSummary: { pricedRows: number };
+    };
+    assert.equal(out.basis, "derived_from_provider_resetsAt");
+    assert.deepEqual(out.windows.map((w) => w.key), ["rolling", "weekly", "monthly"]);
+    assert.ok(out.listUsdByProvider.some((p) => p.providerId === "opencode-go"));
+    assert.ok(out.listUsdByProvider.some((p) => p.providerId === "anthropic"));
+    assert.ok(out.pricingSummary.pricedRows >= 3);
   });
 
   test("schema gate rejects a database without the pinned V2 columns", () => {

@@ -235,9 +235,27 @@ describe("reconcile (synthetic provider breakdown, 3 models)", () => {
       },
       coverage: { devicesIncluded: [], complete: false },
     });
-    assert.equal(rows[0]?.withinTolerance, true);
+    // Incomplete coverage: no tolerance verdict, marked provisional.
+    assert.equal(rows[0]?.withinTolerance, undefined);
+    assert.equal(rows[0]?.provisional, true);
     assert.equal(rows[0]?.diffPercentScaled, 1_000_000n);
-    assert.equal(rows[1]?.withinTolerance, true);
+    assert.equal(rows[1]?.provisional, true);
+    // Provider percent is floored upstream: true value in [30, 31).
+    assert.equal(rows[0]?.providerPercentLowerScaled, 30_000_000n);
+    assert.equal(rows[0]?.providerPercentUpperExclusiveScaled, 31_000_000n);
+  });
+
+  test("complete coverage yields a tolerance verdict", () => {
+    const rows = reconcileWindows({
+      computedByWindow: { monthly: 31_500_000n },
+      provider: {
+        capturedAtMs: 1,
+        windows: [{ key: "monthly", status: "ok", percent: 30 }],
+      },
+      coverage: { devicesIncluded: [], complete: true },
+    });
+    assert.equal(rows[0]?.withinTolerance, true);
+    assert.equal(rows[0]?.provisional, undefined);
   });
 
   test("uncomputed window is absent, never a fabricated zero or drift", () => {
@@ -327,7 +345,7 @@ describe("export envelope", () => {
       payload: { token_count: [{ id: "a" }] },
       hash,
     });
-    assert.equal(envelope.schemaVersion, 1);
+    assert.equal(envelope.schemaVersion, 2);
     assert.equal(verifyExportEnvelope(envelope, hash), true);
     const tampered = { ...envelope, payload: { token_count: [{ id: "b" }] } };
     assert.equal(verifyExportEnvelope(tampered, hash), false);

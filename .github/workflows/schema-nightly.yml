@@ -22,10 +22,12 @@ jobs:
         # train (no session_v2 schema); the V2 schema the reader gates
         # on ships in GitHub v2.x releases (owner's v2.5.1 channel).
         run: |
-          TAG=$(curl -fsSL https://api.github.com/repos/anomalyco/opencode/releases/latest | grep '"tag_name"' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG=$(curl -fsSL https://api.github.com/repos/anomalyco/opencode/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin)['tag_name'])")
           echo "latest release: $TAG"
+          ASSET_URL="https://github.com/anomalyco/opencode/releases/download/$TAG/opencode-linux-x64.tar.gz"
+          curl -fsSLI "$ASSET_URL" > /dev/null || { echo "::error::release asset not found for $TAG at $ASSET_URL"; exit 1; }
           mkdir -p /tmp/oc-bin "$HOME/.opencode/bin"
-          curl -fsSL -o /tmp/oc-pkg.tar.gz "https://github.com/anomalyco/opencode/releases/download/$TAG/opencode-linux-x64.tar.gz"
+          curl -fsSL -o /tmp/oc-pkg.tar.gz "$ASSET_URL"
           tar -xzf /tmp/oc-pkg.tar.gz -C /tmp/oc-bin
           BIN=$(find /tmp/oc-bin -type f -name opencode | head -n 1)
           cp "$BIN" "$HOME/.opencode/bin/opencode"
@@ -37,5 +39,6 @@ jobs:
           export PATH="$HOME/.opencode/bin:$PATH"
           timeout 90 opencode run "ping" --model opencode/big-pickle || true
           ls -la ~/.local/share/opencode/ || true
+          test -f ~/.local/share/opencode/opencode.db || { echo "::error::OpenCode DB was not created at ~/.local/share/opencode/opencode.db"; exit 1; }
       - name: Diff live schema against pinned snapshot
         run: node scripts/schema-snapshot.mjs --check

@@ -18,9 +18,9 @@ import {
   type CatalogSnapshot,
   type RateEntry,
 } from "./catalog.js";
-import { sourceKindForProvider } from "./policy.js";
+import { POLICY_VERSION, sourceKindForProvider } from "./policy.js";
 
-export const PRICE_ALGO_VERSION = "pricing-v1";
+export const PRICE_ALGO_VERSION = `pricing-v1+${POLICY_VERSION}`;
 
 export interface PricedLine {
   readonly kind: TokenKind;
@@ -51,7 +51,11 @@ export type PriceResult =
       readonly snapshotId?: EntityId;
     };
 
-export type PricingBasis = "at_time" | "retroactive_estimate" | "fallback_assumption";
+export type PricingBasis =
+  | "at_time"
+  | "retroactive_estimate"
+  | "fallback_assumption"
+  | "no_usage";
 
 export interface PriceOptions {
   /** Reasoning tokens are priced at the output rate, per-provider policy. */
@@ -71,6 +75,10 @@ export interface PriceOptions {
   readonly sourceMode?: "pinned" | "fallback_latest";
   /** Apply catalog time multipliers (per-provider policy; default true). */
   readonly applyTimeMultipliers?: boolean;
+  /** Catalog provider key to resolve against (defaults to providerId). */
+  readonly catalogProviderId?: string;
+  /** Context-size definition for tier selection (per-provider policy). */
+  readonly contextTierDefinition?: string;
 }
 
 const WEEKDAY = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
@@ -86,9 +94,20 @@ function parseHhMm(value: string): number {
   return Number(match[1]) * 60 + Number(match[2]);
 }
 
-/** Product of all time-multiplier rules matching the instant (x10,000 each). */
+/** Product of all time multipliers plus the latest applicable date rule (x10,000 each). */
 export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
   let factor = 10_000;
+  // Date rules supersede, not accumulate: a later price change
+  // replaces the earlier factor instead of multiplying onto it.
+  let latestDateRule: { factorScaled: number; fromMs: number } | undefined;
+  for (const rule of model.dateMultipliers ?? []) {
+    if (atMs >= rule.fromMs && (latestDateRule === undefined || rule.fromMs > latestDateRule.fromMs)) {
+      latestDateRule = rule;
+    }
+  }
+  if (latestDateRule !== undefined) {
+    factor = Math.round((factor / 10_000) * latestDateRule.factorScaled);
+  }
   const day = WEEKDAY[new Date(atMs).getUTCDay()] as string;
   const minutes = minutesOfDayUtc(atMs);
   for (const rule of model.timeMultipliers) {
@@ -97,19 +116,34 @@ export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
     const inWindow = rule.utcWindows.some((w) => {
       const start = parseHhMm(w.start);
       const end = parseHhMm(w.end);
-      return minutes >= start && minutes < end;
+      // Windows crossing midnight (e.g. 23:00–01:00) wrap around.
+      return start <= end
+        ? minutes >= start && minutes < end
+        : minutes >= start || minutes < end;
     });
     if (inWindow) factor = Math.round((factor / 10_000) * rule.factorScaled);
   }
   return factor;
 }
 
-function contextTokensOf(counts: readonly TokenCount[]): bigint {
+function contextTokensOf(
+  counts: readonly TokenCount[],
+  definition: string | undefined,
+): bigint {
+  const def = definition ?? "input+cache_read+cache_write";
   let total = 0n;
   for (const c of counts) {
-    if (c.unit === "tokens" && (c.kind === "input" || c.kind === "cache_read" || c.kind === "cache_write")) {
-      total += c.count;
+    if (c.unit !== "tokens") continue;
+    const counted =
+      def === "input_only"
+        ? c.kind === "input"
+        : def === "input+cache_read+cache_write"
+          ? c.kind === "input" || c.kind === "cache_read" || c.kind === "cache_write"
+          : null;
+    if (counted === null) {
+      throw new RangeError(`pricing: unknown contextTierDefinition ${JSON.stringify(def)}`);
     }
+    if (counted) total += c.count;
   }
   return total;
 }
@@ -151,7 +185,7 @@ export function priceMessage(input: {
     return {
       status: "priced",
       snapshotId: snapshot?.id as EntityId,
-      pricingBasis: "at_time",
+      pricingBasis: "no_usage",
       lines: [],
       exactScaledUsd: 0n,
     };
@@ -178,8 +212,9 @@ export function priceMessage(input: {
   }
   let snapshot: CatalogSnapshot | undefined;
   let model: ReturnType<typeof resolveCatalogModel>;
+  const catalogProviderId = input.options.catalogProviderId ?? input.providerId;
   for (const candidate of eligible) {
-    const resolved = resolveCatalogModel(candidate, input.providerId, input.modelId);
+    const resolved = resolveCatalogModel(candidate, catalogProviderId, input.modelId);
     if (resolved !== undefined) {
       snapshot = candidate;
       model = resolved;
@@ -200,7 +235,7 @@ export function priceMessage(input: {
       : retroactive
         ? "retroactive_estimate"
         : "at_time";
-  const contextTokens = contextTokensOf(positive);
+  const contextTokens = contextTokensOf(positive, input.options.contextTierDefinition);
   const factorScaled =
     input.options.applyTimeMultipliers === false
       ? 10_000

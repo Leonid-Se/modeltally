@@ -96,9 +96,10 @@ export function residualFromProvider(input: {
     return { kind: "unknown", coverage: input.coverage };
   }
   const usedScaled = BigInt(Math.round(win.percent * 1_000_000));
+  const remaining = FULL_PERCENT_SCALED - usedScaled;
   return {
     kind: "observed",
-    remainingPercentScaled: FULL_PERCENT_SCALED - usedScaled,
+    remainingPercentScaled: remaining < 0n ? 0n : remaining,
     ...(win.resetsAtMs !== undefined ? { resetsAtMs: win.resetsAtMs } : {}),
     coverage: input.coverage,
     observedAtMs: input.provider.capturedAtMs,

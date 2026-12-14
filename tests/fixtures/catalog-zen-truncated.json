@@ -42,7 +42,10 @@
             ]
           }
         },
-        "audio": { "input": { "price": 4 } }
+        "audio": { "input": { "price": 4 } },
+        "multipliers": [
+          { "when": { "date": { "gte": "2027-01-01" } }, "factor": 2 }
+        ]
       }
     },
     {

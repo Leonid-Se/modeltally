@@ -39,6 +39,7 @@ export interface IngestReport {
   readonly revisionsUnchanged: number;
   readonly sessionsUpserted: number;
   readonly normErrors: number;
+  readonly revokedRevisions: number;
   readonly cursorRowid: number;
   readonly fingerprint: SourceFingerprint;
 }
@@ -114,31 +115,32 @@ function parseRow(row: SourceMessageRow): ParsedRow {
   };
 }
 
-interface StoredIngestMeta {
-  readonly fingerprint: SourceFingerprint;
-  readonly updatedWatermarkMs: number;
+function identityJsonOf(fp: SourceFingerprint): string {
+  return JSON.stringify({
+    schemaHash: fp.schemaHash,
+    userVersion: fp.userVersion,
+    headerSchemaCookie: fp.headerSchemaCookie,
+    fileInode: fp.fileInode,
+  });
 }
 
-function parseStoredMeta(json: string): StoredIngestMeta | undefined {
+function changeJsonOf(fp: SourceFingerprint): string {
+  return JSON.stringify({
+    walHash: fp.walHash,
+    walSize: fp.walSize,
+    fileSize: fp.fileSize,
+    dataVersion: fp.dataVersion,
+    headerChangeCounter: fp.headerChangeCounter,
+  });
+}
+
+function parseIdentity(json: string): Record<string, unknown> | undefined {
   try {
     const parsed = JSON.parse(json) as Record<string, unknown>;
-    if (typeof parsed["schemaHash"] === "string") {
-      // Legacy format: bare fingerprint, no watermark yet.
-      return { fingerprint: parsed as unknown as SourceFingerprint, updatedWatermarkMs: 0 };
-    }
-    const fp = parsed["fingerprint"] as Record<string, unknown> | undefined;
-    if (fp !== undefined && typeof fp["schemaHash"] === "string") {
-      return {
-        fingerprint: fp as unknown as SourceFingerprint,
-        updatedWatermarkMs: typeof parsed["updatedWatermarkMs"] === "number"
-          ? parsed["updatedWatermarkMs"]
-          : 0,
-      };
-    }
+    return typeof parsed["schemaHash"] === "string" ? parsed : undefined;
   } catch {
     return undefined;
   }
-  return undefined;
 }
 
 /**
@@ -147,14 +149,14 @@ function parseStoredMeta(json: string): StoredIngestMeta | undefined {
  * and must NOT reset the rowid cursor on a live database.
  */
 function sourceIdentityChanged(
-  stored: SourceFingerprint,
+  storedIdentity: Record<string, unknown>,
   current: SourceFingerprint,
 ): boolean {
   return (
-    stored.schemaHash !== current.schemaHash ||
-    stored.userVersion !== current.userVersion ||
-    stored.headerSchemaCookie !== current.headerSchemaCookie ||
-    stored.fileInode !== current.fileInode
+    storedIdentity["schemaHash"] !== current.schemaHash ||
+    storedIdentity["userVersion"] !== current.userVersion ||
+    storedIdentity["headerSchemaCookie"] !== current.headerSchemaCookie ||
+    storedIdentity["fileInode"] !== current.fileInode
   );
 }
 
@@ -178,13 +180,14 @@ export function runIngest(input: {
     const state = input.database.transaction((tx) =>
       input.store.getIngestState(tx, input.deviceId),
     );
+    const hadState = state !== undefined;
     if (state !== undefined) {
       cursor = state.cursorRowid;
-      const meta = parseStoredMeta(state.fingerprintJson);
-      if (meta !== undefined) {
-        fingerprintChanged = sourceIdentityChanged(meta.fingerprint, fingerprint);
-        watermark = fingerprintChanged ? 0 : meta.updatedWatermarkMs;
-      }
+      watermark = state.updatedWatermarkMs;
+      const identity = parseIdentity(state.identityJson);
+      fingerprintChanged =
+        identity === undefined ? true : sourceIdentityChanged(identity, fingerprint);
+      if (fingerprintChanged) watermark = 0;
     }
     if (fingerprintChanged) {
       cursor = 0; // identity changed: full resync (raws dedupe by hash)
@@ -258,7 +261,9 @@ export function runIngest(input: {
         }
         input.store.setIngestState(tx, input.deviceId, {
           cursorRowid: newCursor,
-          fingerprintJson: JSON.stringify({ fingerprint, updatedWatermarkMs: watermark }),
+          updatedWatermarkMs: watermark,
+          identityJson: identityJsonOf(fingerprint),
+          changeJson: changeJsonOf(fingerprint),
         });
       });
     };
@@ -288,11 +293,12 @@ export function runIngest(input: {
         messagesRead += tailRows.length;
         applyRows(tailRows, after);
       }
-      // On identity resync the main pass already read everything;
-      // the updated-since pass is only for cursor-retained runs.
-      // Paginate by (time_updated, rowid) until exhausted: a single
-      // capped batch would permanently skip rows beyond the cap.
-      if (!fingerprintChanged) {
+      // On identity resync (or the very first run) the main pass
+      // already read everything; the updated-since pass is only for
+      // cursor-retained runs with prior state. Paginate by
+      // (time_updated, rowid) until exhausted: a single capped
+      // batch would permanently skip rows beyond the cap.
+      if (!fingerprintChanged && hadState) {
         const batchSize = input.options?.updatedBatchSize ?? 1000;
         let updMs = Math.max(0, watermarkBefore - 3600_000);
         let updRowid = 0;
@@ -310,6 +316,18 @@ export function runIngest(input: {
       }
     }
 
+    // Full-audit revoke: on identity resync (or explicit --full-audit),
+    // revisions whose source rows were deleted/reverted away are
+    // marked revoked and drop out of the facts view. Append-only
+    // history is preserved; revocation is a flag, not deletion.
+    let revokedRevisions = 0;
+    if (!dryRun && fingerprintChanged) {
+      const keys = reader.readUsageKeys();
+      revokedRevisions = input.database.transaction((tx) =>
+        input.store.revokeMissingRevisions(tx, keys, Date.now()),
+      );
+    }
+
     return {
       dryRun,
       fingerprintChanged,
@@ -318,6 +336,7 @@ export function runIngest(input: {
       revisionsUnchanged,
       sessionsUpserted,
       normErrors: normErrorMessages.size,
+      revokedRevisions,
       cursorRowid: after,
       fingerprint,
     };

@@ -76,22 +76,37 @@ export function allowanceUnits(value: bigint | number): AllowanceUnits {
   return toNonNegativeBigInt(value, "allowance") as AllowanceUnits;
 }
 
-const DECIMAL_RE = /^(\d+)(?:\.(\d+))?$/;
+const DECIMAL_RE = /^(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
 
-/** Parses a non-negative decimal string into USD micros, exactly. */
+/**
+ * Parses a non-negative decimal string (including exponent notation,
+ * as produced by JS Number-to-string for per-token prices like
+ * "3e-6") into USD micros, exactly, by shifting the decimal point
+ * over the digit string. No floating point is involved.
+ */
 function parseUsdMicros(text: string, label: string): bigint {
   const match = DECIMAL_RE.exec(text.trim());
   if (match === null) {
     throw new RangeError(`money: invalid ${label} amount: ${JSON.stringify(text)}`);
   }
-  const whole = match[1] as string;
-  const fraction = match[2] ?? "";
-  if (fraction.length > 6) {
+  const exponent = match[3] !== undefined ? Number(match[3]) : 0;
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 1000) {
+    throw new RangeError(`money: ${label} exponent out of range: ${JSON.stringify(text)}`);
+  }
+  const digits = ((match[1] as string) + (match[2] ?? "")).replace(/^0+(?=\d)/, "");
+  // value = digits * 10^(exponent - fractionLen); micros = value * 10^6
+  const scale = exponent - (match[2] ?? "").length + 6;
+  const mantissa = BigInt(digits === "" ? "0" : digits);
+  if (scale >= 0) {
+    return mantissa * 10n ** BigInt(scale);
+  }
+  const divisor = 10n ** BigInt(-scale);
+  if (mantissa % divisor !== 0n) {
     throw new RangeError(
       `money: ${label} has more than 6 fractional digits and would require rounding: ${JSON.stringify(text)}`,
     );
   }
-  return BigInt(whole) * USD_MICROS_PER_DOLLAR + BigInt(fraction.padEnd(6, "0") || "0");
+  return mantissa / divisor;
 }
 
 export function parseSubscriptionPriceUsd(text: string): SubscriptionUsdMicros {

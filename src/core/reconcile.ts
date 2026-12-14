@@ -6,6 +6,7 @@
 // (100% = 100_000_000). Tolerance is ±2 percentage points.
 
 import type { DeviceId } from "../domain/identity.js";
+import { catalogProviderIdFor } from "./policy.js";
 
 /** Provider window usage as normalized by usage adapters (e.g. Go /usage). */
 export interface ProviderWindowUsage {
@@ -41,6 +42,8 @@ export interface ModelShareRow {
   readonly providerSharePercentScaled?: bigint;
   readonly diffPercentScaled?: bigint;
   readonly withinTolerance?: boolean;
+  /** True when coverage is incomplete: comparison is provisional, no tolerance verdict. */
+  readonly provisional?: boolean;
 }
 
 export interface WindowReconcileRow {
@@ -48,8 +51,12 @@ export interface WindowReconcileRow {
   /** Absent when this window was not computed (never fabricated as 0). */
   readonly computedPercentScaled?: bigint;
   readonly providerPercentScaled?: bigint;
+  /** Provider percents are floored integers upstream: true value in [lower, upper). */
+  readonly providerPercentLowerScaled?: bigint;
+  readonly providerPercentUpperExclusiveScaled?: bigint;
   readonly diffPercentScaled?: bigint;
   readonly withinTolerance?: boolean;
+  readonly provisional?: boolean;
   readonly coverage: Coverage;
 }
 
@@ -79,7 +86,11 @@ export function factQuotaShareScaled(
   // present, and only Go-source facts carry quota denominators.
   const snapshot = snapshots.find((s) => s.id === fact.snapshotId);
   if (snapshot === undefined || snapshot.sourceKind !== "go") return undefined;
-  const model = resolveCatalogModel(snapshot, fact.providerId, fact.modelId);
+  const model = resolveCatalogModel(
+    snapshot,
+    catalogProviderIdFor(fact.providerId),
+    fact.modelId,
+  );
   const denominator = model?.goMonthlyUsageUsdMicros?.[tierKey];
   if (denominator === undefined || denominator <= 0n) return undefined;
   return quotaSharePercentScaled(fact.exactScaledUsd, denominator);
@@ -139,6 +150,15 @@ export function reconcileModelShares(input: {
     const provider = input.providerByModel.get(`${row.providerId}\u0000${row.modelId}`);
     if (provider === undefined) return row;
     const diff = row.computedSharePercentScaled - provider;
+    if (!input.coverage.complete) {
+      // Incomplete coverage can never prove drift within tolerance.
+      return {
+        ...row,
+        providerSharePercentScaled: provider,
+        diffPercentScaled: diff,
+        provisional: true,
+      };
+    }
     return {
       ...row,
       providerSharePercentScaled: provider,
@@ -160,21 +180,44 @@ export function reconcileWindows(input: {
   const rows: WindowReconcileRow[] = [];
   for (const window of input.provider.windows) {
     const providerScaled = BigInt(Math.round(window.percent * 1_000_000));
+    // Go /usage percents are floored integers upstream: the true
+    // value lies in [percent, percent+1) percentage points.
+    const intervalFields =
+      Number.isInteger(window.percent)
+        ? {
+            providerPercentLowerScaled: providerScaled,
+            providerPercentUpperExclusiveScaled: providerScaled + PERCENT_SCALE,
+          }
+        : {};
     if (!(window.key in input.computedByWindow)) {
       // Not computed: report provider-only, never a fabricated zero.
       rows.push({
         windowKey: window.key,
         providerPercentScaled: providerScaled,
+        ...intervalFields,
         coverage: input.coverage,
       });
       continue;
     }
     const computed = input.computedByWindow[window.key] as bigint;
     const diff = computed - providerScaled;
+    if (!input.coverage.complete) {
+      rows.push({
+        windowKey: window.key,
+        computedPercentScaled: computed,
+        providerPercentScaled: providerScaled,
+        ...intervalFields,
+        diffPercentScaled: diff,
+        provisional: true,
+        coverage: input.coverage,
+      });
+      continue;
+    }
     rows.push({
       windowKey: window.key,
       computedPercentScaled: computed,
       providerPercentScaled: providerScaled,
+      ...intervalFields,
       diffPercentScaled: diff,
       withinTolerance: absBigint(diff) <= TOLERANCE_PERCENT_SCALED,
       coverage: input.coverage,

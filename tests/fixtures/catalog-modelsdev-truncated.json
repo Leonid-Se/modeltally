@@ -19,6 +19,29 @@
       }
     }
   },
+  "tiertest": {
+    "id": "tiertest",
+    "models": {
+      "tiered-model": {
+        "id": "tiered-model",
+        "cost": {
+          "input": 2, "output": 10, "cache_read": 0.2, "reasoning": 6, "input_audio": 3,
+          "tiers": [
+            { "input": 5, "output": 20, "cache_read": 0.5, "reasoning": 12, "tier": { "type": "context", "size": 200000 } }
+          ]
+        },
+        "limit": { "context": 1000000, "output": 128000 }
+      },
+      "legacy-model": {
+        "id": "legacy-model",
+        "cost": {
+          "input": 1, "output": 5,
+          "context_over_200k": { "input": 2.5, "output": 12.5 }
+        },
+        "limit": { "context": 500000, "output": 64000 }
+      }
+    }
+  },
   "google": {
     "id": "google",
     "models": {

@@ -179,11 +179,10 @@ async function main(): Promise<void> {
       const counts = opened.database.transaction((tx) => ({
         revisions: opened.store.countRevisions(tx),
         snapshots: opened.store.countSnapshots(tx),
-        staleSnapshots: opened.store
-          .listSnapshots(tx)
-          .filter((s) => isSnapshotStale(s, Date.now(), 24 * 3600_000)).length,
+        staleSnapshots: opened.store.countStaleSnapshots(tx, Date.now() - 24 * 3600_000),
         pricedRevisions: opened.store.countRevisions(tx) - opened.store.countUnpricedRevisions(tx),
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+        integrity: opened.store.integrityReport(tx),
       }));
       print({
         sourceDbPath: sourceDbPath ?? null,
@@ -327,7 +326,10 @@ async function main(): Promise<void> {
           ],
         }],
       };
-      opened.database.transaction((tx) => opened.store.savePlan(tx, plan));
+      const saved = opened.database.transaction((tx) => opened.store.savePlan(tx, plan));
+      if (!saved) {
+        fail(`plan set: version ${nextVersion} already exists for ${tier} (not saved)`);
+      }
       print({ planId, planVersionId: versionId, version: nextVersion, tier });
       return;
     }
@@ -404,6 +406,7 @@ async function main(): Promise<void> {
           version = v;
         }
       }
+      const tierAssumed = flag(args, "tier") === undefined && version === undefined;
       const tier = flag(args, "tier") ?? version?.tierKey ?? "go";
       const coverage: Coverage = {
         devicesIncluded: [deviceId],
@@ -539,6 +542,7 @@ async function main(): Promise<void> {
           if (match.providerPercentScaled !== undefined) row["providerPercentScaled"] = match.providerPercentScaled;
           if (match.diffPercentScaled !== undefined) row["diffPercentScaled"] = match.diffPercentScaled;
           if (match.withinTolerance !== undefined) row["withinTolerance"] = match.withinTolerance;
+          if (match.provisional !== undefined) row["provisional"] = match.provisional;
         }
       }
       const topShares = monthlyShares.slice(0, 5);
@@ -570,6 +574,7 @@ async function main(): Promise<void> {
         }));
       print({
         tier,
+        ...(tierAssumed ? { tierAssumed: true } : {}),
         basis,
         coverage,
         tightestWindowKey: tightest?.spec.key ?? null,
@@ -601,6 +606,23 @@ async function main(): Promise<void> {
         ...(provider !== undefined ? {} : { provider: null }),
         residual,
       });
+      return;
+    }
+
+    if (command === "backup") {
+      const out = flag(args, "out");
+      if (out === undefined) fail("backup: --out <path.db> is required");
+      opened.store.backupTo(out as string);
+      print({ backup: out });
+      return;
+    }
+
+    if (command === "delete-all") {
+      if (!hasFlag(args, "confirm")) {
+        fail("delete-all: --confirm is required (this deletes all sidecar data; the source DB is untouched)");
+      }
+      const counts = opened.database.transaction((tx) => opened.store.deleteAllData(tx));
+      print({ deleted: counts });
       return;
     }
 
@@ -645,7 +667,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|export|import)`);
+    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|export|import|backup|delete-all)`);
   } finally {
     opened.database.close();
   }

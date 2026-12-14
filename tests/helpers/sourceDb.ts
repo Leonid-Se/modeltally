@@ -54,6 +54,7 @@ export function createSourceDb(path: string, options?: { wal?: boolean; brokenSc
   db.exec(`
     CREATE TABLE session_v2 (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT,
+      fork_session_id TEXT, fork_boundary TEXT,
       title TEXT, directory TEXT, agent TEXT, model TEXT,
       time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
     );
@@ -80,11 +81,16 @@ export function createSourceDb(path: string, options?: { wal?: boolean; brokenSc
   return db;
 }
 
-export function insertSession(db: DatabaseSync, id: string, timeMs: number): void {
+export function insertSession(
+  db: DatabaseSync,
+  id: string,
+  timeMs: number,
+  fork?: { readonly forkSessionId: string; readonly forkBoundary?: string },
+): void {
   db.prepare(
-    `INSERT INTO session_v2(id, project_id, parent_id, title, directory, agent, model, time_created, time_updated)
-     VALUES (?, 'proj-test', NULL, 'test session', '/work/test', 'test-agent', NULL, ?, ?)`,
-  ).run(id, timeMs, timeMs);
+    `INSERT INTO session_v2(id, project_id, parent_id, fork_session_id, fork_boundary, title, directory, agent, model, time_created, time_updated)
+     VALUES (?, 'proj-test', NULL, ?, ?, 'test session', '/work/test', 'test-agent', NULL, ?, ?)`,
+  ).run(id, fork?.forkSessionId ?? null, fork?.forkBoundary ?? null, timeMs, timeMs);
 }
 
 export function insertMessage(db: DatabaseSync, spec: AssistantMessageSpec): number {

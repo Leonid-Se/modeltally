@@ -38,6 +38,8 @@ export interface SourceSessionRow {
   readonly id: string;
   readonly projectId: string;
   readonly parentId?: string;
+  readonly forkSessionId?: string;
+  readonly forkBoundary?: string;
   readonly title?: string;
   readonly directory?: string;
   readonly agent?: string;
@@ -59,6 +61,8 @@ export interface SourceSnapshotReader {
     limit: number,
   ): SourceMessageRow[];
   maxTimeUpdated(): number;
+  /** (message_id, rowid) of every usage-bearing source row (full audit). */
+  readUsageKeys(): ReadonlyArray<{ readonly messageId: string; readonly srcRowid: number }>;
   readSession(id: string): SourceSessionRow | undefined;
   maxRowid(): number;
 }
@@ -94,7 +98,11 @@ export interface MessageRevisionInput {
 
 export interface IngestState {
   readonly cursorRowid: number;
-  readonly fingerprintJson: string;
+  readonly updatedWatermarkMs: number;
+  /** Identity-only JSON (schemaHash/userVersion/schemaCookie/fileInode). */
+  readonly identityJson: string;
+  /** Change-signal JSON (WAL hash/size/counters) — diagnostics only. */
+  readonly changeJson: string;
 }
 
 export interface IngestStorePort {
@@ -113,6 +121,12 @@ export interface IngestStorePort {
   ): void;
   upsertSession(tx: StorageTransaction, deviceId: DeviceId, session: SourceSessionRow): void;
   countRevisions(tx: StorageTransaction): number;
+  /** Mark revisions whose source rows no longer exist (full audit). */
+  revokeMissingRevisions(
+    tx: StorageTransaction,
+    keys: readonly { readonly messageId: string; readonly srcRowid: number }[],
+    revokedAtMs: number,
+  ): number;
 }
 
 export interface CostRowInput {
@@ -120,13 +134,21 @@ export interface CostRowInput {
   readonly normVersion: string;
   readonly algoVersion: string;
   readonly snapshotId?: EntityId;
+  /** Provenance only (not part of cost identity). */
   readonly planVersionId?: EntityId;
-  readonly status: "priced" | "unknown";
-  readonly unknownReason?: UnknownPriceReason;
-  readonly exactScaledUsd?: bigint;
+  readonly exactScaledUsd: bigint;
   readonly linesJson?: string;
   /** at_time | retroactive_estimate | fallback_assumption. */
   readonly pricingBasis?: string;
+}
+
+export interface PricingAttemptInput {
+  readonly revisionId: EntityId;
+  readonly normVersion: string;
+  readonly algoVersion: string;
+  readonly snapshotId?: EntityId;
+  readonly pricingBasis?: string;
+  readonly reason: UnknownPriceReason;
 }
 
 export interface StoredRevision {
@@ -151,6 +173,7 @@ export interface PricingStorePort {
     limit: number,
   ): StoredRevision[];
   insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean;
+  insertPricingAttempt(tx: StorageTransaction, attempt: PricingAttemptInput): boolean;
   countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number;
   /** Revisions with no priced cost row (the honest "unknown" count). */
   countUnpricedRevisions(tx: StorageTransaction): number;
@@ -171,7 +194,8 @@ export interface CatalogStorePort {
 }
 
 export interface PlanStorePort {
-  savePlan(tx: StorageTransaction, plan: Plan): void;
+  /** Returns true when at least one new plan version was inserted. */
+  savePlan(tx: StorageTransaction, plan: Plan): boolean;
   listPlans(tx: StorageTransaction): Plan[];
   planVersionById(
     tx: StorageTransaction,
@@ -192,6 +216,15 @@ export interface SidecarStorePort
   deviceId(tx: StorageTransaction): DeviceId | undefined;
   setDeviceId(tx: StorageTransaction, deviceId: DeviceId): void;
   saveResidualObservation(tx: StorageTransaction, row: ResidualObservationInput): boolean;
+  integrityReport(tx: StorageTransaction): {
+    readonly integrityOk: boolean;
+    readonly foreignKeyViolations: number;
+  };
+  countStaleSnapshots(tx: StorageTransaction, cutoffMs: number): number;
+  /** Deletes all user data rows (keeps meta/schema_migration); returns per-table counts. */
+  deleteAllData(tx: StorageTransaction): Record<string, number>;
+  /** SQLite VACUUM INTO snapshot at path (outside any transaction). */
+  backupTo(path: string): void;
   /**
    * Revision ids already priced under (norm, algo), optionally only
    * for the given pricing bases — lets a strict run supersede a
@@ -230,6 +263,10 @@ export interface PricedFact {
 export interface DecisionEventInput {
   readonly id: EntityId;
   readonly shownAtMs: number;
+  /** Loose composite outcome linkage (no FK: decisions precede messages). */
+  readonly deviceId?: DeviceId;
+  readonly messageId?: string;
+  readonly sessionId?: string;
   readonly providerId?: string;
   readonly modelId?: string;
   readonly variant?: string;

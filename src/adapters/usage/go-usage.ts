@@ -93,6 +93,7 @@ export async function fetchGoUsage(input: {
     headers: {
       accept: "application/json",
       authorization: `Bearer ${input.apiKey}`,
+      "user-agent": "modeltally/0.0.1",
     },
   });
   if (res.status === 401) {
@@ -100,6 +101,9 @@ export async function fetchGoUsage(input: {
   }
   if (res.status === 403) {
     throw new GoUsageError("go usage: forbidden (403) — key has no active Go subscription");
+  }
+  if (res.status === 429) {
+    throw new GoUsageError("go usage: rate limited (429) — retry after a short wait");
   }
   if (!res.ok) {
     throw new GoUsageError(`go usage: GET failed with HTTP ${res.status}`);

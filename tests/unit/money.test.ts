@@ -56,10 +56,15 @@ describe("money parsing (exact, no silent rounding)", () => {
     assert.throws(() => parseListPriceUsdPerMillionTokens("1.1234567"), RangeError);
   });
 
-  test("rejects signs, exponents and junk", () => {
-    for (const bad of ["-1", "+1", "1e3", "", "abc", "1.", ".5", "1,5"]) {
+  test("rejects signs and junk; expands exponent notation exactly", () => {
+    for (const bad of ["-1", "+1", "", "abc", "1.", ".5", "1,5", "1e", "e-6", "NaN", "1e-30", "0.0000001"]) {
       assert.throws(() => parseBalanceUsd(bad), RangeError, bad);
     }
+    // Exponent forms JS produces for small per-token prices.
+    assert.equal(parseBalanceUsd("3e-6"), 3n);
+    assert.equal(parseBalanceUsd("1.5e3"), 1_500_000_000n);
+    assert.throws(() => parseBalanceUsd("1e-7"), RangeError); // 0.1 micro: not representable
+    assert.throws(() => parseBalanceUsd("2.5E-8"), RangeError);
   });
 
   test("allowance units parse as integers only", () => {

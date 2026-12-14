@@ -5,7 +5,7 @@
 
 import type { DeviceId } from "../domain/identity.js";
 
-export const EXPORT_SCHEMA_VERSION = 1;
+export const EXPORT_SCHEMA_VERSION = 2;
 
 export interface ExportEnvelope {
   readonly schemaVersion: number;

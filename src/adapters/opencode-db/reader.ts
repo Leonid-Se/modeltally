@@ -6,7 +6,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { openSync, readSync, closeSync, statSync, existsSync, readFileSync } from "node:fs";
+import { openSync, readSync, closeSync, statSync, existsSync } from "node:fs";
 import type {
   SourceFingerprint,
   SourceMessageRow,
@@ -61,6 +61,14 @@ interface SessionDbRow {
 export function schemaGate(
   db: DatabaseSync,
 ): void {
+  const messageSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_message'")
+    .get() as { sql?: string } | undefined;
+  if (messageSql?.sql !== undefined && /WITHOUT\s+ROWID/i.test(messageSql.sql)) {
+    throw new SchemaGateError(
+      "schema-gate: session_message is WITHOUT ROWID (rowid cursor unusable)",
+    );
+  }
   for (const [table, required] of Object.entries(REQUIRED_COLUMNS)) {
     const rows = db
       .prepare(`PRAGMA table_info(${JSON.stringify(table)})`)
@@ -105,9 +113,22 @@ function fingerprintOf(db: DatabaseSync, path: string): SourceFingerprint {
   let walSize = 0;
   let walHash = "";
   if (existsSync(walPath)) {
-    const walBytes = readFileSync(walPath);
-    walSize = walBytes.length;
-    walHash = createHash("sha256").update(walBytes).digest("hex");
+    // Change signal only (identity compare never uses it): hashing
+    // the whole WAL every snapshot is O(WAL) for no correctness gain.
+    // Size + mtime + header/first-frame bytes detect appends cheaply.
+    const walStat = statSync(walPath);
+    walSize = walStat.size;
+    const head = Buffer.alloc(Math.min(walSize, 4096));
+    const fd = openSync(walPath, "r");
+    try {
+      readSync(fd, head, 0, head.length, 0);
+    } finally {
+      closeSync(fd);
+    }
+    walHash = createHash("sha256")
+      .update(`${walSize}:${walStat.mtimeMs}:`)
+      .update(head)
+      .digest("hex");
   }
   return {
     schemaHash,
@@ -186,18 +207,37 @@ class SnapshotReader implements SourceSnapshotReader {
     return row.m;
   }
 
+  readUsageKeys(): ReadonlyArray<{ messageId: string; srcRowid: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, rowid FROM session_message
+         WHERE type IN (${USAGE_TYPES.map(() => "?").join(", ")})`,
+      )
+      .all(...USAGE_TYPES) as unknown as Array<{ id: string; rowid: number }>;
+    return rows.map((r) => ({ messageId: r.id, srcRowid: r.rowid }));
+  }
+
   readSession(id: string): SourceSessionRow | undefined {
+    // Fork columns exist on current builds but are optional in the
+    // gate: select them only when present.
+    const cols = this.db
+      .prepare("PRAGMA table_info(session_v2)")
+      .all() as Array<{ name: string }>;
+    const names = new Set(cols.map((c) => c.name));
+    const hasFork = names.has("fork_session_id") && names.has("fork_boundary");
     const row = this.db
       .prepare(
-        `SELECT id, project_id, parent_id, title, directory, agent, model, time_created, time_updated
+        `SELECT id, project_id, parent_id, title, directory, agent, model, time_created, time_updated${hasFork ? ", fork_session_id, fork_boundary" : ""}
          FROM session_v2 WHERE id = ?`,
       )
-      .get(id) as unknown as SessionDbRow | undefined;
+      .get(id) as unknown as (SessionDbRow & { fork_session_id?: string | null; fork_boundary?: string | null }) | undefined;
     if (row === undefined) return undefined;
     return {
       id: row.id,
       projectId: row.project_id,
       ...(row.parent_id !== null ? { parentId: row.parent_id } : {}),
+      ...(row.fork_session_id != null ? { forkSessionId: row.fork_session_id } : {}),
+      ...(row.fork_boundary != null ? { forkBoundary: row.fork_boundary } : {}),
       ...(row.title !== null ? { title: row.title } : {}),
       ...(row.directory !== null ? { directory: row.directory } : {}),
       ...(row.agent !== null ? { agent: row.agent } : {}),

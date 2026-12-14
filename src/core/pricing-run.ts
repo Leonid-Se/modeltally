@@ -78,14 +78,12 @@ export function runPricing(input: {
           planVersion !== undefined ? { planVersionId: planVersion.id } : {};
 
         if (rev.normStatus === "error") {
-          const inserted = input.store.insertCostRow(tx, {
+          const inserted = input.store.insertPricingAttempt(tx, {
             revisionId: rev.revisionId,
             normVersion: GO_TOKEN_NORM_VERSION,
             algoVersion: PRICE_ALGO_VERSION,
-            ...planFields,
-            status: "unknown",
-            unknownReason: "unknown_token_semantics",
             pricingBasis: runBasis,
+            reason: "unknown_token_semantics",
           });
           if (inserted) {
             unknown++;
@@ -111,6 +109,8 @@ export function runPricing(input: {
           snapshots: input.snapshots,
           options: {
             reasoningUsesOutputRate: policy.reasoningUsesOutputRate,
+            catalogProviderId: policy.catalogProviderId,
+            contextTierDefinition: policy.contextTierDefinition,
             applyTimeMultipliers: policy.peakAppliesToListUsd,
             ...(input.retroactive === true || input.fallback === true
               ? { snapshotMode: "latest" as const }
@@ -125,7 +125,6 @@ export function runPricing(input: {
             algoVersion: PRICE_ALGO_VERSION,
             ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
             ...planFields,
-            status: "priced",
             exactScaledUsd: result.exactScaledUsd,
             pricingBasis: result.pricingBasis,
             linesJson: JSON.stringify(
@@ -140,15 +139,13 @@ export function runPricing(input: {
             skipped++;
           }
         } else {
-          const inserted = input.store.insertCostRow(tx, {
+          const inserted = input.store.insertPricingAttempt(tx, {
             revisionId: rev.revisionId,
             normVersion: GO_TOKEN_NORM_VERSION,
             algoVersion: PRICE_ALGO_VERSION,
             ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
-            ...planFields,
-            status: "unknown",
-            unknownReason: result.reason,
             pricingBasis: runBasis,
+            reason: result.reason,
           });
           if (inserted) {
             unknown++;

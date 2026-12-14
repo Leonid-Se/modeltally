@@ -26,6 +26,12 @@ export interface TimeMultiplierRule {
   readonly utcWindows: ReadonlyArray<{ readonly start: string; readonly end: string }>;
 }
 
+export interface DateMultiplierRule {
+  /** Factor scaled by 10,000 (2.0 -> 20000), applies on/after `fromMs`. */
+  readonly factorScaled: number;
+  readonly fromMs: number;
+}
+
 export interface CatalogModel {
   readonly providerId: string;
   readonly modelId: string;
@@ -35,6 +41,8 @@ export interface CatalogModel {
   /** Go: monthly allowance denominator in USD micros per plan tier, if published. */
   readonly goMonthlyUsageUsdMicros?: Readonly<Record<string, bigint>>;
   readonly timeMultipliers: readonly TimeMultiplierRule[];
+  /** Date-effective price multipliers (e.g. scheduled price changes). */
+  readonly dateMultipliers?: readonly DateMultiplierRule[];
   readonly privacy?: {
     readonly training?: boolean;
     readonly zdr?: boolean;
@@ -127,7 +135,7 @@ function ratesSignature(model: CatalogModel): string {
         .map(([k, v]) => `${k}=${v}`)
         .join(",")
     : "";
-  return `${rates}|${monthly}|${JSON.stringify(model.timeMultipliers)}`;
+  return `${rates}|${monthly}|${JSON.stringify(model.timeMultipliers)}|${JSON.stringify(model.dateMultipliers ?? [])}|${JSON.stringify(model.privacy ?? {})}|${model.aliases.join(",")}`;
 }
 
 /** Model-level diff between two snapshots of the same source. */

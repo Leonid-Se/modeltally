@@ -10,19 +10,27 @@ export type PolicyStatus = "confirmed" | "assumed" | "unconfirmed";
 
 export interface ProviderPricingPolicy {
   readonly providerId: string;
+  /** Catalog provider key this billing provider resolves against. */
+  readonly catalogProviderId: string;
   readonly sourceKind: CatalogSourceKind;
   readonly normVersion: string;
   readonly reasoningUsesOutputRate: boolean;
   readonly reasoningStatus: PolicyStatus;
   /** Context size for tier selection: runtime definition key. */
-  readonly contextTierDefinition: "input+cache_read+cache_write";
+  readonly contextTierDefinition: string;
   readonly peakAppliesToListUsd: boolean;
-  readonly peakAppliesToAllowance: PolicyStatus;
-  readonly status: PolicyStatus;
 }
+
+/**
+ * Policy semantics version, embedded in PRICE_ALGO_VERSION. Any
+ * change to reasoning/tier/peak/source-pinning semantics MUST bump
+ * this so old cost rows are not silently reused under new rules.
+ */
+export const POLICY_VERSION = "policy1";
 
 export const DEFAULT_POLICY: ProviderPricingPolicy = {
   providerId: "*",
+  catalogProviderId: "*",
   sourceKind: "modelsdev",
   normVersion: "go-tokens-v1",
   // Major BYOK providers (Anthropic/OpenAI/Google) bill reasoning /
@@ -34,11 +42,9 @@ export const DEFAULT_POLICY: ProviderPricingPolicy = {
   reasoningStatus: "assumed",
   contextTierDefinition: "input+cache_read+cache_write",
   peakAppliesToListUsd: false,
-  peakAppliesToAllowance: "unconfirmed",
-  status: "assumed",
 };
 
-const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId"> = {
+const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId" | "catalogProviderId"> = {
   // Official provider documentation: reasoning/thinking tokens are
   // billed as output tokens at the model's output rate — Anthropic
   // (platform.claude.com/docs/en/build-with-claude/thinking: "the
@@ -53,44 +59,69 @@ const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId"> = {
   reasoningStatus: "confirmed",
   contextTierDefinition: "input+cache_read+cache_write",
   peakAppliesToListUsd: false,
-  peakAppliesToAllowance: "unconfirmed",
-  status: "assumed",
 };
 
+/**
+ * Explicit OpenCode providerID -> catalog provider key aliases.
+ * Empty by default (identity mapping): an alias is added only with
+ * proof the target catalog is the same billing source (e.g. a
+ * custom endpoint fronting the same provider). Fuzzy/prefix
+ * matching is deliberately rejected — a wrong guess silently
+ * prices with another provider's rates.
+ */
+export const CATALOG_PROVIDER_ALIASES: Readonly<Record<string, string>> = {};
+
+export function catalogProviderIdFor(providerId: string): string {
+  return CATALOG_PROVIDER_ALIASES[providerId] ?? providerId;
+}
+
 const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
-  anthropic: { ...BYOK_REASONING_CONFIRMED, providerId: "anthropic" },
-  openai: { ...BYOK_REASONING_CONFIRMED, providerId: "openai" },
-  google: { ...BYOK_REASONING_CONFIRMED, providerId: "google" },
+  anthropic: {
+    ...BYOK_REASONING_CONFIRMED,
+    providerId: "anthropic",
+    catalogProviderId: "anthropic",
+  },
+  openai: {
+    ...BYOK_REASONING_CONFIRMED,
+    providerId: "openai",
+    catalogProviderId: "openai",
+  },
+  google: {
+    ...BYOK_REASONING_CONFIRMED,
+    providerId: "google",
+    catalogProviderId: "google",
+  },
   "opencode-go": {
     providerId: "opencode-go",
+    catalogProviderId: "opencode-go",
     sourceKind: "go",
     normVersion: "go-tokens-v1",
     reasoningUsesOutputRate: true,
     reasoningStatus: "confirmed",
     contextTierDefinition: "input+cache_read+cache_write",
     peakAppliesToListUsd: true,
-    peakAppliesToAllowance: "assumed",
-    status: "confirmed",
   },
   opencode: {
     providerId: "opencode",
+    catalogProviderId: "opencode",
     sourceKind: "zen",
     normVersion: "go-tokens-v1",
     reasoningUsesOutputRate: true,
     reasoningStatus: "assumed",
     contextTierDefinition: "input+cache_read+cache_write",
     peakAppliesToListUsd: true,
-    peakAppliesToAllowance: "unconfirmed",
-    status: "assumed",
   },
 };
 
 export function policyForProvider(providerId: string): ProviderPricingPolicy {
-  return POLICIES[providerId] ?? {
-    ...DEFAULT_POLICY,
-    providerId,
-    sourceKind: "modelsdev",
-  };
+  return (
+    POLICIES[providerId] ?? {
+      ...DEFAULT_POLICY,
+      providerId,
+      catalogProviderId: catalogProviderIdFor(providerId),
+      sourceKind: "modelsdev",
+    }
+  );
 }
 
 /** Catalog source that is authoritative for a billing provider. */
