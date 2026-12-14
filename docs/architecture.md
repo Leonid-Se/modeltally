@@ -156,3 +156,29 @@ quality gain on scoped, test-driven steps.
   that step. Two consecutive failed iterations at Medium are
   the general trigger; a green run returns to Medium.
 - Xhigh/Max are not used on the routine phase-0 loop.
+
+## Review gates with other models
+
+External reviews use two critic models only (Savant and Beam)
+and happen at gates, not per commit. Terra was consulted once
+for the whole-project review and is reused only with a fresh
+owner permission.
+
+1. **After the skeleton** (money/token types, storage port,
+   schema-gate reader, first fixtures): Savant reviews the
+   contracts before ingest and pricing grow on top of them.
+2. **After the vertical slice** (pricing reconciles with
+   provider usage within about 2 percentage points on 2-3
+   models): independent review of pricing/reconcile code and
+   tests (Savant), plus Beam's simple-path check whether the
+   report already beats a hand-written script.
+3. **Before expansion**: new providers (Zen/BYOK token
+   normalization with golden fixtures) and before the plugin /
+   switching layer (enforce modes, cache guard). These are
+   the expensive-to-revert decisions and get both critics.
+
+Inside the product, probing new models follows the same
+discipline: when a catalog snapshot diff shows a new or changed
+model, candidates enter shadow runs on the owner's fixed tasks;
+with at least 2 verified outcomes they may advise, and enforce
+only much later after confirmed advice without overrides.
