@@ -372,6 +372,18 @@ async function main(): Promise<void> {
           progress(`catalog ${sourceKind} fetch failed (continuing): ${err instanceof Error ? err.message : String(err)}`);
         }
       }
+      const snapsAfter = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      const staleAfter = snapsAfter
+        .filter((s) => isSnapshotStale(s, Date.now(), 24 * 3600_000))
+        .map((s) => s.sourceKind);
+      const missingAfter = (["go", "zen", "modelsdev"] as const).filter(
+        (k) => !snapsAfter.some((s) => s.sourceKind === k),
+      );
+      if (staleAfter.length > 0 || missingAfter.length > 0) {
+        progress(
+          `catalog stale/missing after refresh: stale=[${[...new Set(staleAfter)].join(",")}] missing=[${missingAfter.join(",")}]`,
+        );
+      }
       progress("price");
       const snapshotsAll = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
       const plansAll = opened.database.transaction((tx) => opened.store.listPlans(tx));
@@ -542,11 +554,20 @@ async function main(): Promise<void> {
           if (match.providerPercentScaled !== undefined) row["providerPercentScaled"] = match.providerPercentScaled;
           if (match.diffPercentScaled !== undefined) row["diffPercentScaled"] = match.diffPercentScaled;
           if (match.withinTolerance !== undefined) row["withinTolerance"] = match.withinTolerance;
-          if (match.provisional !== undefined) row["provisional"] = match.provisional;
+          // Provisional labelling is summarized once at top level
+          // (reconcileSummary) instead of repeated on every row.
         }
       }
       const topShares = monthlyShares.slice(0, 5);
       const topTotal = totalComputedShare(topShares);
+      const provisionalWindows = windowReconcile.filter((r) => r.provisional === true).length;
+      const toleranceVerdict = !coverage.complete
+        ? "provisional"
+        : windowReconcile.some((r) => r.withinTolerance === false)
+          ? "breach"
+          : windowReconcile.some((r) => r.withinTolerance === true)
+            ? "within"
+            : "none";
       // List-USD spend by provider (all priced facts in the monthly
       // window): Go quota shares above are derived from the same
       // native costs; Zen/BYOK spend is visible here in balance USD.
@@ -575,6 +596,11 @@ async function main(): Promise<void> {
       print({
         tier,
         ...(tierAssumed ? { tierAssumed: true } : {}),
+        reconcileSummary: {
+          coverageComplete: coverage.complete,
+          provisionalWindows,
+          toleranceVerdict,
+        },
         basis,
         coverage,
         tightestWindowKey: tightest?.spec.key ?? null,
