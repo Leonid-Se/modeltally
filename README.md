@@ -64,6 +64,23 @@ No plugin or UI yet.
 - Python is welcome for ad-hoc analysis outside the product, but
   is not part of the shipped runtime.
 
+## Known limitations (phase 0)
+
+- One message with an unpriceable token kind (e.g. TTL-banded
+  cache-write with no single rate) prices as fully unknown — no
+  partial pricing yet. Cache TTL split, batch flags, service tier
+  and grounding charges are not recorded in the source database;
+  interactive local messages are assumed non-batch/standard tier.
+- Deleted source rows are revoked only on full-audit runs
+  (`sync --full-audit` / identity resync); session reverts are not
+  detected. Revoked rows stay in quota facts because the provider
+  already billed them — revocation marks active-content divergence.
+- Custom provider endpoints whose ID differs from the catalog key
+  price as unknown until an explicit alias is configured
+  (`providerAliases` in the config file).
+- `raw_data` retention is unbounded (no rotation yet); back up the
+  sidecar with `modeltally backup --out <file>` before experiments.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Third-party components, if copied in

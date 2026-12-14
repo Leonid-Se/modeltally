@@ -202,7 +202,7 @@ export class SqliteSidecar implements SidecarStorePort {
   getIngestState(tx: StorageTransaction, deviceId: DeviceId): IngestState | undefined {
     const row = this.one(
       tx,
-      `SELECT cursor_rowid, updated_watermark_ms, identity_json, change_json
+      `SELECT cursor_rowid, updated_watermark_ms, identity_json, change_json, last_full_resync_at
        FROM ingest_state WHERE device_id = ?`,
       [deviceId],
     );
@@ -212,20 +212,23 @@ export class SqliteSidecar implements SidecarStorePort {
       updatedWatermarkMs: Number(row["updated_watermark_ms"] ?? 0),
       identityJson: String(row["identity_json"] ?? "{}"),
       changeJson: String(row["change_json"] ?? "{}"),
+      lastFullResyncAt:
+        row["last_full_resync_at"] != null ? Number(row["last_full_resync_at"]) : null,
     };
   }
 
   setIngestState(tx: StorageTransaction, deviceId: DeviceId, state: IngestState): void {
     tx.execute(
-      `INSERT INTO ingest_state(device_id, cursor_rowid, updated_watermark_ms, identity_json, change_json, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO ingest_state(device_id, cursor_rowid, updated_watermark_ms, identity_json, change_json, last_full_resync_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(device_id) DO UPDATE SET cursor_rowid = excluded.cursor_rowid,
          updated_watermark_ms = excluded.updated_watermark_ms,
          identity_json = excluded.identity_json, change_json = excluded.change_json,
+         last_full_resync_at = COALESCE(excluded.last_full_resync_at, ingest_state.last_full_resync_at),
          updated_at = excluded.updated_at`,
       [
         deviceId, state.cursorRowid, state.updatedWatermarkMs,
-        state.identityJson, state.changeJson, Date.now(),
+        state.identityJson, state.changeJson, state.lastFullResyncAt ?? null, Date.now(),
       ],
     );
   }
@@ -462,11 +465,22 @@ export class SqliteSidecar implements SidecarStorePort {
   }
 
   countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number {
-    // v2: priced facts live in msg_cost, failed attempts in pricing_attempt.
+    // v2: priced facts live in msg_cost, failed attempts in
+    // pricing_attempt. Counts are for the CURRENT algo/norm only:
+    // after an algo/policy bump, stale rows must not masquerade as
+    // priced history (sync uses this to trigger retroactive reprice).
     const row =
       status === "unknown"
-        ? this.one(tx, "SELECT COUNT(*) AS c FROM pricing_attempt")
-        : this.one(tx, "SELECT COUNT(*) AS c FROM msg_cost");
+        ? this.one(
+            tx,
+            "SELECT COUNT(*) AS c FROM pricing_attempt WHERE algo_version = ? AND norm_version = ?",
+            [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+          )
+        : this.one(
+            tx,
+            "SELECT COUNT(*) AS c FROM msg_cost WHERE algo_version = ? AND norm_version = ?",
+            [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+          );
     return Number(row?.["c"] ?? 0);
   }
 
@@ -717,26 +731,7 @@ export class SqliteSidecar implements SidecarStorePort {
     return out;
   }
 
-  planVersionById(
-    tx: StorageTransaction,
-    planVersionId: EntityId,
-  ): (PlanVersion & { planId: string }) | undefined {
-    const row = this.one(
-      tx,
-      "SELECT plan_id, version, monthly_price_usd_micros, effective_from, tier_key, windows_json FROM plan_version WHERE id = ?",
-      [planVersionId],
-    );
-    if (row === undefined) return undefined;
-    return {
-      planId: String(row["plan_id"]),
-      id: planVersionId,
-      version: Number(row["version"]),
-      monthlyPriceUsdMicros: BigInt(String(row["monthly_price_usd_micros"])) as PlanVersion["monthlyPriceUsdMicros"],
-      effectiveFromMs: Number(row["effective_from"]),
-      tierKey: String(row["tier_key"]),
-      windows: JSON.parse(String(row["windows_json"])) as PlanVersion["windows"],
-    };
-  }
+
 
   saveResidualObservation(tx: StorageTransaction, row: ResidualObservationInput): boolean {
     const res = tx.execute(
@@ -784,7 +779,9 @@ export class SqliteSidecar implements SidecarStorePort {
                   ORDER BY c.priced_at DESC, c.rowid DESC) AS rn
          FROM msg_cost c JOIN src_message_revision r ON r.revision_id = c.revision_id
          WHERE c.algo_version = ? AND c.norm_version = ?
-           AND r.revoked_at IS NULL
+           -- NOTE: revoked (deleted-in-source) revisions intentionally
+           -- REMAIN in quota facts: the provider already billed them;
+           -- revocation marks active-content divergence, not spend.
            AND NOT EXISTS (
              -- Fork guard: pre-fork copies inside a forked session are
              -- history duplicates, not new spend (upstream stats agree).

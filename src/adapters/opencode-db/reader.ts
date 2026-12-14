@@ -197,16 +197,6 @@ class SnapshotReader implements SourceSnapshotReader {
     return rows.map(mapMessage);
   }
 
-  maxTimeUpdated(): number {
-    const row = this.db
-      .prepare(
-        `SELECT COALESCE(MAX(time_updated), 0) AS m FROM session_message
-         WHERE type IN (${USAGE_TYPES.map(() => "?").join(", ")})`,
-      )
-      .get(...USAGE_TYPES) as { m: number };
-    return row.m;
-  }
-
   readUsageKeys(): ReadonlyArray<{ messageId: string; srcRowid: number }> {
     const rows = this.db
       .prepare(

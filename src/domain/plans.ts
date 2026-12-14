@@ -2,7 +2,7 @@
 // Windows are intervals defined by (length, anchor, cap); calendar
 // monthly windows are anchored on the provider billing reset.
 
-import type { SubscriptionUsdMicros, AllowanceUnits } from "./money.js";
+import type { SubscriptionUsdMicros } from "./money.js";
 import type { EntityId } from "./identity.js";
 
 export type PlanId = EntityId;
@@ -118,13 +118,3 @@ export function planVersionAt(
   return best;
 }
 
-/** Allowance cap of a window in native units, when the cap is a whole-unit value. */
-export function windowCapAllowance(
-  spec: WindowSpec,
-  monthlyAllowance: AllowanceUnits,
-): AllowanceUnits {
-  // capPercent is a presentation-level number (e.g. 20), caps in whole
-  // allowance units use exact integer math on percent*100.
-  const scaled = BigInt(Math.round(spec.capPercent * 100));
-  return ((monthlyAllowance * scaled) / 10_000n) as AllowanceUnits;
-}

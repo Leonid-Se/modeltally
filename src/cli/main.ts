@@ -20,7 +20,11 @@ import { readOpencodeGoAccessToken } from "../adapters/usage/credential-token.js
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
-import { policyForProvider } from "../core/policy.js";
+import {
+  policyForProvider,
+  CATALOG_PROVIDER_ALIASES,
+} from "../core/policy.js";
+import { loadConfig, type ModeltallyConfig } from "./config.js";
 import {
   computedModelShares,
   countExcludedFromQuota,
@@ -117,11 +121,34 @@ function ensureDevice(opened: OpenedSidecar): DeviceId {
   });
 }
 
-function openCli(args: Args): { opened: OpenedSidecar; deviceId: DeviceId; sourceDbPath?: string; candidates: string[] } {
-  const cliDbPath = flag(args, "db") !== undefined ? undefined : tryOpencodeDbPath();
+function openCli(args: Args): {
+  opened: OpenedSidecar;
+  deviceId: DeviceId;
+  sourceDbPath?: string;
+  candidates: string[];
+  config: ModeltallyConfig;
+  staleMs: number;
+} {
+  const config = loadConfig(flag(args, "config") ?? process.env["MODELTTALLY_CONFIG"]);
+  if (config.providerAliases !== undefined) {
+    Object.assign(CATALOG_PROVIDER_ALIASES, config.providerAliases);
+  }
+  const configDb = config.paths?.opencodeDb ?? undefined;
+  const cliDbPath =
+    flag(args, "db") !== undefined || configDb !== undefined
+      ? undefined
+      : tryOpencodeDbPath();
   const resolved = resolvePaths({
-    ...(flag(args, "db") !== undefined ? { explicitDbPath: flag(args, "db") } : {}),
-    ...(flag(args, "sidecar") !== undefined ? { explicitSidecarPath: flag(args, "sidecar") } : {}),
+    ...(flag(args, "db") !== undefined
+      ? { explicitDbPath: flag(args, "db") }
+      : configDb !== undefined
+        ? { explicitDbPath: configDb }
+        : {}),
+    ...(flag(args, "sidecar") !== undefined
+      ? { explicitSidecarPath: flag(args, "sidecar") }
+      : config.paths?.sidecarDb != null
+        ? { explicitSidecarPath: config.paths.sidecarDb }
+        : {}),
     ...(cliDbPath !== undefined ? { opencodeCliDbPath: cliDbPath } : {}),
     env: process.env,
     homeDir: homedir(),
@@ -130,11 +157,14 @@ function openCli(args: Args): { opened: OpenedSidecar; deviceId: DeviceId; sourc
   });
   const opened = openSidecar(resolved.sidecarDbPath, { create: true });
   const deviceId = ensureDevice(opened);
+  const staleHours = config.catalogs?.maxAgeHours ?? 24;
   return {
     opened,
     deviceId,
     ...(resolved.sourceDbPath !== undefined ? { sourceDbPath: resolved.sourceDbPath } : {}),
     candidates: resolved.sourceDbCandidates,
+    config,
+    staleMs: staleHours * 3600_000,
   };
 }
 
@@ -161,7 +191,7 @@ async function main(): Promise<void> {
   const sub = args.positionals[1];
 
   if (command === "doctor") {
-    const { opened, deviceId, sourceDbPath, candidates } = openCli(args);
+    const { opened, deviceId, sourceDbPath, candidates, staleMs } = openCli(args);
     try {
       let fingerprint: unknown;
       if (sourceDbPath === undefined) {
@@ -179,7 +209,7 @@ async function main(): Promise<void> {
       const counts = opened.database.transaction((tx) => ({
         revisions: opened.store.countRevisions(tx),
         snapshots: opened.store.countSnapshots(tx),
-        staleSnapshots: opened.store.countStaleSnapshots(tx, Date.now() - 24 * 3600_000),
+        staleSnapshots: opened.store.countStaleSnapshots(tx, Date.now() - staleMs),
         pricedRevisions: opened.store.countRevisions(tx) - opened.store.countUnpricedRevisions(tx),
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
         integrity: opened.store.integrityReport(tx),
@@ -197,7 +227,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { opened, deviceId, sourceDbPath } = openCli(args);
+  const { opened, deviceId, sourceDbPath, config, staleMs } = openCli(args);
   try {
     if (command === "ingest") {
       if (sourceDbPath === undefined) fail("ingest: source database not found (see doctor)");
@@ -209,8 +239,8 @@ async function main(): Promise<void> {
         options: {
           dryRun: hasFlag(args, "dry-run"),
           fullResync: hasFlag(args, "full-audit"),
-          ...(flag(args, "chunk") !== undefined ? { chunkSize: Number(flag(args, "chunk")) } : {}),
-          ...(flag(args, "tail") !== undefined ? { tailRecheck: Number(flag(args, "tail")) } : {}),
+          chunkSize: Number(flag(args, "chunk") ?? config.ingest?.chunkSize ?? 500),
+          tailRecheck: Number(flag(args, "tail") ?? config.ingest?.tailRecheck ?? 300),
         },
       });
       print(report);
@@ -224,7 +254,11 @@ async function main(): Promise<void> {
         const now = Date.now();
         const snapshot = await fetchCatalogSnapshot({
           sourceKind,
-          ...(flag(args, "url") !== undefined ? { url: flag(args, "url") } : {}),
+          ...(flag(args, "url") !== undefined
+            ? { url: flag(args, "url") }
+            : config.catalogs?.[sourceKind] !== undefined
+              ? { url: config.catalogs[sourceKind] }
+              : {}),
           fetchedAtMs: now,
         });
         const diff = opened.database.transaction((tx) => {
@@ -247,7 +281,7 @@ async function main(): Promise<void> {
           sourceKind,
           models: snapshot.models.length,
           contentHash: snapshot.contentHash,
-          stale: isSnapshotStale(snapshot, now, 24 * 3600_000),
+          stale: isSnapshotStale(snapshot, now, staleMs),
           ...diff,
         });
         return;
@@ -256,7 +290,7 @@ async function main(): Promise<void> {
         const snapshots = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
         print(snapshots.map((s) => ({
           id: s.id, sourceKind: s.sourceKind, fetchedAtMs: s.fetchedAtMs,
-          models: s.models.length, stale: isSnapshotStale(s, Date.now(), 24 * 3600_000),
+          models: s.models.length, stale: isSnapshotStale(s, Date.now(), staleMs),
         })));
         return;
       }
@@ -359,7 +393,7 @@ async function main(): Promise<void> {
         const latest = snapshotsBefore
           .filter((s) => s.sourceKind === sourceKind)
           .at(-1);
-        if (latest !== undefined && !isSnapshotStale(latest, Date.now(), 24 * 3600_000)) {
+        if (latest !== undefined && !isSnapshotStale(latest, Date.now(), staleMs)) {
           continue;
         }
         try {
@@ -374,7 +408,7 @@ async function main(): Promise<void> {
       }
       const snapsAfter = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
       const staleAfter = snapsAfter
-        .filter((s) => isSnapshotStale(s, Date.now(), 24 * 3600_000))
+        .filter((s) => isSnapshotStale(s, Date.now(), staleMs))
         .map((s) => s.sourceKind);
       const missingAfter = (["go", "zen", "modelsdev"] as const).filter(
         (k) => !snapsAfter.some((s) => s.sourceKind === k),
@@ -431,13 +465,18 @@ async function main(): Promise<void> {
       } else {
         // Key resolution: explicit env first, then the owner's local
         // OpenCode credential store. The token is never printed.
+        const apiKeyEnv = config.usage?.apiKeyEnv ?? "MODELTTALLY_GO_API_KEY";
         const apiKey =
-          process.env["MODELTTALLY_GO_API_KEY"] ??
+          process.env[apiKeyEnv] ??
           (sourceDbPath !== undefined
             ? readOpencodeGoAccessToken(sourceDbPath)
             : undefined);
         if (apiKey !== undefined && apiKey !== "") {
-          provider = await fetchGoUsage({ apiKey, capturedAtMs: now });
+          provider = await fetchGoUsage({
+            apiKey,
+            capturedAtMs: now,
+            ...(config.usage?.goUrl !== undefined ? { url: config.usage.goUrl } : {}),
+          });
         }
       }
 
@@ -615,7 +654,7 @@ async function main(): Promise<void> {
           pricedRows: data.pricedRows,
           unpricedRevisions: data.unpricedRevisions,
           unpricedByProvider: data.unpricedByProvider,
-          catalogStale: data.snapshots.some((s) => isSnapshotStale(s, now, 24 * 3600_000)),
+          catalogStale: data.snapshots.some((s) => isSnapshotStale(s, now, staleMs)),
           monthlyBasisCounts,
           excludedFromQuotaFacts: monthlyExcludedFromQuota,
           ...(data.unpricedRevisions > 0

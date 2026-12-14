@@ -323,8 +323,18 @@ export function runIngest(input: {
     let revokedRevisions = 0;
     if (!dryRun && fingerprintChanged) {
       const keys = reader.readUsageKeys();
+      const resyncAt = Date.now();
       revokedRevisions = input.database.transaction((tx) =>
-        input.store.revokeMissingRevisions(tx, keys, Date.now()),
+        input.store.revokeMissingRevisions(tx, keys, resyncAt),
+      );
+      input.database.transaction((tx) =>
+        input.store.setIngestState(tx, input.deviceId, {
+          cursorRowid: after,
+          updatedWatermarkMs: watermark,
+          identityJson: identityJsonOf(fingerprint),
+          changeJson: changeJsonOf(fingerprint),
+          lastFullResyncAt: resyncAt,
+        }),
       );
     }
 

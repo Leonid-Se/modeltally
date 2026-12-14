@@ -5,7 +5,7 @@
 import type { DeviceId } from "../domain/identity.js";
 import type { EntityId } from "../domain/identity.js";
 import type { CatalogSnapshot } from "./catalog.js";
-import type { Plan, PlanVersion } from "../domain/plans.js";
+import type { Plan } from "../domain/plans.js";
 import type { StorageTransaction } from "../storage/port.js";
 import type { UnknownPriceReason } from "../domain/money.js";
 
@@ -60,7 +60,6 @@ export interface SourceSnapshotReader {
     afterRowid: number,
     limit: number,
   ): SourceMessageRow[];
-  maxTimeUpdated(): number;
   /** (message_id, rowid) of every usage-bearing source row (full audit). */
   readUsageKeys(): ReadonlyArray<{ readonly messageId: string; readonly srcRowid: number }>;
   readSession(id: string): SourceSessionRow | undefined;
@@ -99,6 +98,7 @@ export interface MessageRevisionInput {
 export interface IngestState {
   readonly cursorRowid: number;
   readonly updatedWatermarkMs: number;
+  readonly lastFullResyncAt?: number | null;
   /** Identity-only JSON (schemaHash/userVersion/schemaCookie/fileInode). */
   readonly identityJson: string;
   /** Change-signal JSON (WAL hash/size/counters) — diagnostics only. */
@@ -197,10 +197,6 @@ export interface PlanStorePort {
   /** Returns true when at least one new plan version was inserted. */
   savePlan(tx: StorageTransaction, plan: Plan): boolean;
   listPlans(tx: StorageTransaction): Plan[];
-  planVersionById(
-    tx: StorageTransaction,
-    planVersionId: EntityId,
-  ): (PlanVersion & { readonly planId: string }) | undefined;
 }
 
 export interface ResidualObservationInput {

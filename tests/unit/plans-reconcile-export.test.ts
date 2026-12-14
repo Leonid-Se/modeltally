@@ -5,12 +5,10 @@ import { asDeviceId, asUlid } from "../../src/domain/identity.js";
 import { subscriptionPriceUsdMicros } from "../../src/domain/money.js";
 import {
   planVersionAt,
-  windowCapAllowance,
   windowInterval,
   type Plan,
   type WindowSpec,
 } from "../../src/domain/plans.js";
-import { allowanceUnits } from "../../src/domain/money.js";
 import {
   residualEstimated,
   residualFromProvider,
@@ -111,12 +109,6 @@ describe("plan versions and caps", () => {
     assert.equal(planVersionAt(plan, 5000)?.version, 2);
   });
 
-  test("window cap allowance is exact integer percent", () => {
-    const spec: WindowSpec = {
-      key: "rolling", kind: "fixed", lengthMs: 1000, anchorMs: 0, capPercent: 20,
-    };
-    assert.equal(windowCapAllowance(spec, allowanceUnits(1500)), allowanceUnits(300));
-  });
 });
 
 describe("pace and residual", () => {

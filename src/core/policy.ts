@@ -13,7 +13,6 @@ export interface ProviderPricingPolicy {
   /** Catalog provider key this billing provider resolves against. */
   readonly catalogProviderId: string;
   readonly sourceKind: CatalogSourceKind;
-  readonly normVersion: string;
   readonly reasoningUsesOutputRate: boolean;
   readonly reasoningStatus: PolicyStatus;
   /** Context size for tier selection: runtime definition key. */
@@ -32,7 +31,6 @@ export const DEFAULT_POLICY: ProviderPricingPolicy = {
   providerId: "*",
   catalogProviderId: "*",
   sourceKind: "modelsdev",
-  normVersion: "go-tokens-v1",
   // Major BYOK providers (Anthropic/OpenAI/Google) bill reasoning /
   // thinking tokens as output tokens. Assumed globally for
   // models.dev-sourced providers, not per-provider confirmed: the
@@ -54,7 +52,6 @@ const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId" | "cata
   // usage.output_tokens), Google (ai.google.dev/gemini-api/docs/pricing:
   // "Output price (including thinking tokens)").
   sourceKind: "modelsdev",
-  normVersion: "go-tokens-v1",
   reasoningUsesOutputRate: true,
   reasoningStatus: "confirmed",
   contextTierDefinition: "input+cache_read+cache_write",
@@ -95,8 +92,7 @@ const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
     providerId: "opencode-go",
     catalogProviderId: "opencode-go",
     sourceKind: "go",
-    normVersion: "go-tokens-v1",
-    reasoningUsesOutputRate: true,
+      reasoningUsesOutputRate: true,
     reasoningStatus: "confirmed",
     contextTierDefinition: "input+cache_read+cache_write",
     peakAppliesToListUsd: true,
@@ -105,8 +101,7 @@ const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
     providerId: "opencode",
     catalogProviderId: "opencode",
     sourceKind: "zen",
-    normVersion: "go-tokens-v1",
-    reasoningUsesOutputRate: true,
+      reasoningUsesOutputRate: true,
     reasoningStatus: "assumed",
     contextTierDefinition: "input+cache_read+cache_write",
     peakAppliesToListUsd: true,

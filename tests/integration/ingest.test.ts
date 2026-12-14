@@ -515,7 +515,9 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         facts1.map((f) => f.messageId).sort(),
         ["msg-after-fork", "msg-will-delete"],
       );
-      // Delete a source row, then full-audit: it must leave the facts view.
+      // Delete a source row, then full-audit: the revision is revoked
+      // (active-content divergence) but STAYS in quota facts — the
+      // provider already billed it; deleting locally is not a refund.
       db.prepare("DELETE FROM session_message WHERE id = 'msg-will-delete'").run();
       const audit = runIngest({
         reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
@@ -523,7 +525,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       });
       assert.equal(audit.revokedRevisions, 1);
       const facts2 = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
-      assert.deepEqual(facts2.map((f) => f.messageId), ["msg-after-fork"]);
+      assert.deepEqual(
+        facts2.map((f) => f.messageId).sort(),
+        ["msg-after-fork", "msg-will-delete"],
+      );
     } finally {
       sidecar.database.close();
       db.close();
