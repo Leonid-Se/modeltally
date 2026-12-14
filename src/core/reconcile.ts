@@ -6,6 +6,7 @@
 // (100% = 100_000_000). Tolerance is ±2 percentage points.
 
 import type { DeviceId } from "../domain/identity.js";
+import type { Plan } from "../domain/plans.js";
 import { catalogProviderIdFor } from "./policy.js";
 
 /** Provider window usage as normalized by usage adapters (e.g. Go /usage). */
@@ -70,6 +71,23 @@ export interface ShareFact {
   readonly exactScaledUsd: bigint;
   readonly snapshotId?: string;
   readonly pricingBasis?: string;
+  readonly planVersionId?: string;
+}
+
+/** Tier key for a fact: its attributed plan version wins over the caller default. */
+function tierKeyForFact(
+  fact: ShareFact,
+  plans: readonly Plan[] | undefined,
+  fallbackTierKey: string,
+): string {
+  if (fact.planVersionId !== undefined && plans !== undefined) {
+    for (const plan of plans) {
+      for (const version of plan.versions) {
+        if (version.id === fact.planVersionId) return version.tierKey;
+      }
+    }
+  }
+  return fallbackTierKey;
 }
 
 /** Monthly-allowance share (percent scaled by 1e6) of one priced fact. */
@@ -77,6 +95,7 @@ export function factQuotaShareScaled(
   fact: ShareFact,
   snapshots: readonly CatalogSnapshot[],
   tierKey: string,
+  plans?: readonly Plan[],
 ): bigint | undefined {
   if (fact.providerId === undefined || fact.modelId === undefined) return undefined;
   // Fallback estimates never contribute to quota share, whatever
@@ -91,7 +110,8 @@ export function factQuotaShareScaled(
     catalogProviderIdFor(fact.providerId),
     fact.modelId,
   );
-  const denominator = model?.goMonthlyUsageUsdMicros?.[tierKey];
+  const denominator =
+    model?.goMonthlyUsageUsdMicros?.[tierKeyForFact(fact, plans, tierKey)];
   if (denominator === undefined || denominator <= 0n) return undefined;
   return quotaSharePercentScaled(fact.exactScaledUsd, denominator);
 }
@@ -115,10 +135,11 @@ export function computedModelShares(input: {
   readonly facts: ReadonlyArray<ShareFact>;
   readonly snapshots: readonly CatalogSnapshot[];
   readonly tierKey: string;
+  readonly plans?: readonly Plan[];
 }): ModelShareRow[] {
   const byModel = new Map<string, bigint>();
   for (const fact of input.facts) {
-    const share = factQuotaShareScaled(fact, input.snapshots, input.tierKey);
+    const share = factQuotaShareScaled(fact, input.snapshots, input.tierKey, input.plans);
     if (share === undefined) continue;
     const key = `${fact.providerId}\u0000${fact.modelId}`;
     byModel.set(key, (byModel.get(key) ?? 0n) + share);
@@ -231,10 +252,11 @@ export function countExcludedFromQuota(
   facts: readonly ShareFact[],
   snapshots: readonly CatalogSnapshot[],
   tierKey: string,
+  plans?: readonly Plan[],
 ): number {
   let excluded = 0;
   for (const fact of facts) {
-    if (factQuotaShareScaled(fact, snapshots, tierKey) === undefined) excluded++;
+    if (factQuotaShareScaled(fact, snapshots, tierKey, plans) === undefined) excluded++;
   }
   return excluded;
 }

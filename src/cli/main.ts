@@ -533,12 +533,12 @@ async function main(): Promise<void> {
         const windowFacts = data.facts.filter(
           (f) => f.timestampMs >= interval.startMs && f.timestampMs < interval.endMs,
         );
-        const shares = computedModelShares({ facts: windowFacts, snapshots: data.snapshots, tierKey: tier });
+        const shares = computedModelShares({ facts: windowFacts, snapshots: data.snapshots, tierKey: tier, plans: data.plans });
         const monthlyShareTotal = totalComputedShare(shares);
         const windowPercent = windowPercentFromMonthlyShare(monthlyShareTotal, spec.capPercent);
         computedByWindow[spec.key] = windowPercent;
         const points = windowFacts.flatMap((f) => {
-          const share = factQuotaShareScaled(f, data.snapshots, tier);
+          const share = factQuotaShareScaled(f, data.snapshots, tier, data.plans);
           return share === undefined
             ? []
             : [{ timestampMs: f.timestampMs, sharePercentScaled: share }];
@@ -552,7 +552,7 @@ async function main(): Promise<void> {
           monthlyShares = shares;
           monthlyTotal = monthlyShareTotal;
           monthlyInterval = interval;
-          monthlyExcludedFromQuota = countExcludedFromQuota(windowFacts, data.snapshots, tier);
+          monthlyExcludedFromQuota = countExcludedFromQuota(windowFacts, data.snapshots, tier, data.plans);
           for (const f of windowFacts) {
             monthlyBasisCounts[f.pricingBasis] = (monthlyBasisCounts[f.pricingBasis] ?? 0) + 1;
           }

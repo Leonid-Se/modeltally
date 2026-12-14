@@ -257,6 +257,8 @@ export interface PricedFact {
   readonly exactScaledUsd: bigint;
   readonly snapshotId?: EntityId;
   readonly pricingBasis: string;
+  /** Plan version attributed at pricing time (provenance for tier selection). */
+  readonly planVersionId?: EntityId;
 }
 
 export interface DecisionEventInput {

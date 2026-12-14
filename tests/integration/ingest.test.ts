@@ -548,6 +548,50 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("fork guard survives export/import to a fresh sidecar", async () => {
+    const { buildExportEnvelope } = await import("../../src/core/export.js");
+    const { createHash } = await import("node:crypto");
+    const hash = (t: string) => createHash("sha256").update(t).digest("hex");
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "fork-parent", FETCHED_AT);
+    insertSession(db, "fork-child", FETCHED_AT + 100_000, {
+      forkSessionId: "fork-parent",
+      forkBoundary: "msg-old",
+    });
+    insertMessage(db, {
+      id: "msg-old", sessionId: "fork-child", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 1000, tokens: { input: 5000 },
+    });
+    insertMessage(db, {
+      id: "msg-new", sessionId: "fork-child", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 200_000, tokens: { input: 7000 },
+    });
+    db.close();
+    const a = openSidecar(join(root, "a.db"), { create: true });
+    const b = openSidecar(join(root, "b.db"), { create: true });
+    try {
+      const snapshot = loadFixtureSnapshot();
+      a.database.transaction((tx) => a.store.saveSnapshot(tx, snapshot));
+      runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: a.database, store: a.store, deviceId: DEVICE,
+      });
+      runPricing({ database: a.database, store: a.store, snapshots: [snapshot] });
+      const payload = a.database.transaction((tx) => a.store.exportTables(tx));
+      const envelope = buildExportEnvelope({
+        deviceId: DEVICE, cursor: "0", exportedAtMs: Date.now(), payload, hash,
+      });
+      b.database.transaction((tx) => b.store.importTables(tx, envelope.payload as Record<string, unknown[]>));
+      const factsB = b.database.transaction((tx) => b.store.listPricedFacts(tx));
+      assert.deepEqual(factsB.map((f) => f.messageId), ["msg-new"]);
+    } finally {
+      a.database.close();
+      b.database.close();
+    }
+  });
+
   test("read-only open of an outdated sidecar fails explicitly", () => {
     const root = tmpRoot();
     const path = join(root, "old.db");

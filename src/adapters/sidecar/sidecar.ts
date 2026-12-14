@@ -782,10 +782,10 @@ export class SqliteSidecar implements SidecarStorePort {
     const rows = this.all(
       tx,
       `SELECT revision_id, device_id, message_id, provider_id, model_id, time_created,
-              exact_scaled_usd, snapshot_id, pricing_basis
+              exact_scaled_usd, snapshot_id, pricing_basis, plan_version_id
        FROM (
          SELECT r.revision_id, r.device_id, r.message_id, r.provider_id, r.model_id, r.time_created,
-                c.exact_scaled_usd, c.snapshot_id, c.pricing_basis,
+                c.exact_scaled_usd, c.snapshot_id, c.pricing_basis, c.plan_version_id,
                 ROW_NUMBER() OVER (
                   PARTITION BY c.revision_id
                   ORDER BY c.priced_at DESC, c.rowid DESC) AS rn
@@ -837,6 +837,9 @@ export class SqliteSidecar implements SidecarStorePort {
         ? { snapshotId: String(r["snapshot_id"]) as EntityId }
         : {}),
       pricingBasis: String(r["pricing_basis"] ?? "at_time"),
+      ...(r["plan_version_id"] != null && r["plan_version_id"] !== ""
+        ? { planVersionId: String(r["plan_version_id"]) as EntityId }
+        : {}),
     }));
   }
 
@@ -1088,8 +1091,33 @@ export class SqliteSidecar implements SidecarStorePort {
       counts["plan"] = inserted;
     }
 
-    // 2b) Sessions (sanitized identity; fork lineage must survive import).
-    insertAll("src_session", asRows("src_session"));
+    // 2b) Sessions (sanitized identity; fork lineage must survive
+    // import). Conflicting fork/time metadata for an existing
+    // session is an explicit error, not a silent ignore.
+    {
+      let inserted = 0;
+      for (const row of asRows("src_session")) {
+        const existing = this.one(
+          tx,
+          "SELECT fork_session_id, fork_boundary, time_created FROM src_session WHERE device_id = ? AND id = ?",
+          [String(row["device_id"]), String(row["id"])],
+        );
+        if (existing !== undefined) {
+          const differs =
+            String(existing["fork_session_id"] ?? "") !== String(row["fork_session_id"] ?? "") ||
+            String(existing["fork_boundary"] ?? "") !== String(row["fork_boundary"] ?? "") ||
+            Number(existing["time_created"]) !== Number(row["time_created"]);
+          if (differs) {
+            throw new Error(
+              `import: src_session conflict for ${String(row["device_id"])}/${String(row["id"])}`,
+            );
+          }
+          continue;
+        }
+        inserted += insertRow("src_session", row);
+      }
+      counts["src_session"] = inserted;
+    }
 
     // 3) Revisions: remap by (device_id, message_id, raw_hash).
     const revisionMap = new Map<string, string>();

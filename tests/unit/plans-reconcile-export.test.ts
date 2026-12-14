@@ -276,6 +276,46 @@ describe("reconcile (synthetic provider breakdown, 3 models)", () => {
     assert.equal(windowPercentFromMonthlyShare(48_000_000n, 50), 96_000_000n);
   });
 
+  test("per-fact plan version selects its tier denominator", () => {
+    const snapshot: CatalogSnapshot = {
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+      sourceKind: "go", sourceUrl: "x", fetchedAtMs: 0, contentHash: "h",
+      models: [{
+        providerId: "opencode-go", modelId: "m1", aliases: [], rates: [], timeMultipliers: [],
+        goMonthlyUsageUsdMicros: { go: 15_000_000n, "go-plus": 60_000_000n },
+      }],
+    };
+    const goVersionId = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV");
+    const plusVersionId = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FCV");
+    const plans: Plan[] = [{
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FDV"),
+      providerId: "opencode-go",
+      tierKey: "go",
+      versions: [
+        {
+          id: goVersionId, version: 1, monthlyPriceUsdMicros: subscriptionPriceUsdMicros(10_000_000),
+          effectiveFromMs: 0, tierKey: "go", windows: [],
+        },
+        {
+          id: plusVersionId, version: 2, monthlyPriceUsdMicros: subscriptionPriceUsdMicros(40_000_000),
+          effectiveFromMs: 1000, tierKey: "go-plus", windows: [],
+        },
+      ],
+    }];
+    const cost = 1_500_000n * 10_000_000_000n;
+    const rows = computedModelShares({
+      facts: [
+        { providerId: "opencode-go", modelId: "m1", exactScaledUsd: cost, snapshotId: snapshot.id, planVersionId: goVersionId },
+        { providerId: "opencode-go", modelId: "m1", exactScaledUsd: cost, snapshotId: snapshot.id, planVersionId: plusVersionId },
+      ],
+      snapshots: [snapshot],
+      tierKey: "go",
+      plans,
+    });
+    // $1.50 at $15 denom = 10%; at $60 denom = 2.5%; total 12.5%.
+    assert.equal(totalComputedShare(rows), 12_500_000n);
+  });
+
   test("computed shares use catalog denominators per snapshot", () => {
     const snapshot: CatalogSnapshot = {
       id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
