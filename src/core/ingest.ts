@@ -317,8 +317,9 @@ export function runIngest(input: {
     }
 
     // Full-audit revoke: on identity resync (or explicit --full-audit),
-    // revisions whose source rows were deleted/reverted away are
-    // marked revoked and drop out of the facts view. Append-only
+    // revisions whose source rows were deleted are marked revoked.
+    // Revoked rows STAY in quota facts (the provider billed them);
+    // the flag marks active-content divergence only. Append-only
     // history is preserved; revocation is a flag, not deletion.
     let revokedRevisions = 0;
     if (!dryRun && fingerprintChanged) {

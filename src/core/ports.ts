@@ -121,6 +121,7 @@ export interface IngestStorePort {
   ): void;
   upsertSession(tx: StorageTransaction, deviceId: DeviceId, session: SourceSessionRow): void;
   countRevisions(tx: StorageTransaction): number;
+  countRevokedRevisions(tx: StorageTransaction): number;
   /** Mark revisions whose source rows no longer exist (full audit). */
   revokeMissingRevisions(
     tx: StorageTransaction,
@@ -221,6 +222,8 @@ export interface SidecarStorePort
   deleteAllData(tx: StorageTransaction): Record<string, number>;
   /** SQLite VACUUM INTO snapshot at path (outside any transaction). */
   backupTo(path: string): void;
+  /** Reclaim space after bulk deletes (outside any transaction). */
+  vacuum(): void;
   /**
    * Revision ids already priced under (norm, algo), optionally only
    * for the given pricing bases — lets a strict run supersede a

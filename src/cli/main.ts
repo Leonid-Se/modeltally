@@ -131,6 +131,9 @@ function openCli(args: Args): {
 } {
   const config = loadConfig(flag(args, "config") ?? process.env["MODELTTALLY_CONFIG"]);
   if (config.providerAliases !== undefined) {
+    for (const key of Object.keys(CATALOG_PROVIDER_ALIASES)) {
+      delete CATALOG_PROVIDER_ALIASES[key];
+    }
     Object.assign(CATALOG_PROVIDER_ALIASES, config.providerAliases);
   }
   const configDb = config.paths?.opencodeDb ?? undefined;
@@ -212,6 +215,8 @@ async function main(): Promise<void> {
         staleSnapshots: opened.store.countStaleSnapshots(tx, Date.now() - staleMs),
         pricedRevisions: opened.store.countRevisions(tx) - opened.store.countUnpricedRevisions(tx),
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+        revokedRevisions: opened.store.countRevokedRevisions(tx),
+        lastFullResyncAt: opened.store.getIngestState(tx, deviceId)?.lastFullResyncAt ?? null,
         integrity: opened.store.integrityReport(tx),
       }));
       print({
@@ -594,6 +599,10 @@ async function main(): Promise<void> {
         const match = windowReconcile.find((r) => r.windowKey === row["key"]);
         if (match !== undefined) {
           if (match.providerPercentScaled !== undefined) row["providerPercentScaled"] = match.providerPercentScaled;
+          if (match.providerPercentLowerScaled !== undefined) {
+            row["providerPercentLowerScaled"] = match.providerPercentLowerScaled;
+            row["providerPercentUpperExclusiveScaled"] = match.providerPercentUpperExclusiveScaled;
+          }
           if (match.diffPercentScaled !== undefined) row["diffPercentScaled"] = match.diffPercentScaled;
           if (match.withinTolerance !== undefined) row["withinTolerance"] = match.withinTolerance;
           // Provisional labelling is summarized once at top level
@@ -709,7 +718,8 @@ async function main(): Promise<void> {
         fail("delete-all: --confirm is required (this deletes all sidecar data; the source DB is untouched)");
       }
       const counts = opened.database.transaction((tx) => opened.store.deleteAllData(tx));
-      print({ deleted: counts });
+      opened.store.vacuum();
+      print({ deleted: counts, vacuumed: true });
       return;
     }
 

@@ -71,9 +71,19 @@ export function runPricing(input: {
     if (toPrice.length === 0) continue;
     input.database.transaction((tx) => {
       for (const rev of toPrice) {
-        const plan = (input.plans ?? []).find((p) => p.providerId === rev.providerId);
-        const planVersion =
-          plan !== undefined ? planVersionAt(plan, rev.timeCreatedMs) : undefined;
+        // Latest effective plan version for this provider at message
+        // time (multiple tier plans must not mix denominators).
+        let planVersion: ReturnType<typeof planVersionAt>;
+        for (const p of input.plans ?? []) {
+          if (p.providerId !== rev.providerId) continue;
+          const v = planVersionAt(p, rev.timeCreatedMs);
+          if (
+            v !== undefined &&
+            (planVersion === undefined || v.effectiveFromMs > planVersion.effectiveFromMs)
+          ) {
+            planVersion = v;
+          }
+        }
         const planFields =
           planVersion !== undefined ? { planVersionId: planVersion.id } : {};
 

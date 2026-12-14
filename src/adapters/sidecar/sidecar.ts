@@ -328,6 +328,18 @@ export class SqliteSidecar implements SidecarStorePort {
     return Number(row?.["c"] ?? 0);
   }
 
+  countRevokedRevisions(tx: StorageTransaction): number {
+    const row = this.one(
+      tx,
+      "SELECT COUNT(*) AS c FROM src_message_revision WHERE revoked_at IS NOT NULL",
+    );
+    return Number(row?.["c"] ?? 0);
+  }
+
+  vacuum(): void {
+    this.db.exec("VACUUM");
+  }
+
   listRevisionsForPricing(
     tx: StorageTransaction,
     afterRevisionId: string,
@@ -893,6 +905,14 @@ export class SqliteSidecar implements SidecarStorePort {
     // (without raw_data) so token_count/msg_cost references resolve.
     const out: Record<string, unknown[]> = {
       meta: this.all(tx, "SELECT key, value FROM meta WHERE key = 'schema_version'"),
+      // Sanitized session identity only (no title/directory): needed
+      // so the fork guard keeps working after import on another device.
+      src_session: this.all(
+        tx,
+        `SELECT device_id, id, project_id, parent_id, fork_session_id, fork_boundary,
+                time_created, time_updated
+         FROM src_session ORDER BY device_id, id`,
+      ),
       src_message_revision: this.all(
         tx,
         `SELECT revision_id, device_id, message_id, src_rowid, session_id, source_type,
@@ -1068,6 +1088,9 @@ export class SqliteSidecar implements SidecarStorePort {
       counts["plan"] = inserted;
     }
 
+    // 2b) Sessions (sanitized identity; fork lineage must survive import).
+    insertAll("src_session", asRows("src_session"));
+
     // 3) Revisions: remap by (device_id, message_id, raw_hash).
     const revisionMap = new Map<string, string>();
     {
@@ -1119,6 +1142,7 @@ export class SqliteSidecar implements SidecarStorePort {
       }));
     }
     // 5) Plan versions (plan_id remapped; conflicting version = error).
+    const planVersionMap = new Map<string, string>();
     {
       let inserted = 0;
       for (const row of asRows("plan_version")) {
@@ -1143,9 +1167,11 @@ export class SqliteSidecar implements SidecarStorePort {
               `import: plan_version conflict for plan ${String(out["plan_id"])} version ${String(out["version"])}`,
             );
           }
+          planVersionMap.set(String(row["id"]), String(existing["id"]));
           continue;
         }
         inserted += insertRow("plan_version", out);
+        planVersionMap.set(String(row["id"]), String(out["id"]));
       }
       counts["plan_version"] = inserted;
     }
@@ -1163,6 +1189,18 @@ export class SqliteSidecar implements SidecarStorePort {
       ...row,
       revision_id: revId(row["revision_id"]),
       snapshot_id: snapId(row["snapshot_id"]),
+      plan_version_id:
+        row["plan_version_id"] === null || row["plan_version_id"] === undefined || row["plan_version_id"] === ""
+          ? null
+          : (() => {
+              const mapped = planVersionMap.get(String(row["plan_version_id"]));
+              if (mapped === undefined) {
+                throw new Error(
+                  `import: plan_version_id ${String(row["plan_version_id"])} not in payload plan_versions (broken envelope)`,
+                );
+              }
+              return mapped;
+            })(),
     }));
     insertAll("pricing_attempt", asRows("pricing_attempt"), (row) => ({
       ...row,

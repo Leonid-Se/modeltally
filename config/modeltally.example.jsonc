@@ -21,6 +21,12 @@
     // local OpenCode credential store. Never put a key in this file.
     "apiKeyEnv": "MODELTTALLY_GO_API_KEY"
   },
+  // Explicit OpenCode providerID -> catalog provider key aliases.
+  // Only add an alias when the catalog is the SAME billing source
+  // (fuzzy/prefix guessing is deliberately not supported).
+  "providerAliases": {
+    // "my-custom-endpoint": "anthropic"
+  },
   "ingest": {
     // Rows per sidecar transaction chunk (default 500).
     "chunkSize": 500,

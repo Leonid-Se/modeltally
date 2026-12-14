@@ -454,8 +454,20 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           exactScaledUsd: 100n, pricingBasis: "at_time",
         }),
       );
+      source.database.transaction((tx) =>
+        source.store.upsertSession(tx, DEVICE, {
+          id: "s1", projectId: "p1", forkSessionId: "parent-1",
+          title: "SECRET TITLE", directory: "/secret/path",
+          timeCreatedMs: 1000, timeUpdatedMs: 1000,
+        }),
+      );
       const payload = source.database.transaction((tx) => source.store.exportTables(tx));
       assert.equal(JSON.stringify(payload).includes("must-not-export"), false);
+      assert.equal(JSON.stringify(payload).includes("SECRET TITLE"), false);
+      assert.equal(JSON.stringify(payload).includes("/secret/path"), false);
+      const exportedSessions = payload["src_session"] as Array<Record<string, unknown>>;
+      assert.equal(exportedSessions.length, 1);
+      assert.equal(exportedSessions[0]?.["fork_session_id"], "parent-1");
       const envelope = buildExportEnvelope({
         deviceId: DEVICE, cursor: "1", exportedAtMs: 2000, payload, hash,
       });
@@ -466,6 +478,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       );
       assert.ok((first["msg_cost"] ?? 0) > 0);
       assert.ok((first["price_snapshot"] ?? 0) > 0);
+      assert.equal(first["src_session"], 1);
       const second = target.database.transaction((tx) =>
         target.store.importTables(tx, payload),
       );
@@ -685,6 +698,70 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.ok(out.listUsdByProvider.some((p) => p.providerId === "opencode-go"));
     assert.ok(out.listUsdByProvider.some((p) => p.providerId === "anthropic"));
     assert.ok(out.pricingSummary.pricedRows >= 3);
+  });
+
+  test("pricing attributes the latest effective plan version per provider", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-plans", FETCHED_AT);
+    insertMessage(db, {
+      id: "plan-early", sessionId: "sess-plans", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 50_000, tokens: { input: 1000 },
+    });
+    insertMessage(db, {
+      id: "plan-late", sessionId: "sess-plans", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 200_000, tokens: { input: 1000 },
+    });
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const snapshot = loadFixtureSnapshot();
+      const mkPlan = (tier: string, versionIdSeed: number, effectiveFromMs: number) => ({
+        id: createUlid(FETCHED_AT, new Uint8Array(10).fill(versionIdSeed)),
+        providerId: "opencode-go",
+        tierKey: tier,
+        versions: [{
+          id: createUlid(FETCHED_AT, new Uint8Array(10).fill(versionIdSeed + 10)),
+          version: 1,
+          monthlyPriceUsdMicros: 10_000_000n as never,
+          effectiveFromMs,
+          tierKey: tier,
+          windows: [],
+        }],
+      });
+      const goPlan = mkPlan("go", 21, FETCHED_AT);
+      const plusPlan = mkPlan("go-plus", 22, FETCHED_AT + 100_000);
+      sidecar.database.transaction((tx) => {
+        sidecar.store.saveSnapshot(tx, snapshot);
+        sidecar.store.savePlan(tx, goPlan as never);
+        sidecar.store.savePlan(tx, plusPlan as never);
+      });
+      runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+      });
+      const report = runPricing({
+        database: sidecar.database, store: sidecar.store,
+        snapshots: [snapshot], plans: [goPlan, plusPlan] as never,
+      });
+      assert.equal(report.plansPriced, 2);
+      const rows = sidecar.database.transaction((tx) =>
+        tx.query(
+          `SELECT r.message_id, c.plan_version_id FROM msg_cost c
+           JOIN src_message_revision r ON r.revision_id = c.revision_id
+           ORDER BY r.message_id`,
+          [],
+          (row) => ({ messageId: String(row["message_id"]), planVersionId: String(row["plan_version_id"]) }),
+        ),
+      );
+      assert.deepEqual(rows, [
+        { messageId: "plan-early", planVersionId: String(goPlan.versions[0]?.id) },
+        { messageId: "plan-late", planVersionId: String(plusPlan.versions[0]?.id) },
+      ]);
+    } finally {
+      sidecar.database.close();
+    }
   });
 
   test("schema gate rejects a database without the pinned V2 columns", () => {

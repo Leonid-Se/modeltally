@@ -406,6 +406,19 @@ describe("BYOK golden providers (models.dev)", () => {
     assert.equal(infos(Date.UTC(2026, 1, 1, 12, 0)), 30_000);
   });
 
+  test("alias-aware policy inherits pinned source of the canonical provider", async () => {
+    const { CATALOG_PROVIDER_ALIASES } = await import("../../src/core/policy.js");
+    CATALOG_PROVIDER_ALIASES["my-go-endpoint"] = "opencode-go";
+    try {
+      const policy = policyForProvider("my-go-endpoint");
+      assert.equal(policy.sourceKind, "go");
+      assert.equal(policy.catalogProviderId, "opencode-go");
+      assert.equal(policy.peakAppliesToListUsd, true);
+    } finally {
+      delete CATALOG_PROVIDER_ALIASES["my-go-endpoint"];
+    }
+  });
+
   test("pinned: anthropic message is not priced by a Zen-only snapshot set", () => {
     const zen = loadZen();
     const result = priceMessage({

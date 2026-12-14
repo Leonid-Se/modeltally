@@ -66,7 +66,7 @@ const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId" | "cata
  * matching is deliberately rejected — a wrong guess silently
  * prices with another provider's rates.
  */
-export const CATALOG_PROVIDER_ALIASES: Readonly<Record<string, string>> = {};
+export const CATALOG_PROVIDER_ALIASES: Record<string, string> = {};
 
 export function catalogProviderIdFor(providerId: string): string {
   return CATALOG_PROVIDER_ALIASES[providerId] ?? providerId;
@@ -109,14 +109,19 @@ const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
 };
 
 export function policyForProvider(providerId: string): ProviderPricingPolicy {
-  return (
-    POLICIES[providerId] ?? {
-      ...DEFAULT_POLICY,
-      providerId,
-      catalogProviderId: catalogProviderIdFor(providerId),
-      sourceKind: "modelsdev",
-    }
-  );
+  const canonical = catalogProviderIdFor(providerId);
+  const aliased = POLICIES[canonical];
+  if (aliased !== undefined) {
+    // A custom endpoint aliased to a known billing provider inherits
+    // its source pinning and rules (but keeps its own provider id).
+    return canonical === providerId ? aliased : { ...aliased, providerId };
+  }
+  return {
+    ...DEFAULT_POLICY,
+    providerId,
+    catalogProviderId: canonical,
+    sourceKind: "modelsdev",
+  };
 }
 
 /** Catalog source that is authoritative for a billing provider. */
