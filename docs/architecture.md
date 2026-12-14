@@ -124,8 +124,35 @@ pricing changes without writing.
   paths with spaces or non-ASCII names, repeated ingest
   idempotence and clock-skew fixtures.
 - Releases are manual and installer-free for the first
-  versions: a dry-run release script verifies version/tag
+  versions: a dry-run script verifies version/tag
   agreement, a clean install, package contents and a smoke
   test before tagging. Installation for the owner (assisted by
   an AI) is: place the plugin package, add one config entry,
   run `doctor`.
+
+## Effort guidance for coding sessions
+
+For Muse Ember 1.1 in OpenCode, set the effort explicitly:
+"Default" means `max` for this model family, which spends
+2-3x more reasoning tokens than lower levels for no proven
+quality gain on scoped, test-driven steps.
+
+- **Start at Medium** for phase-0 coding. It has headroom for
+  subtle invariants without the latency/token cost of max,
+  and it avoids switching levels between routine steps.
+  Low is fine for purely mechanical work (scaffolding,
+  documentation, test parametrization).
+- **Raise to High for one step** (then return to Medium)
+  approximately at these points:
+  - first implementation of money/pricing arithmetic and of
+    the quota-share view (silent errors are most expensive);
+  - ingest cursor, tail-recheck and source-fingerprint logic
+    if Medium fails the relevant tests twice;
+  - reconcile discrepancies against provider usage that stay
+    unexplained after Medium, or account-coverage logic;
+  - schema-gate or rebuild behaviour after an OpenCode
+    schema change.
+  Write the failing test first, then raise the level for
+  that step. Two consecutive failed iterations at Medium are
+  the general trigger; a green run returns to Medium.
+- Xhigh/Max are not used on the routine phase-0 loop.
