@@ -75,18 +75,59 @@ if (mode === "write") {
 }
 
 const committed = JSON.parse(readFileSync(fixturePath, "utf8"));
-if (JSON.stringify(committed) === JSON.stringify(live)) {
-  console.log("schema-snapshot: OK (live schema matches committed snapshot)");
-  process.exit(0);
-}
-console.error("schema-snapshot: DIFF detected");
+// Fail only on breaking drift: a required column (reader gate set,
+// keep in sync with REQUIRED_COLUMNS in src/adapters/opencode-db/reader.ts)
+// missing or changed in type/notnull/pk. Extra/missing non-required
+// columns and user_version differences are channel/build variation
+// (e.g. npm opencode-ai vs the owner's install) — reported, not fatal.
+const REQUIRED = {
+  session_message: ["id", "session_id", "type", "seq", "time_created", "time_updated", "data"],
+  session_v2: ["id", "project_id", "parent_id", "title", "directory", "agent", "model", "time_created", "time_updated"],
+  session_part: ["message_id", "session_id", "ordinal", "type", "data"],
+};
+const failures = [];
+const notices = [];
 for (const table of TABLES) {
-  const a = JSON.stringify(committed.tables?.[table] ?? null);
-  const b = JSON.stringify(live.tables[table]);
-  if (a !== b) console.error(`  table ${table} differs`);
+  const liveCols = live.tables[table];
+  const committedCols = committed.tables?.[table] ?? null;
+  if (liveCols === null) {
+    failures.push(`table ${table} missing in live schema`);
+    continue;
+  }
+  const liveByName = new Map(liveCols.map((c) => [c.name, c]));
+  const committedByName = new Map((committedCols ?? []).map((c) => [c.name, c]));
+  for (const required of REQUIRED[table]) {
+    const liveCol = liveByName.get(required);
+    if (liveCol === undefined) {
+      failures.push(`${table}.${required} required column missing`);
+      continue;
+    }
+    const pinned = committedByName.get(required);
+    if (
+      pinned !== undefined &&
+      (pinned.type !== liveCol.type || pinned.notnull !== liveCol.notnull || pinned.pk !== liveCol.pk)
+    ) {
+      failures.push(
+        `${table}.${required} changed: committed(type=${pinned.type},notnull=${pinned.notnull},pk=${pinned.pk}) live(type=${liveCol.type},notnull=${liveCol.notnull},pk=${liveCol.pk})`,
+      );
+    }
+  }
+  for (const col of liveCols) {
+    if (!committedByName.has(col.name)) notices.push(`${table}.${col.name} only in live schema`);
+  }
+  for (const col of committedCols ?? []) {
+    if (!liveByName.has(col.name)) notices.push(`${table}.${col.name} only in committed snapshot`);
+  }
 }
 if (committed.userVersion !== live.userVersion) {
-  console.error(`  user_version: committed=${committed.userVersion} live=${live.userVersion}`);
+  notices.push(`user_version: committed=${committed.userVersion} live=${live.userVersion}`);
 }
-console.error("Run with --write to update the committed snapshot after reviewing the diff.");
+for (const n of notices) console.log(`schema-snapshot: notice: ${n}`);
+if (failures.length === 0) {
+  console.log("schema-snapshot: OK (required V2 columns intact; see notices above)");
+  process.exit(0);
+}
+console.error("schema-snapshot: BREAKING DIFF detected");
+for (const f of failures) console.error(`  ${f}`);
+console.error("Review the diff, update the reader gate if intended, then rerun with --write.");
 process.exit(1);
