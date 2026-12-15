@@ -857,6 +857,15 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       "--db", sourcePath, "--sidecar", sidecarPath,
     ]);
     assert.equal(paidSet["kind"], "subscription");
+    // Free period without an explicit price defaults to $0/month (A2),
+    // and window caps/lengths are flag-configurable (A3).
+    run([
+      "plan", "set", "--tier", "go-free-default", "--kind", "free_period",
+      "--anchor", anchor, "--effective-from", iso(FETCHED_AT + 300_000),
+      "--rolling-cap", "10", "--weekly-cap", "25", "--monthly-cap", "80",
+      "--rolling-hours", "2", "--weekly-days", "3",
+      "--db", sourcePath, "--sidecar", sidecarPath,
+    ]);
     run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
     run(["price", "--sidecar", sidecarPath]);
     const cmp = run(["compare", "--sidecar", sidecarPath]) as {
@@ -901,6 +910,22 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(gap?.facts, 1);
     assert.equal(gap?.tierKey, undefined);
     assert.equal(gap?.counterfactual, undefined);
+    // A2/A3 assertions on the stored plan version.
+    const check = openSidecar(sidecarPath, { create: true });
+    try {
+      const plans = check.database.transaction((tx) => check.store.listPlans(tx));
+      const freeDefault = plans.find((p) => p.tierKey === "go-free-default");
+      const v = freeDefault?.versions[0];
+      assert.equal(v?.monthlyPriceUsdMicros, 0n);
+      assert.equal(v?.kind, "free_period");
+      assert.equal(v?.windows[0]?.capPercent, 10);
+      assert.equal(v?.windows[0]?.lengthMs, 2 * 3600_000);
+      assert.equal(v?.windows[1]?.capPercent, 25);
+      assert.equal(v?.windows[1]?.lengthMs, 3 * 86400_000);
+      assert.equal(v?.windows[2]?.capPercent, 80);
+    } finally {
+      check.database.close();
+    }
   });
 
   test("journal record, outcome marks and shadow/advise recommendation via CLI", () => {
@@ -1257,6 +1282,42 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       const [a, b] = await Promise.all([spawnOne(dbPath), spawnOne(dbPath)]);
       assert.equal(a.code, 0, `race pair ${i} first process: ${a.err}`);
       assert.equal(b.code, 0, `race pair ${i} second process: ${b.err}`);
+    }
+  });
+
+  test("write-side plan validation rejects inverted bounds (savePlan and import)", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const badPlan = {
+        id: createUlid(FETCHED_AT, new Uint8Array(10).fill(41)),
+        providerId: "opencode-go", tierKey: "go",
+        versions: [{
+          id: createUlid(FETCHED_AT, new Uint8Array(10).fill(42)),
+          version: 1, monthlyPriceUsdMicros: 0n as never,
+          effectiveFromMs: 2000, effectiveToMs: 1000, kind: "free_period" as const,
+          tierKey: "go", windows: [],
+        }],
+      };
+      assert.throws(
+        () => sidecar.database.transaction((tx) => sidecar.store.savePlan(tx, badPlan as never)),
+        /effective_to must be after effective_from/,
+      );
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.importTables(tx, {
+            plan: [{ id: "plan-x", provider_id: "opencode-go", tier_key: "go" }],
+            plan_version: [{
+              plan_id: "plan-x", id: "pv-x", version: 1,
+              monthly_price_usd_micros: "0", effective_from: 2000, tier_key: "go",
+              windows_json: "[]", kind: "free_period", effective_to: 1000,
+              denominators_json: null,
+            }],
+          })),
+        /effective_to must be after effective_from/,
+      );
+    } finally {
+      sidecar.database.close();
     }
   });
 

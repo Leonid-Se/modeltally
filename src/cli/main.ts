@@ -192,6 +192,8 @@ Commands:
              [--provider P] [--kind subscription|free_period]
              [--effective-from <ISO>] [--effective-to <ISO>]
              [--denominators model=USD[,model=USD]]
+             [--rolling-cap N --weekly-cap N --monthly-cap N]
+             [--rolling-hours H --weekly-days D]
   reconcile|report [--tier T] [--usage-file F] [--coverage-complete] [--verbose]
   compare [--provider P]   (free-period vs paid eras per model)
   journal record --provider P --model M [--variant V] [--task-class C] [--reaction R] [--reason X] [--message-id ID] [--session-id ID]
@@ -358,7 +360,10 @@ async function main(): Promise<void> {
       if (kindRaw !== "subscription" && kindRaw !== "free_period") {
         fail("plan set: --kind must be subscription|free_period");
       }
-      const priceUsd = flag(args, "monthly-price-usd") ?? "20";
+      // A free period costs 0/month by definition; $20 is only the
+      // paid-subscription default when no price is given explicitly.
+      const priceUsd =
+        flag(args, "monthly-price-usd") ?? (kindRaw === "free_period" ? "0" : "20");
       const anchorRaw = flag(args, "anchor");
       const now = Date.now();
       const effectiveFromRaw = flag(args, "effective-from");
@@ -413,6 +418,29 @@ async function main(): Promise<void> {
       if (!Number.isFinite(rollingAnchorMs)) {
         fail("plan set: --rolling-anchor must be an ISO timestamp (provider rolling resetsAt)");
       }
+      const capFlag = (name: string, fallback: number): number => {
+        const raw = flag(args, name);
+        if (raw === undefined) return fallback;
+        const value = Number(raw);
+        if (!Number.isFinite(value) || value <= 0 || value > 100) {
+          fail(`plan set: --${name} must be a percent in (0, 100]`);
+        }
+        return value;
+      };
+      const lengthFlag = (name: string, fallback: number): number => {
+        const raw = flag(args, name);
+        if (raw === undefined) return fallback;
+        const value = Number(raw);
+        if (!Number.isFinite(value) || value <= 0) {
+          fail(`plan set: --${name} must be a positive number`);
+        }
+        return value;
+      };
+      const rollingCap = capFlag("rolling-cap", 20);
+      const weeklyCap = capFlag("weekly-cap", 50);
+      const monthlyCap = capFlag("monthly-cap", 100);
+      const rollingLengthMs = Math.round(lengthFlag("rolling-hours", 5) * 3600_000);
+      const weeklyLengthMs = Math.round(lengthFlag("weekly-days", 7) * 86400_000);
       let monthlyPriceUsdMicros: ReturnType<typeof parseSubscriptionPriceUsd>;
       try {
         monthlyPriceUsdMicros = parseSubscriptionPriceUsd(priceUsd);
@@ -445,9 +473,9 @@ async function main(): Promise<void> {
             ? { denominatorsByModelUsdMicros }
             : {}),
           windows: [
-            { key: "rolling", kind: "fixed", lengthMs: 5 * 3600_000, anchorMs: rollingAnchorMs as number, capPercent: 20 },
-            { key: "weekly", kind: "fixed", lengthMs: 7 * 24 * 3600_000, anchorMs: mondayAnchorMs(effectiveFromMs as number), capPercent: 50 },
-            { key: "monthly", kind: "calendarMonthly", anchorMs: anchorMs as number, capPercent: 100 },
+            { key: "rolling", kind: "fixed", lengthMs: rollingLengthMs, anchorMs: rollingAnchorMs as number, capPercent: rollingCap },
+            { key: "weekly", kind: "fixed", lengthMs: weeklyLengthMs, anchorMs: mondayAnchorMs(effectiveFromMs as number), capPercent: weeklyCap },
+            { key: "monthly", kind: "calendarMonthly", anchorMs: anchorMs as number, capPercent: monthlyCap },
           ],
         }],
       };
@@ -826,7 +854,18 @@ async function main(): Promise<void> {
         snapshots: data.snapshots,
         ...(providerFilter !== undefined ? { providerId: providerFilter } : {}),
       });
+      const attributedFacts = eras
+        .filter((e) => e.kind !== "unknown")
+        .reduce((sum, e) => sum + e.facts, 0);
+      const unattributedFacts = eras
+        .filter((e) => e.kind === "unknown")
+        .reduce((sum, e) => sum + e.facts, 0);
       print({
+        summary: {
+          planAttributedFacts: attributedFacts,
+          planUnattributedFacts: unattributedFacts,
+          note: "unattributed facts were priced before any covering plan episode was recorded (or belong to providers without subscription plans); record episodes before pricing their history",
+        },
         eras,
         modelEras,
         note: "eras: owner's entitlement episodes (free trial vs paid subscription) with own-denominator quota shares and labelled counterfactual shares; modelEras: the model's own free launch era vs paid era by catalog snapshot, token totals are the consumption metric and counterfactualUsdMicrosRounded prices free-era tokens at the latest paid snapshot's base rates (estimate, never stored spend); list-USD figures are list-price equivalents, not subscription price",

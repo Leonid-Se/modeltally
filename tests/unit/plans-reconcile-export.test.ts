@@ -493,6 +493,30 @@ describe("entitlement eras: free period vs paid subscription", () => {
     assert.equal(gap?.counterfactual, undefined);
     assert.equal(gap?.listUsdMicrosRounded, 3_000_000n);
   });
+
+  test("report-time attribution resolves pre-plan facts by timestamp+provider (A4)", () => {
+    const fact = {
+      providerId: "opencode-go", modelId: "m1", timestampMs: 5_000,
+      exactScaledUsd: 1_500_000n * 10_000_000_000n,
+      snapshotId: snapshot.id,
+      // no planVersionId: priced before the episode was recorded
+    };
+    // Denominator tier resolves to the free episode's "go" ($15),
+    // not the caller's fallback "go-plus" ($60).
+    assert.equal(
+      factQuotaShareScaled(fact, [snapshot], "go-plus", plans),
+      10_000_000n,
+    );
+    const rows = comparePlanEras({
+      facts: [fact],
+      snapshots: [snapshot],
+      tierKey: "go-plus",
+      plans,
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.kind, "free_period");
+    assert.equal(rows[0]?.tierKey, "go");
+  });
 });
 
 describe("model launch eras: free model vs paid model", () => {
@@ -579,6 +603,33 @@ describe("model launch eras: free model vs paid model", () => {
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.era, "unknown");
     assert.equal(rows[0]?.counterfactualUsdMicrosRounded, undefined);
+  });
+
+  test("retroactive facts classify by the snapshot in effect at message time; fallback is unknown (A1)", () => {
+    const rows = compareModelEras({
+      facts: [
+        {
+          // Message inside the free era (t=50s < paid fetch at 100s)
+          // but retroactively priced by the paid snapshot.
+          providerId: "opencode", modelId: "launch-model", timestampMs: 50_000,
+          exactScaledUsd: 1_000_000n * 1_000_000n * 10_000n,
+          snapshotId: paidSnap.id, pricingBasis: "retroactive_estimate",
+          tokens: [{ kind: "input", unit: "tokens", count: 1_000_000n }],
+        },
+        {
+          providerId: "opencode", modelId: "launch-model", timestampMs: 150_000,
+          exactScaledUsd: 0n, snapshotId: paidSnap.id, pricingBasis: "fallback_assumption",
+          tokens: [{ kind: "input", unit: "tokens", count: 10n }],
+        },
+      ],
+      snapshots: [freeSnap, paidSnap],
+    });
+    const free = rows.find((r) => r.era === "free");
+    const unknown = rows.find((r) => r.era === "unknown");
+    assert.equal(free?.facts, 1);
+    assert.equal(free?.counterfactualUsdMicrosRounded, 1_000_000n);
+    assert.equal(unknown?.facts, 1);
+    assert.equal(rows.find((r) => r.era === "paid"), undefined);
   });
 });
 

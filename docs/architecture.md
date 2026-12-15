@@ -113,10 +113,12 @@ section.)
 - **Per-fact attribution**: pricing stamps `plan_version_id` from
   the episode covering the message time. Facts in an unattributed
   gap (trial expired, paid not yet started) stay unattributed —
-  never assigned to the expired episode. Attribution happens at
-  pricing time: episodes must be recorded before the era's facts
-  are first priced (already-priced rows are immutable under the
-  same algo version), otherwise the era shows as `unknown`.
+  never assigned to the expired episode. The stored stamp wins at
+  report time; when it is absent (fact priced before any episode
+  was recorded), reports resolve attribution from the fact's
+  timestamp and provider, so a backdated episode recorded later
+  still covers already-priced history without rewriting immutable
+  cost rows.
 - **Denominator resolution order** for quota share: the episode's
   operator-recorded per-model denominator
   (`--denominators model=USD,...`, for trial tiers the catalog does
@@ -139,10 +141,10 @@ section.)
   assumptions for comparison; they never feed quota totals.
   Fallback-priced facts never contribute to any share.
 
-Known gaps in this area: an episode must be recorded before its
-facts are first priced (attribution is stamped at pricing time);
-an episode-total cap is expressed as a fixed window whose length is
-the episode length.
+Known gaps in this area: an episode-total cap is expressed as a
+fixed window whose length is the episode length (CLI `plan set`
+defaults to the Go rolling/weekly/monthly shapes; caps and the
+rolling/weekly lengths are flag-configurable).
 
 ### Model launch eras: free model vs paid model
 
@@ -155,7 +157,14 @@ snapshot terms, not of the owner's subscription. Structures:
   (`snapshot_id` on the cost row, pinned by source). Era kind is
   resolved against that snapshot at fact time: all-zero rates (or
   a zero time factor) = `free`, any positive rate = `paid`,
-  unresolvable = `unknown`. Era boundaries are snapshot fetch
+  unresolvable = `unknown`. Two provenance refinements:
+  `retroactive_estimate` facts (priced by the newest snapshot
+  overall) classify by the snapshot in effect at the message's
+  own timestamp, and `fallback_assumption` facts are `unknown`
+  (another source's terms say nothing about this model's era).
+  Era is a snapshot-level property: a model with some zero and
+  some positive rates is `paid` even for facts that only spent
+  the zero-rated kind. Era boundaries are snapshot fetch
   times — the true launch/end instants between fetches are
   unobserved and labelled as such (snapshot ids + fetched_at are
   carried on every row).

@@ -80,11 +80,12 @@ Live `/usage` reconciliation needs a Go API key in
 - Custom provider endpoints whose ID differs from the catalog key
   price as unknown until an explicit alias is configured
   (`providerAliases` in the config file).
-- Entitlement eras (free period vs paid) attribute facts at pricing
-  time: record the episode (`plan set --kind free_period
-  --effective-from/--effective-to ...`) before pricing that era's
-  history, or its facts stay `unknown` in `compare` (already-priced
-  rows are immutable under the same algo version).
+- Entitlement eras (free period vs paid): record episodes with
+  `plan set --kind free_period --effective-from/--effective-to ...`;
+  the pricing-time stamp wins, and reports resolve still-
+  unattributed facts by timestamp+provider, so backdated episodes
+  cover already-priced history. Facts priced before the first
+  snapshot or outside every episode stay `unknown`.
 - `raw_data` retention is unbounded (no rotation yet); back up the
   sidecar with `modeltally backup --out <file>` before experiments.
 

@@ -717,6 +717,32 @@ export class SqliteSidecar implements SidecarStorePort {
   }
 
   savePlan(tx: StorageTransaction, plan: Plan): boolean {
+    // Write-side validation: a corrupt version (bad kind, inverted
+    // bounds, negative denominator) must never reach storage, where
+    // planVersionCovers would later throw inside unrelated reports.
+    for (const version of plan.versions) {
+      const kind = version.kind ?? "subscription";
+      if (kind !== "subscription" && kind !== "free_period") {
+        throw new Error(`sidecar: plan_version ${String(version.id)} has invalid kind ${JSON.stringify(kind)}`);
+      }
+      if (
+        version.effectiveToMs !== undefined &&
+        version.effectiveToMs <= version.effectiveFromMs
+      ) {
+        throw new Error(
+          `sidecar: plan_version ${String(version.id)} effective_to must be after effective_from`,
+        );
+      }
+      for (const [modelId, micros] of Object.entries(
+        version.denominatorsByModelUsdMicros ?? {},
+      )) {
+        if (micros < 0n) {
+          throw new Error(
+            `sidecar: plan_version ${String(version.id)} denominator for ${modelId} must not be negative`,
+          );
+        }
+      }
+    }
     tx.execute(
       "INSERT OR IGNORE INTO plan(id, provider_id, tier_key) VALUES (?, ?, ?)",
       [plan.id, plan.providerId, plan.tierKey],
@@ -1171,6 +1197,12 @@ export class SqliteSidecar implements SidecarStorePort {
             throw new Error(`import: plan_version.kind must be subscription|free_period, got ${JSON.stringify(v)}`);
           }
         }
+        if (table === "plan_version" && col === "effective_to" && v !== null && v !== undefined) {
+          const from = row["effective_from"];
+          if (from !== null && from !== undefined && Number(v) <= Number(from)) {
+            throw new Error("import: plan_version.effective_to must be after effective_from");
+          }
+        }
         if (table === "plan_version" && col === "denominators_json" && v !== null && v !== undefined) {
           let parsed: unknown;
           try {
@@ -1378,14 +1410,35 @@ export class SqliteSidecar implements SidecarStorePort {
             v === null || v === undefined || v === "" ? "" : String(Number(v));
           const normJson = (v: unknown): string =>
             v === null || v === undefined || v === "" ? "" : String(v);
+          // Canonical JSON compare: key order in stored JSON text
+          // must not manufacture a conflict on re-import.
+          const canonicalJson = (v: unknown): string => {
+            const text = normJson(v);
+            if (text === "") return "";
+            try {
+              const sortDeep = (x: unknown): unknown => {
+                if (Array.isArray(x)) return x.map(sortDeep);
+                if (x !== null && typeof x === "object") {
+                  const entries = Object.entries(x as Record<string, unknown>).sort(
+                    ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+                  );
+                  return Object.fromEntries(entries.map(([k, val]) => [k, sortDeep(val)]));
+                }
+                return x;
+              };
+              return JSON.stringify(sortDeep(JSON.parse(text) as unknown));
+            } catch {
+              return text;
+            }
+          };
           const differs =
             String(existing["monthly_price_usd_micros"]) !== String(out["monthly_price_usd_micros"]) ||
             Number(existing["effective_from"]) !== Number(out["effective_from"]) ||
             String(existing["tier_key"]) !== String(out["tier_key"]) ||
-            String(existing["windows_json"]) !== String(out["windows_json"]) ||
+            canonicalJson(existing["windows_json"]) !== canonicalJson(out["windows_json"]) ||
             normKind(existing["kind"]) !== normKind(out["kind"]) ||
             normInt(existing["effective_to"]) !== normInt(out["effective_to"]) ||
-            normJson(existing["denominators_json"]) !== normJson(out["denominators_json"]);
+            canonicalJson(existing["denominators_json"]) !== canonicalJson(out["denominators_json"]);
           if (differs) {
             throw new Error(
               `import: plan_version conflict for plan ${String(out["plan_id"])} version ${String(out["version"])}`,

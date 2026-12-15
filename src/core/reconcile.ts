@@ -7,6 +7,7 @@
 
 import type { DeviceId } from "../domain/identity.js";
 import {
+  planVersionAt,
   planVersionKind,
   type EntitlementKind,
   type Plan,
@@ -34,7 +35,7 @@ import {
 } from "./pricing.js";
 import type { TokenCount } from "../domain/tokens.js";
 import type { CatalogSnapshot } from "./catalog.js";
-import { resolveCatalogModel } from "./catalog.js";
+import { resolveCatalogModel, snapshotInEffectAt } from "./catalog.js";
 
 export const PERCENT_SCALE = 1_000_000n;
 export const TOLERANCE_PERCENT_SCALED = 2n * PERCENT_SCALE;
@@ -80,19 +81,45 @@ export interface ShareFact {
   readonly snapshotId?: string;
   readonly pricingBasis?: string;
   readonly planVersionId?: string;
+  /** Message time; enables report-time plan attribution fallback. */
+  readonly timestampMs?: number;
 }
 
-/** Attributed plan version for a fact, if the caller supplied plans containing it. */
+/**
+ * Attributed plan version for a fact. The stamp recorded at pricing
+ * time wins; when it is absent (fact priced before any plan was
+ * recorded), attribution is resolved at report time from the
+ * fact's timestamp and provider — recording a backdated episode
+ * then covers already-priced history in reports without rewriting
+ * immutable cost rows.
+ */
 function planVersionForFact(
   fact: ShareFact,
   plans: readonly Plan[] | undefined,
 ): PlanVersion | undefined {
-  if (fact.planVersionId !== undefined && plans !== undefined) {
+  if (plans === undefined) return undefined;
+  if (fact.planVersionId !== undefined) {
     for (const plan of plans) {
       for (const version of plan.versions) {
         if (version.id === fact.planVersionId) return version;
       }
     }
+  }
+  if (fact.timestampMs !== undefined && fact.providerId !== undefined) {
+    let best: PlanVersion | undefined;
+    for (const plan of plans) {
+      if (plan.providerId !== fact.providerId) continue;
+      const v = planVersionAt(plan, fact.timestampMs);
+      if (
+        v !== undefined &&
+        (best === undefined ||
+          v.effectiveFromMs > best.effectiveFromMs ||
+          (v.effectiveFromMs === best.effectiveFromMs && v.version > best.version))
+      ) {
+        best = v;
+      }
+    }
+    return best;
   }
   return undefined;
 }
@@ -374,11 +401,9 @@ export function comparePlanEras(input: {
   readonly providerId?: string;
 }): PlanEraRow[] {
   const plans = input.plans ?? [];
-  const versionById = new Map<string, { providerId: string; version: PlanVersion }>();
   const erasByProvider = new Map<string, EraDescriptor[]>();
   for (const plan of plans) {
     for (const version of plan.versions) {
-      versionById.set(version.id, { providerId: plan.providerId, version });
       const list = erasByProvider.get(plan.providerId) ?? [];
       list.push({ providerId: plan.providerId, version });
       erasByProvider.set(plan.providerId, list);
@@ -410,10 +435,10 @@ export function comparePlanEras(input: {
   for (const fact of input.facts) {
     if (fact.providerId === undefined || fact.modelId === undefined) continue;
     if (input.providerId !== undefined && fact.providerId !== input.providerId) continue;
-    const version =
-      fact.planVersionId !== undefined
-        ? versionById.get(fact.planVersionId)?.version
-        : undefined;
+    // Stored pricing-time stamp wins; otherwise report-time
+    // resolution by timestamp+provider (backdated episodes recorded
+    // after pricing still cover already-priced facts in reports).
+    const version = planVersionForFact(fact, plans);
     const key = `${fact.providerId}\u0000${fact.modelId}\u0000${version?.id ?? ""}`;
     const g = groups.get(key) ?? {
       providerId: fact.providerId,
@@ -569,8 +594,25 @@ function modelEraKindOf(
   fact: ModelEraFact,
   snapshots: readonly CatalogSnapshot[],
 ): ModelEraKind {
-  const snapshot = snapshots.find((s) => s.id === fact.snapshotId);
-  if (snapshot === undefined || fact.providerId === undefined || fact.modelId === undefined) {
+  if (fact.providerId === undefined || fact.modelId === undefined) {
+    return "unknown";
+  }
+  // Cross-source fallback pricing says nothing about this model's
+  // own free/paid era. Retroactive estimates were priced by the
+  // newest snapshot overall, so their era is the one in effect at
+  // the message's own timestamp, not their pricing snapshot's era.
+  if (fact.pricingBasis === "fallback_assumption") return "unknown";
+  let snapshot: CatalogSnapshot | undefined;
+  if (fact.pricingBasis === "retroactive_estimate") {
+    const policy = policyForProvider(fact.providerId);
+    snapshot = snapshotInEffectAt(
+      snapshots.filter((s) => s.sourceKind === policy.sourceKind),
+      fact.timestampMs,
+    );
+  } else {
+    snapshot = snapshots.find((s) => s.id === fact.snapshotId);
+  }
+  if (snapshot === undefined) {
     return "unknown";
   }
   const model = resolveCatalogModel(
@@ -678,6 +720,7 @@ export function compareModelEras(input: {
               reasoningUsesOutputRate: policy.reasoningUsesOutputRate,
               applyTimeMultipliers: false,
               catalogProviderId: policy.catalogProviderId,
+              contextTierDefinition: policy.contextTierDefinition,
             },
           });
           if (result.status === "priced") {
