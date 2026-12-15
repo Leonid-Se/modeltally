@@ -161,6 +161,51 @@ describe("absent tokens semantics", () => {
     } finally { sidecar.database.close(); }
   });
 
+  test("full audit renorms stored raw for revisions deleted from source", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-gone", FETCHED_AT);
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const raw = JSON.stringify({
+        model: { providerID: "opencode-go", id: "glm-5.3" },
+        finish: "stop",
+        time: { created: FETCHED_AT, completed: FETCHED_AT + 1000 },
+      });
+      sidecar.database.transaction((tx) => sidecar.store.insertRevision(tx, {
+        deviceId: DEVICE, messageId: "gone-1", srcRowid: 42, sessionId: "sess-gone",
+        sourceType: "assistant", seq: 1, timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
+        providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: raw,
+        rawHash: createHash("sha256").update(raw).digest("hex"),
+        normVersion: "normgen-1", normStatus: "ok", tokenCounts: [],
+      }));
+      const result = runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+        options: { fullResync: true },
+      });
+      assert.equal(result.revokedRevisions, 1);
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx)), 1);
+      const norms = sidecar.database.transaction((tx) =>
+        tx.query(
+          "SELECT norm_version, norm_status FROM revision_norm ORDER BY norm_version",
+          [],
+          (r) => ({ v: String(r["norm_version"]), s: String(r["norm_status"]) }),
+        ));
+      assert.deepEqual(norms, [
+        { v: "normgen-1", s: "ok" },
+        { v: NORM_GENERATION, s: "error" },
+      ]);
+      const pricing = runPricing({ database: sidecar.database, store: sidecar.store, snapshots: [] });
+      assert.equal(pricing.priced, 0);
+      assert.equal(pricing.unknown, 1);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
   test("empty object and array are unknown, explicit zero counts remain valid", () => {
     const root = tmpRoot();
     const sourcePath = join(root, "opencode.db");

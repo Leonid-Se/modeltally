@@ -367,6 +367,47 @@ export class SqliteSidecar implements SidecarStorePort {
     }
   }
 
+  listRevisionsMissingNorm(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    normVersion: string,
+    afterRevisionId: string,
+    limit: number,
+  ): Array<{
+    revisionId: string;
+    messageId: string;
+    srcRowid: number;
+    sessionId: string;
+    sourceType: string;
+    seq: number;
+    timeCreatedMs: number;
+    timeUpdatedMs: number;
+    rawDataJson: string;
+  }> {
+    return this.all(
+      tx,
+      `SELECT r.revision_id, r.message_id, r.src_rowid, r.session_id, r.source_type,
+              r.seq, r.time_created, r.time_updated, r.raw_data
+       FROM src_message_revision r
+       WHERE r.device_id = ? AND r.revision_id > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM revision_norm n
+           WHERE n.revision_id = r.revision_id AND n.norm_version = ?)
+       ORDER BY r.revision_id ASC LIMIT ?`,
+      [deviceId, afterRevisionId, normVersion, limit],
+    ).map((r) => ({
+      revisionId: String(r["revision_id"]),
+      messageId: String(r["message_id"]),
+      srcRowid: Number(r["src_rowid"] ?? 0),
+      sessionId: String(r["session_id"]),
+      sourceType: String(r["source_type"]),
+      seq: Number(r["seq"] ?? 0),
+      timeCreatedMs: Number(r["time_created"] ?? 0),
+      timeUpdatedMs: Number(r["time_updated"] ?? 0),
+      rawDataJson: String(r["raw_data"] ?? "{}"),
+    }));
+  }
+
   countRevisions(tx: StorageTransaction): number {
     const row = this.one(tx, "SELECT COUNT(*) AS c FROM src_message_revision");
     return Number(row?.["c"] ?? 0);

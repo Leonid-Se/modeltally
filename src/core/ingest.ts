@@ -365,6 +365,36 @@ export function runIngest(input: {
       revokedRevisions = input.database.transaction((tx) =>
         input.store.revokeMissingRevisions(tx, input.deviceId, keys, resyncAt),
       );
+      // Renorm from stored raw: revisions whose source rows are gone
+      // (revoked above) still carry raw_data in the sidecar, so their
+      // current-generation norm can be rebuilt without the source.
+      // insertRevision's renorm path attaches the new norm row to the
+      // existing revision (same device/message/raw_hash).
+      let afterRevisionId = "";
+      for (;;) {
+        const missing = input.database.transaction((tx) =>
+          input.store.listRevisionsMissingNorm(tx, input.deviceId, NORM_GENERATION, afterRevisionId, 1000),
+        );
+        if (missing.length === 0) break;
+        input.database.transaction((tx) => {
+          for (const m of missing) {
+            const parsed = parseRow({
+              rowid: m.srcRowid,
+              id: m.messageId,
+              sessionId: m.sessionId,
+              type: m.sourceType,
+              seq: m.seq,
+              timeCreatedMs: m.timeCreatedMs,
+              timeUpdatedMs: m.timeUpdatedMs,
+              dataJson: m.rawDataJson,
+            });
+            if (!parsed.normOk) normErrorMessages.add(m.messageId);
+            input.store.insertRevision(tx, { ...parsed.revision, deviceId: input.deviceId });
+          }
+        });
+        afterRevisionId = missing[missing.length - 1]?.revisionId ?? afterRevisionId;
+        if (missing.length < 1000) break;
+      }
       input.database.transaction((tx) =>
         input.store.setIngestState(tx, input.deviceId, {
           cursorRowid: after,

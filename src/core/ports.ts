@@ -146,6 +146,26 @@ export interface IngestStorePort {
     keys: readonly { readonly messageId: string; readonly srcRowid: number }[],
     revokedAtMs: number,
   ): number;
+  /** Stored revisions lacking a norm row at the given version, with
+   * their raw data — input for renorm-from-stored-raw passes (revoked
+   * revisions whose source rows are gone still carry raw_data). */
+  listRevisionsMissingNorm(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    normVersion: string,
+    afterRevisionId: string,
+    limit: number,
+  ): Array<{
+    readonly revisionId: string;
+    readonly messageId: string;
+    readonly srcRowid: number;
+    readonly sessionId: string;
+    readonly sourceType: string;
+    readonly seq: number;
+    readonly timeCreatedMs: number;
+    readonly timeUpdatedMs: number;
+    readonly rawDataJson: string;
+  }>;
 }
 
 export interface CostRowInput {
