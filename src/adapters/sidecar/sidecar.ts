@@ -177,14 +177,19 @@ CREATE TABLE IF NOT EXISTS decision_journal (
 );
 CREATE TABLE IF NOT EXISTS model_outcome (
   id TEXT PRIMARY KEY, recorded_at INTEGER NOT NULL,
-  device_id TEXT, message_id TEXT, session_id TEXT,
+  device_id TEXT, message_id TEXT, session_id TEXT, decision_id TEXT,
   provider_id TEXT NOT NULL, model_id TEXT NOT NULL, variant TEXT, task_class TEXT,
   verdict TEXT NOT NULL CHECK (verdict IN ('success', 'failure')),
   source TEXT NOT NULL CHECK (source IN ('manual', 'automatic')),
-  signal TEXT NOT NULL DEFAULT 'manual_mark', reason TEXT
+  signal TEXT NOT NULL DEFAULT 'manual_mark'
+    CHECK (signal IN ('manual_mark', 'auto_repeat_request', 'auto_rework', 'auto_steps', 'auto_tool_error')),
+  reason TEXT
 );
 CREATE INDEX IF NOT EXISTS model_outcome_key_idx
   ON model_outcome (provider_id, model_id, variant, task_class);
+CREATE UNIQUE INDEX IF NOT EXISTS model_outcome_message_signal_key
+  ON model_outcome (device_id, message_id, signal, verdict)
+  WHERE message_id IS NOT NULL;
 `;
 
 type AnyRow = Record<string, SqlValue>;
@@ -944,12 +949,13 @@ export class SqliteSidecar implements SidecarStorePort {
   recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean {
     const res = tx.execute(
       `INSERT OR IGNORE INTO model_outcome(
-         id, recorded_at, device_id, message_id, session_id, provider_id, model_id,
+         id, recorded_at, device_id, message_id, session_id, decision_id, provider_id, model_id,
          variant, task_class, verdict, source, signal, reason)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         outcome.id, outcome.recordedAtMs, outcome.deviceId ?? null,
         outcome.messageId ?? null, outcome.sessionId ?? null,
+        outcome.decisionId ?? null,
         outcome.providerId, outcome.modelId, outcome.variant ?? null,
         outcome.taskClass ?? null, outcome.verdict, outcome.source,
         outcome.signal ?? "manual_mark", outcome.reason ?? null,
@@ -961,7 +967,7 @@ export class SqliteSidecar implements SidecarStorePort {
   listOutcomes(tx: StorageTransaction, limit: number): StoredOutcome[] {
     const rows = this.all(
       tx,
-      `SELECT id, recorded_at, device_id, message_id, session_id, provider_id, model_id,
+      `SELECT id, recorded_at, device_id, message_id, session_id, decision_id, provider_id, model_id,
               variant, task_class, verdict, source, signal, reason
        FROM model_outcome ORDER BY recorded_at DESC, id DESC LIMIT ?`,
       [limit],
@@ -974,6 +980,7 @@ export class SqliteSidecar implements SidecarStorePort {
         : {}),
       ...(r["message_id"] != null ? { messageId: String(r["message_id"]) } : {}),
       ...(r["session_id"] != null ? { sessionId: String(r["session_id"]) } : {}),
+      ...(r["decision_id"] != null ? { decisionId: String(r["decision_id"]) } : {}),
       providerId: String(r["provider_id"]),
       modelId: String(r["model_id"]),
       ...(r["variant"] != null ? { variant: String(r["variant"]) } : {}),
@@ -1016,6 +1023,16 @@ export class SqliteSidecar implements SidecarStorePort {
     ];
     for (const table of tables) {
       out[table] = this.all(tx, `SELECT * FROM ${table}`);
+    }
+    // Free-text reasons/linkage are local-only: blank them in exports
+    // (they can carry secrets pasted by hand); structured ids stay.
+    for (const table of ["model_outcome", "decision_journal"]) {
+      if (Array.isArray(out[table])) {
+        out[table] = (out[table] as Array<Record<string, unknown>>).map((row) => ({
+          ...row,
+          ...("reason" in row ? { reason: "" } : {}),
+        }));
+      }
     }
     // Rows stored before URL sanitization may carry query secrets:
     // strip them at the export boundary regardless.
@@ -1744,6 +1761,24 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
               db.exec(`ALTER TABLE decision_journal ADD COLUMN ${col} TEXT`);
             }
           }
+        }
+        // Outcome linkage column + idempotency index on pre-existing DBs.
+        if (hasTable(db, "model_outcome")) {
+          const outcomeCols = tableCols(db, "model_outcome").map((c) => c.name);
+          if (!outcomeCols.includes("decision_id")) {
+            db.exec("ALTER TABLE model_outcome ADD COLUMN decision_id TEXT");
+          }
+          db.exec(
+            `DELETE FROM model_outcome WHERE message_id IS NOT NULL AND rowid NOT IN (
+               SELECT MIN(rowid) FROM model_outcome
+               WHERE message_id IS NOT NULL
+               GROUP BY device_id, message_id, signal, verdict)`,
+          );
+          db.exec(
+            `CREATE UNIQUE INDEX IF NOT EXISTS model_outcome_message_signal_key
+             ON model_outcome (device_id, message_id, signal, verdict)
+             WHERE message_id IS NOT NULL`,
+          );
         }
         // Backfill structured residual windows from stored payloads.
         if (hasTable(db, "residual_observation") && hasTable(db, "residual_window")) {

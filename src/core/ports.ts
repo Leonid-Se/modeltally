@@ -270,6 +270,8 @@ export interface OutcomeInput {
   readonly deviceId?: DeviceId;
   readonly messageId?: string;
   readonly sessionId?: string;
+  /** decision_journal event this outcome belongs to (loose ref, no FK). */
+  readonly decisionId?: string;
   readonly providerId: string;
   readonly modelId: string;
   readonly variant?: string;

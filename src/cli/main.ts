@@ -731,9 +731,9 @@ async function main(): Promise<void> {
     }
 
     if (command === "journal" && sub === "record") {
-      const providerId = flag(args, "provider");
-      const modelId = flag(args, "model");
-      if (providerId === undefined || modelId === undefined) {
+      const providerId = flag(args, "provider")?.trim();
+      const modelId = flag(args, "model")?.trim();
+      if (!providerId || !modelId) {
         fail("journal record: --provider and --model are required");
       }
       const id = createUlid(Date.now(), randomBytes(10));
@@ -770,10 +770,10 @@ async function main(): Promise<void> {
     }
 
     if (command === "outcome" && sub === "mark") {
-      const providerId = flag(args, "provider");
-      const modelId = flag(args, "model");
+      const providerId = flag(args, "provider")?.trim();
+      const modelId = flag(args, "model")?.trim();
       const verdictRaw = flag(args, "verdict");
-      if (providerId === undefined || modelId === undefined) {
+      if (!providerId || !modelId) {
         fail("outcome mark: --provider and --model are required");
       }
       if (verdictRaw !== "success" && verdictRaw !== "failure") {
@@ -787,6 +787,7 @@ async function main(): Promise<void> {
           deviceId,
           ...(flag(args, "message-id") !== undefined ? { messageId: flag(args, "message-id") } : {}),
           ...(flag(args, "session-id") !== undefined ? { sessionId: flag(args, "session-id") } : {}),
+          ...(flag(args, "decision-id") !== undefined ? { decisionId: flag(args, "decision-id") } : {}),
           providerId: providerId as string,
           modelId: modelId as string,
           ...(flag(args, "variant") !== undefined ? { variant: flag(args, "variant") } : {}),
@@ -804,43 +805,63 @@ async function main(): Promise<void> {
     if (command === "recommend") {
       const taskFilter = flag(args, "task-class");
       const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_000));
-      const groups = new Map<string, {
-        providerId: string; modelId: string; variant?: string; taskClass?: string;
-        successes: number; failures: number;
-      }>();
+      const byKey = new Map<string, typeof outcomes>();
       for (const o of outcomes) {
         if (taskFilter !== undefined && o.taskClass !== taskFilter) continue;
         const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}\u0000${o.taskClass ?? ""}`;
-        const g = groups.get(key) ?? {
-          providerId: o.providerId,
-          modelId: o.modelId,
-          ...(o.variant !== undefined ? { variant: o.variant } : {}),
-          ...(o.taskClass !== undefined ? { taskClass: o.taskClass } : {}),
-          successes: 0,
-          failures: 0,
-        };
-        if (o.verdict === "success") g.successes++;
-        else g.failures++;
-        groups.set(key, g);
+        const list = byKey.get(key) ?? [];
+        list.push(o);
+        byKey.set(key, list);
       }
-      const ranked = [...groups.values()]
-        .map((g) => {
-          const total = g.successes + g.failures;
-          return {
-            ...g,
-            total,
-            successRatePercentScaled: (BigInt(g.successes) * 100_000_000n) / BigInt(total),
-            // Learning starts at >=2 verified outcomes: below that a
-            // candidate is shadow-only; at/above it may advise.
-            status: total >= 2 ? "advise" : "shadow",
-          };
-        })
-        .sort((a, b) =>
-          b.total - a.total ||
-          (a.successRatePercentScaled < b.successRatePercentScaled ? 1 : -1),
-        );
+      const nowMs = Date.now();
+      const SAMPLE_CAP = 50;
+      const HALF_LIFE_MS = 90 * 86400_000;
+      const ranked = [...byKey.values()].map((list) => {
+        // listOutcomes is recorded_at DESC: cap to the most recent
+        // SAMPLE_CAP, then apply recency decay (half-life 90d).
+        const capped = list.slice(0, SAMPLE_CAP);
+        let successes = 0;
+        let effSuccess = 0n;
+        let effTotal = 0n;
+        for (const o of capped) {
+          const ageMs = Math.max(0, nowMs - o.recordedAtMs);
+          const weightScaled = BigInt(Math.round(Math.pow(0.5, ageMs / HALF_LIFE_MS) * 1000));
+          effTotal += weightScaled;
+          if (o.verdict === "success") {
+            successes++;
+            effSuccess += weightScaled;
+          }
+        }
+        const rate =
+          effTotal === 0n ? 0n : (effSuccess * 100_000_000n) / effTotal;
+        return {
+          providerId: capped[0]?.providerId as string,
+          modelId: capped[0]?.modelId as string,
+          ...(capped[0]?.variant !== undefined ? { variant: capped[0].variant } : {}),
+          ...(capped[0]?.taskClass !== undefined ? { taskClass: capped[0].taskClass } : {}),
+          successes,
+          failures: capped.length - successes,
+          total: capped.length,
+          outcomesSeen: list.length,
+          effectiveSuccessesScaled: effSuccess.toString(),
+          effectiveTotalScaled: effTotal.toString(),
+          successRatePercentScaled: rate,
+          // Advise requires >=2 successes AND at least half effective
+          // weight successful; anything else stays shadow.
+          status: successes >= 2 && effSuccess * 2n >= effTotal ? "advise" : "shadow",
+        };
+      }).sort((a, b) =>
+        b.total - a.total ||
+        (a.successRatePercentScaled < b.successRatePercentScaled
+          ? 1
+          : a.successRatePercentScaled > b.successRatePercentScaled
+            ? -1
+            : a.providerId.localeCompare(b.providerId) ||
+              a.modelId.localeCompare(b.modelId)),
+      );
       print({
         autoSignals: "not_collected_yet",
+        outcomesTruncated: outcomes.length >= 100_000,
         groups: ranked,
       });
       return;

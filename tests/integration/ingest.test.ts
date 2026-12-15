@@ -839,6 +839,19 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(glm?.status, "advise");
     assert.equal(glm?.successRatePercentScaled, "100000000");
     assert.equal(zen?.status, "shadow");
+    // Duplicate marks for the same message+signal+verdict are ignored.
+    const dupArgs = [
+      "outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3",
+      "--task-class", "coding", "--verdict", "success", "--message-id", "dup-1",
+    ];
+    assert.equal(run(dupArgs)["recorded"], true);
+    assert.equal(run(dupArgs)["recorded"], false);
+    const rec2 = run(["recommend", "--task-class", "coding"]) as {
+      groups: Array<{ modelId: string; total: number; successes: number }>;
+    };
+    const glm2 = rec2.groups.find((g) => g.modelId === "glm-5.3");
+    assert.equal(glm2?.total, 3);
+    assert.equal(glm2?.successes, 3);
   });
 
   test("journal linkage columns are added to a pre-linkage v2 sidecar on open", () => {
