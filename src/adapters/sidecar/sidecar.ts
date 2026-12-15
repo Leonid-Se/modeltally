@@ -1777,6 +1777,17 @@ export class SqliteSidecar implements SidecarStorePort {
       const allowed = columnsOf(table);
       const cols = Object.keys(row).filter((c) => allowed.has(c));
       if (cols.length === 0) return 0;
+      // Current-generation msg_cost rows must carry lines_json (the
+      // per-column strict check below only runs when the column is
+      // present and non-empty; a NULL current-gen row would otherwise
+      // bypass completeness and partition validation entirely).
+      if (
+        table === "msg_cost" &&
+        String(row["algo_version"] ?? "") === PRICE_GENERATION &&
+        (row["lines_json"] === null || row["lines_json"] === undefined || String(row["lines_json"]) === "")
+      ) {
+        throw new Error("import: msg_cost lines_json required for partial-capable generation");
+      }
       // Value validation: envelopes are untrusted input. Column
       // whitelist stops identifier injection; these checks stop
       // poisoned money/count values from entering aggregates.

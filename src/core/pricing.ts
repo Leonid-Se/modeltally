@@ -439,8 +439,10 @@ function parseDecimalField(value: unknown, field: string): bigint {
 }
 
 function parseIntField(value: unknown, field: string, min: number): number {
-  if (typeof value === "number" && Number.isInteger(value) && value >= min) return value;
-  throw linesJsonError(`field ${field} must be an integer >= ${min}`);
+  // Safe-integer bound: JSON numbers beyond 2^53-1 are already rounded
+  // by JSON.parse and must never be silently accepted (Luna finding 2).
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= min) return value;
+  throw linesJsonError(`field ${field} must be a safe integer >= ${min}`);
 }
 
 function parseKindField(value: unknown, field: string): TokenKind {
@@ -483,6 +485,18 @@ function parsePricedLineRecord(value: unknown, index: number): PricedLine {
   }
   const rateKindRaw = value["rateKind"];
   const reasoningStatusRaw = value["reasoningStatus"];
+  const parsedRateKind = rateKindRaw !== undefined
+    ? parseKindField(rateKindRaw, `lines[${index}].rateKind`)
+    : kind;
+  // Provenance contract (Luna/Savant): a different rateKind is valid
+  // only for reasoning priced via output, and reasoningStatus may
+  // appear only on exactly those lines.
+  if (parsedRateKind !== kind && !(kind === "reasoning" && parsedRateKind === "output")) {
+    throw linesJsonError(`lines[${index}] rateKind ${parsedRateKind} contradicts kind ${kind}`);
+  }
+  if (reasoningStatusRaw !== undefined && !(kind === "reasoning" && parsedRateKind === "output")) {
+    throw linesJsonError(`lines[${index}] reasoningStatus only allowed on reasoning priced via output`);
+  }
   return {
     kind,
     unit,
@@ -509,6 +523,15 @@ function parseUnknownLineRecord(value: unknown, index: number): UnknownTokenLine
   }
   const triedRaw = value["triedRateKind"];
   const statusRaw = value["reasoningStatus"];
+  // Provenance contract: triedRateKind/reasoningStatus exist only on
+  // reasoning unknowns, and a reasoning unknown can only have tried
+  // the output rate (or null when policy forbids the fallback).
+  if (kind !== "reasoning" && (triedRaw !== undefined || statusRaw !== undefined)) {
+    throw linesJsonError(`unknownLines[${index}] reasoning provenance on non-reasoning kind ${kind}`);
+  }
+  if (kind === "reasoning" && triedRaw !== undefined && triedRaw !== null && triedRaw !== "output") {
+    throw linesJsonError(`unknownLines[${index}] triedRateKind must be "output" or null for reasoning`);
+  }
   return {
     kind,
     unit,
@@ -529,8 +552,9 @@ function parseUnknownLineRecord(value: unknown, index: number): UnknownTokenLine
  * current PRICE_GENERATION must carry explicit completeness, and any
  * row carrying the field is fully validated. Pre-partial legacy rows
  * without the field are opaque full rows — their JSON is not trusted
- * or required to parse. NULL/empty text reads as full (manual/test
- * rows and pre-lines_json history).
+ * or required to parse. NULL/empty text reads as full only for
+ * pre-partial (legacy) generations; for the partial-capable
+ * generation it is an explicit error (rows must carry lines_json).
  */
 export function parseCostLinesJson(
   text: string | null | undefined,
@@ -541,7 +565,12 @@ export function parseCostLinesJson(
 ): ParsedCostLines {
   const isCurrent = opts?.algoVersion !== undefined && opts.algoVersion === PRICE_GENERATION;
   const full: ParsedCostLines = { completeness: "full", lines: [], unknownLines: [], retroactive: false };
-  if (text === null || text === undefined || text === "") return full;
+  if (text === null || text === undefined || text === "") {
+    if (isCurrent) {
+      throw linesJsonError(`missing lines_json for partial-capable generation ${String(opts?.algoVersion)}`);
+    }
+    return full;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

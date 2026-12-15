@@ -397,6 +397,16 @@ describe("partial pricing: export/import", () => {
             () => fresh.database.transaction((tx) => fresh.store.importTables(tx, poisoned)),
             /partition/,
           );
+          // NULL lines_json under the partial-capable generation is
+          // rejected at import, not read as a full fact (Luna 1/Savant 2).
+          const nullPoisoned = JSON.parse(JSON.stringify(payload)) as Record<string, unknown[]>;
+          for (const row of nullPoisoned["msg_cost"] as Array<Record<string, unknown>>) {
+            row["lines_json"] = null;
+          }
+          assert.throws(
+            () => fresh.database.transaction((tx) => fresh.store.importTables(tx, nullPoisoned)),
+            /lines_json required/,
+          );
         } finally {
           fresh.database.close();
         }
@@ -461,7 +471,54 @@ describe("partial pricing: CLI doctor/report", () => {
     assert.equal(report.listUsdByProvider[0]?.pricedFacts, 0);
     assert.equal(report.listUsdByProvider[0]?.usdMicrosRounded, "0");
     assert.equal(report.listUsdByProvider[0]?.partialPricedFacts, 1);
-    assert.match(String(report.warning ?? ""), /no FULL priced facts/);
+    assert.match(String(report.warning ?? ""), /no priced facts contribute share/);
+    assert.deepEqual(report.residual, []);
+  });
+
+  test("residual suppressed when at-time partial hides a full retroactive row (Savant 1)", () => {
+    const root = tmpRoot();
+    const { sourcePath, sidecar } = seedPartialSidecar(root);
+    const sidecarPath = join(root, "sidecar.db");
+    // Same revision also has a FULL retroactive row (worse basis):
+    // default facts view selects the at-time partial, quota
+    // contribution is 0, and countUnpricedRevisions is 0 (hasFull).
+    const fact = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx))[0];
+    assert.ok(fact);
+    if (fact?.completeness !== "partial") assert.fail("expected seeded partial fact");
+    sidecar.database.transaction((tx) =>
+      sidecar.store.insertCostRow(tx, {
+        revisionId: fact.revisionId,
+        normVersion: NORM_GENERATION,
+        algoVersion: PRICE_GENERATION,
+        snapshotId: fact.snapshotId as never,
+        exactScaledUsd: 5_000n,
+        pricingBasis: "retroactive_estimate",
+        linesJson: serializeCostLines({
+          completeness: "full",
+          lines: [{
+            kind: "input", unit: "tokens", count: 5_000n,
+            rateUsdMicrosPerMillionTokens: 1n, tierMinContextTokens: 0,
+            factorScaled: 1, exactScaledUsd: 5_000n, rateKind: "input",
+          }],
+          unknownLines: [],
+        }),
+      }),
+    );
+    sidecar.database.close();
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const report = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "report", "--db", sourcePath, "--sidecar", sidecarPath], {
+        encoding: "utf8",
+        env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+      }),
+    ) as {
+      warning?: string;
+      residual: unknown[];
+      pricingSummary: { unpricedRevisions: number; monthlyPartialFacts?: number };
+    };
+    assert.equal(report.pricingSummary.unpricedRevisions, 0);
+    assert.equal(report.pricingSummary.monthlyPartialFacts, 1);
+    assert.match(String(report.warning ?? ""), /no priced facts contribute share/);
     assert.deepEqual(report.residual, []);
   });
 });

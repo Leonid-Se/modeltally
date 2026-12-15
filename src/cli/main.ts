@@ -1025,6 +1025,7 @@ async function main(): Promise<void> {
       let monthlyExcludedFromQuota = 0;
       let monthlyFullFacts = 0;
       let monthlyPartialFacts = 0;
+      let monthlyShareContributors = 0;
       let monthlyPartialKnownExact = 0n;
       let monthlyUnknownTokens: ReturnType<typeof summarizeUnknownLines> = [];
       for (const spec of specs) {
@@ -1065,6 +1066,7 @@ async function main(): Promise<void> {
             }
           }
           monthlyUnknownTokens = summarizeUnknownLines(windowFacts);
+          monthlyShareContributors = points.length;
         }
         windowRows.push({
           key: spec.key,
@@ -1087,8 +1089,17 @@ async function main(): Promise<void> {
       // revisions exist is NOT zero consumption: suppress the
       // estimated residual (it would read as ~full remaining
       // allowance) and warn prominently instead.
+      // Suppress estimated residual whenever nothing actually
+      // contributed quota share while coverage is incomplete:
+      // unpriced revisions exist, OR the selected facts are partial,
+      // OR no selected fact contributes any share at all (e.g. only
+      // fallback estimates, or an at-time partial selected over a
+      // full retroactive row — unpricedRevisions may be 0 there).
       const noPricedFactsAvailable =
-        data.unpricedRevisions > 0 && (monthlyFullFacts === 0 || monthlyTotal === 0n);
+        monthlyTotal === 0n &&
+        (data.unpricedRevisions > 0 ||
+          monthlyPartialFacts > 0 ||
+          (monthlyFullFacts + monthlyPartialFacts > 0 && monthlyShareContributors === 0));
       const estimatedResidual = noPricedFactsAvailable
         ? []
         : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
@@ -1213,7 +1224,7 @@ async function main(): Promise<void> {
         tightestWindowKey: tightest?.spec.key ?? null,
         windows: windowRows,
         ...(noPricedFactsAvailable
-          ? { warning: `computed quota consumption unavailable: no FULL priced facts contribute share for this window while unpriced revisions exist (partialRevisions=${data.partialRevisions}, unknownRevisions=${data.unpricedRevisions - data.partialRevisions}); estimated residual suppressed` }
+          ? { warning: `computed quota consumption unavailable: no priced facts contribute share for this window while coverage is incomplete (partialRevisions=${data.partialRevisions}, unknownRevisions=${data.unpricedRevisions - data.partialRevisions}, monthlyPartialFacts=${monthlyPartialFacts}, monthlyShareContributors=${monthlyShareContributors}); estimated residual suppressed` }
           : {}),
         computedMonthlyPercentScaled: monthlyTotal,
         topModelShares: topShares,

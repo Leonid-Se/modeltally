@@ -370,7 +370,17 @@ describe("lines_json parser", () => {
 
   test("legacy rows are opaque; current generation is strict (I3)", () => {
     assert.equal(parseCostLinesJson("{garbage", { algoVersion: "pricing-v1" }).completeness, "full");
-    assert.equal(parseCostLinesJson(null, { algoVersion: PRICE_GENERATION }).completeness, "full");
+    assert.equal(parseCostLinesJson(null, { algoVersion: "pricing-v1" }).completeness, "full");
+    // Luna/Savant HIGH: NULL/empty lines_json under the partial-capable
+    // generation must never read as a full fact.
+    assert.throws(
+      () => parseCostLinesJson(null, { algoVersion: PRICE_GENERATION, expectedExactScaledUsd: 123n }),
+      /missing lines_json/,
+    );
+    assert.throws(
+      () => parseCostLinesJson("", { algoVersion: PRICE_GENERATION }),
+      /missing lines_json/,
+    );
     assert.throws(
       () => parseCostLinesJson(JSON.stringify({ lines: [] }), { algoVersion: PRICE_GENERATION }),
       /completeness/,
@@ -378,6 +388,52 @@ describe("lines_json parser", () => {
     assert.throws(
       () => parseCostLinesJson("{garbage", { algoVersion: PRICE_GENERATION }),
       /malformed/,
+    );
+  });
+
+  test("unsafe integers and contradictory provenance are rejected (Luna 2/3, Savant 3)", () => {
+    const unsafeFactor =
+      '{"completeness":"full","lines":[{"kind":"input","unit":"tokens","count":"1","rateUsdMicrosPerMillionTokens":"1","tierMinContextTokens":0,"factorScaled":9007199254740993,"exactScaledUsd":"9007199254740992"}],"unknownLines":[]}';
+    assert.throws(
+      () => parseCostLinesJson(unsafeFactor, { algoVersion: PRICE_GENERATION }),
+      /safe integer/,
+    );
+    const contradict = (lines: unknown[], unknownLines: unknown[] = []) =>
+      JSON.stringify(
+        { completeness: unknownLines.length > 0 ? "partial" : "full", lines, unknownLines },
+        (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v),
+      );
+    // rateKind output on a non-reasoning kind.
+    assert.throws(
+      () => parseCostLinesJson(contradict([{ ...line, rateKind: "output" }]), { algoVersion: PRICE_GENERATION }),
+      /contradicts/,
+    );
+    // reasoningStatus on an explicit reasoning rate.
+    assert.throws(
+      () =>
+        parseCostLinesJson(
+          contradict([{ ...line, kind: "reasoning", rateKind: "reasoning", reasoningStatus: "assumed" }]),
+          { algoVersion: PRICE_GENERATION },
+        ),
+      /reasoningStatus/,
+    );
+    // triedRateKind on a non-reasoning unknown line.
+    assert.throws(
+      () =>
+        parseCostLinesJson(
+          contradict([line], [{ ...unknown, kind: "input", triedRateKind: "output" }]),
+          { algoVersion: PRICE_GENERATION },
+        ),
+      /non-reasoning/,
+    );
+    // reasoning unknown that tried input instead of output.
+    assert.throws(
+      () =>
+        parseCostLinesJson(
+          contradict([line], [{ ...unknown, kind: "reasoning", triedRateKind: "input" }]),
+          { algoVersion: PRICE_GENERATION },
+        ),
+      /triedRateKind/,
     );
   });
 });

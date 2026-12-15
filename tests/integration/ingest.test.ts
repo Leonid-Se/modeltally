@@ -18,7 +18,7 @@ import {
 import { runIngest } from "../../src/core/ingest.js";
 import { runPricing } from "../../src/core/pricing-run.js";
 import { snapshotInEffectAt } from "../../src/core/catalog.js";
-import { PRICE_GENERATION } from "../../src/core/pricing.js";
+import { PRICE_GENERATION, serializeCostLines } from "../../src/core/pricing.js";
 import type { PricedFact } from "../../src/core/ports.js";
 import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
 import {
@@ -34,6 +34,21 @@ const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
 /** Exact total of a full fact (undefined for partial/absent). */
 function fullExactOf(fact: PricedFact | undefined): bigint | undefined {
   return fact !== undefined && fact.completeness === "full" ? fact.exactScaledUsd : undefined;
+}
+
+/** Valid full lines_json for a manually inserted current-gen row:
+ * one input line with count*rate*factor == exact. */
+function fullLinesJson(exact: bigint, count: bigint = exact, rate: bigint = 1n): string {
+  return serializeCostLines({
+    completeness: "full",
+    lines: [{
+      kind: "input", unit: "tokens", count,
+      rateUsdMicrosPerMillionTokens: rate,
+      tierMinContextTokens: 0, factorScaled: 1,
+      exactScaledUsd: exact, rateKind: "input",
+    }],
+    unknownLines: [],
+  });
 }
 
 function tmpRoot(): string {
@@ -593,6 +608,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
             revisionId, normVersion: NORM_GENERATION,
             algoVersion: PRICE_GENERATION,
             exactScaledUsd: amount, pricingBasis: basis,
+            linesJson: fullLinesJson(amount),
           });
         }
       });
@@ -619,6 +635,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           revisionId: rev2, normVersion: NORM_GENERATION,
           algoVersion: PRICE_GENERATION,
           exactScaledUsd: 200n, pricingBasis: "at_time",
+          linesJson: fullLinesJson(200n),
         }),
       );
       const facts2 = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
@@ -658,6 +675,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           revisionId: revId, normVersion: NORM_GENERATION,
           algoVersion: PRICE_GENERATION,
           exactScaledUsd: 100n, pricingBasis: "at_time",
+          linesJson: fullLinesJson(100n, 10n, 10n),
         }),
       );
       source.database.transaction((tx) =>
@@ -901,8 +919,11 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         }))) ids.set(r.m, r.id);
         const cost = (mid: string, algo: string, norm: string, exact: string, basis: string, at: number) =>
           tx.execute(
-            "INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at) VALUES (?, ?, ?, 'snap', ?, ?, ?)",
-            [ids.get(mid) as string, norm, algo, exact, basis, at],
+            "INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at, lines_json) VALUES (?, ?, ?, 'snap', ?, ?, ?, ?)",
+            [
+              ids.get(mid) as string, norm, algo, exact, basis, at,
+              algo === PRICE_GENERATION ? fullLinesJson(BigInt(exact)) : null,
+            ],
           );
         cost("era-old", "pricing-v1", "go-tokens-v1", "100", "at_time", FETCHED_AT + 10_000);
         cost("era-old", PRICE_GENERATION, NORM_GENERATION, "200", "at_time", FETCHED_AT + 20_000);
@@ -1862,10 +1883,14 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           sidecar.store.importTables(tx, {
             price_snapshot: [{ id: "snap", source_kind: "go", source_url: "x", fetched_at: FETCHED_AT, last_seen_at: FETCHED_AT, content_hash: "h-snap" }],
             src_message_revision: [revisionRow],
+            token_count: [{
+              revision_id: revisionId, norm_version: NORM_GENERATION,
+              kind: "input", unit: "tokens", count: 999,
+            }],
             msg_cost: [{
               revision_id: revisionId, norm_version: NORM_GENERATION, algo_version: PRICE_GENERATION,
               snapshot_id: "snap", plan_version_id: null, exact_scaled_usd: "999",
-              lines_json: null, pricing_basis: "at_time", priced_at: FETCHED_AT,
+              lines_json: fullLinesJson(999n), pricing_basis: "at_time", priced_at: FETCHED_AT,
             }],
           })),
         /conflicting msg_cost row/,
@@ -1899,7 +1924,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       warning?: string;
       residual: unknown[];
     };
-    assert.match(report.warning ?? "", /no FULL priced facts contribute share/);
+    assert.match(report.warning ?? "", /no priced facts contribute share/);
     assert.deepEqual(report.residual, []);
   });
 
