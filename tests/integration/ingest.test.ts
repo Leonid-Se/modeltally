@@ -1362,6 +1362,29 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         }),
       ) as Record<string, unknown>;
     run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
+    // Dry-run preview: drafts listed, nothing written.
+    const preview = run(["signals", "compute", "--dry-run", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      signals: {
+        inserted: number; drafts: number;
+        preview: Array<{ signal: string; messageId: string }>;
+      };
+    };
+    assert.equal(preview.signals.inserted, 0);
+    assert.equal(preview.signals.drafts, 2);
+    assert.equal(
+      preview.signals.preview.find((p) => p.signal === "auto_repeat_request")?.messageId,
+      "a1",
+    );
+    assert.equal(
+      preview.signals.preview.find((p) => p.signal === "auto_tool_error")?.messageId,
+      "a2",
+    );
+    const rawDry = new DatabaseSync(sidecarPath, { readOnly: true });
+    const dryCounts = rawDry.prepare(
+      "SELECT (SELECT COUNT(*) FROM model_outcome) outcomes, (SELECT COUNT(*) FROM src_user_message) users",
+    ).get() as { outcomes: number; users: number };
+    rawDry.close();
+    assert.deepEqual({ ...dryCounts }, { outcomes: 0, users: 0 });
     const first = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
       signals: { inserted: number; bySignal: Record<string, number>; userMessages: number };
     };

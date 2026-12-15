@@ -55,7 +55,11 @@ import {
   hmacUserText,
   userTextFeatures,
 } from "../core/signals.js";
-import type { SourceMessageRow } from "../core/ports.js";
+import type {
+  SourceMessageRow,
+  SourceSessionRow,
+  UserMessageFact,
+} from "../core/ports.js";
 
 interface Args {
   readonly positionals: string[];
@@ -252,27 +256,112 @@ function ingestUserMessages(
   return { ingested };
 }
 
+/**
+ * Dry-run preview facts: user features computed in memory from the
+ * source (nothing stored). The HMAC secret is read from meta when
+ * present; equality within one preview run does not need the real
+ * secret, so an ephemeral one is fine before the first real run.
+ */
+function collectUserFactsDryRun(
+  opened: OpenedSidecar,
+  sourceDbPath: string,
+  deviceId: DeviceId,
+): UserMessageFact[] {
+  const secret =
+    opened.database.transaction((tx) =>
+      opened.store.getMetaValue(tx, SIGNAL_SECRET_META_KEY),
+    ) ?? randomBytes(32).toString("hex");
+  const reader = new OpencodeDbReader(sourceDbPath);
+  return reader.withSnapshot((snap) => {
+    const rows: SourceMessageRow[] = [];
+    let after = 0;
+    for (;;) {
+      const batch = snap.readUserMessages(after, 500);
+      if (batch.length === 0) break;
+      rows.push(...batch);
+      after = batch[batch.length - 1]?.rowid ?? after;
+      if (batch.length < 500) break;
+    }
+    const byId = new Map<string, SourceMessageRow>();
+    for (const r of rows) byId.set(r.id, r);
+    const sessionCache = new Map<string, SourceSessionRow | undefined>();
+    const facts: UserMessageFact[] = [];
+    for (const r of byId.values()) {
+      let text = "";
+      try {
+        const data = JSON.parse(r.dataJson) as { text?: unknown };
+        if (typeof data.text === "string") text = data.text;
+      } catch {
+        continue;
+      }
+      if (text === "") continue;
+      if (!sessionCache.has(r.sessionId)) {
+        sessionCache.set(r.sessionId, snap.readSession(r.sessionId));
+      }
+      const session = sessionCache.get(r.sessionId);
+      const f = userTextFeatures(text);
+      facts.push({
+        deviceId,
+        messageId: r.id,
+        sessionId: r.sessionId,
+        seq: r.seq,
+        timeCreatedMs: r.timeCreatedMs,
+        timeUpdatedMs: r.timeUpdatedMs,
+        textHash: hmacUserText(secret, f.normalized),
+        wordCount: f.wordCount,
+        charLen: f.charLen,
+        reworkMarker: f.reworkMarker,
+        stopContinuation: f.stopContinuation,
+        preForkCopy:
+          session?.forkSessionId !== undefined &&
+          r.timeCreatedMs < session.timeCreatedMs,
+      });
+    }
+    return facts;
+  });
+}
+
 function runSignalsCompute(
   opened: OpenedSidecar,
   sourceDbPath: string,
   deviceId: DeviceId,
+  options?: { readonly dryRun?: boolean },
 ): {
   userMessages: number;
   drafts: number;
   inserted: number;
   bySignal: Record<string, number>;
   turnsScanned: number;
+  preview?: ReadonlyArray<{
+    messageId: string;
+    sessionId: string;
+    providerId: string;
+    modelId: string;
+    signal: string;
+    eventAtMs: number;
+  }>;
 } {
-  const { ingested } = ingestUserMessages(opened, sourceDbPath, deviceId);
+  const dryRun = options?.dryRun === true;
   const reader = new OpencodeDbReader(sourceDbPath);
   const toolStats = reader.withSnapshot((snap) => snap.readToolPartStats());
   const statsMap = new Map(
     toolStats.map((s) => [s.messageId, { completed: s.completed, errors: s.errors }]),
   );
-  const data = opened.database.transaction((tx) => ({
-    users: opened.store.listUserMessages(tx, deviceId),
-    assistants: opened.store.listAssistantMessagesForSignals(tx, deviceId),
-  }));
+  const storedAssistants = opened.database.transaction((tx) =>
+    opened.store.listAssistantMessagesForSignals(tx, deviceId),
+  );
+  let users: UserMessageFact[];
+  let ingested = 0;
+  if (dryRun) {
+    users = collectUserFactsDryRun(opened, sourceDbPath, deviceId);
+    ingested = users.length;
+  } else {
+    ingested = ingestUserMessages(opened, sourceDbPath, deviceId).ingested;
+    users = opened.database.transaction((tx) =>
+      opened.store.listUserMessages(tx, deviceId),
+    );
+  }
+  const data = { users, assistants: storedAssistants };
   const { drafts, turnStepTotals } = computeAutoSignals({
     deviceId,
     userMessages: data.users,
@@ -281,6 +370,25 @@ function runSignalsCompute(
   });
   let inserted = 0;
   const bySignal: Record<string, number> = {};
+  if (dryRun) {
+    return {
+      userMessages: ingested,
+      drafts: drafts.length,
+      inserted: 0,
+      bySignal: Object.fromEntries(
+        drafts.map((d) => [d.signal, drafts.filter((x) => x.signal === d.signal).length]),
+      ),
+      turnsScanned: turnStepTotals.length,
+      preview: drafts.map((d) => ({
+        messageId: d.messageId,
+        sessionId: d.sessionId,
+        providerId: d.providerId,
+        modelId: d.modelId,
+        signal: d.signal,
+        eventAtMs: d.eventAtMs,
+      })),
+    };
+  }
   opened.database.transaction((tx) => {
     for (const d of drafts) {
       const ok = opened.store.recordOutcome(tx, {
@@ -339,7 +447,7 @@ Commands:
   journal list [--limit N]
   outcome mark --provider P --model M --verdict success|failure [--variant V] [--task-class C] [--reason X]
   recommend [--task-class C] [--manual-only]
-  signals compute        (automatic outcome signals from user/tool events)
+  signals compute [--dry-run]  (automatic outcome signals; dry-run previews without writing)
   export --out F | import --file F
   backup --out F.db
   delete-all --confirm
@@ -1026,7 +1134,9 @@ async function main(): Promise<void> {
 
     if (command === "signals" && sub === "compute") {
       if (sourceDbPath === undefined) fail("signals compute: source database not found (see doctor)");
-      const report = runSignalsCompute(opened, sourceDbPath as string, deviceId);
+      const report = runSignalsCompute(opened, sourceDbPath as string, deviceId, {
+        dryRun: hasFlag(args, "dry-run"),
+      });
       print({ signals: report });
       return;
     }
