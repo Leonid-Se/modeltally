@@ -50,7 +50,8 @@ writes nothing to the sidecar at all (§6).
    pre-activation verification prerequisite (§4.4). The entry is
    replaced on change and removed on recovery/exit paths (§4.2).
    **Observe** mode (owner-requested addition) evaluates identically
-   but takes **no session action at all** (§4.1).
+   but takes **no session action at all** (§4.1); the evaluation
+   journal is appended in every armed mode (§4.1).
 5. **Fail-open on unknown data in both modes** (recommended; part of
    the owner's Q1 choice description): missing sidecar/token, fetch
    failure, or cache past hard staleness ⇒ the call proceeds, and in
@@ -274,6 +275,14 @@ Live enforce-mechanism results (each a minimal archived run):
   {providerID: "opencode-go"})`) so other providers' calls are
   untouched even if their quota is unknown to ModelTally.
   Limitation stated plainly: Zen/BYOK spend is not gated in v1.
+  The gating subject is policy data (§6.1 `QuotaSourcePolicy`), not
+  hard-coded Go window keys in the decision function: v1 registers
+  only the Go policy, and adding a provider later means a new
+  policy/adapter, not a gate rewrite. Extra windows in a payload
+  are preserved in the snapshot and reported as unhandled by the
+  policy, never silently dropped; a missing required window
+  currently fails the whole parse (→ `quota_unknown`, not
+  `partial_blind` — partial snapshots are a later question, §9.2).
   Coverage claims are bounded to what the spike observed (CLI
   primary runs): tool-continuation coverage follows from the docs
   ("including tool-driven continuations") but was not separately
@@ -297,12 +306,21 @@ Live enforce-mechanism results (each a minimal archived run):
   model itself knows. The entry is the model-visible surface whose
   user visibility must be verified before activation (§4.4); the
   system line is model-facing context only.
-- **Observe (mode `observe`)**: evaluate exactly as above, but take
+- **Evaluation journal (all armed modes)**: every gate evaluation
+  in `warn`, `block` and `observe` appends one record to the
+  plugin-owned evaluation journal (below); `off` evaluates and
+  journals nothing. The record holds the would-be decision input in
+  observe and the actual decision input in warn/block — same shape,
+  distinguished by the recorded `mode`. This is what makes the §8
+  warn-first rationale ("collects real threshold/visibility
+  experience") true in the default mode and not only under observe:
+  without it, warn/block decisions would persist nowhere and no
+  calibration or replay would be possible from real usage.
+  - **Observe (mode `observe`)**: evaluate exactly as above, but take
   **no session action** — no entry put/remove, no system push, no
   throw — whatever the hypothetical decision. No session is
-  mutated, marked, or cleaned up.
-  Instead, each evaluation appends one record to the **observe
-  journal**: a plugin-owned append-only JSONL at
+  mutated, marked, or cleaned up. The journal record (below) is its
+  only output.
   `~/.local/state/modeltally/observe.jsonl` (XDG state dir, §6.3;
   4 MB rotation to `.1`, the auto-compact pattern). It is plugin
   state, **not** sidecar data (§6.4); the sidecar remains untouched
@@ -317,7 +335,8 @@ Live enforce-mechanism results (each a minimal archived run):
   refetching the provider; (3) data-quality shares — blind/stale/
   unknown evaluations, without which calibration is meaningless.
   Recorded, per evaluated primary call (§6.1 shape): evaluation
-  time, provider/model attempted, hypothetical decision + reason
+  time, provider/model attempted, `mode`, gate decision
+  (hypothetical in observe, actual in warn/block) + reason
   code, thresholds in force, and per window only its key, window
   state (§4.2), and remaining bound when usable; plus `partialBlind`
   and stale age when served stale. That frozen decision input is
@@ -359,6 +378,10 @@ plugin, passed as plain config to the pure core decision):
   (the parser accepts them) use the same bound arithmetic on the
   given number; tests pin the boundary just above each threshold
   (e.g. percent 94.9 ⇒ bound 5.1 ⇒ no block at threshold 5).
+  Core represents this once, as `RemainingBound`/`FlooredPercent`
+  (§6.1), shared by reconcile, residual computation and the gate —
+  the same number must never be an exact observed remainder in one
+  path and an upper bound in another.
   Between observations (TTL), further spend only lowers the true
   remaining — bound wording must not imply otherwise.
 - Custom plan-window caps are ignored in v1: provider percents are
@@ -424,8 +447,9 @@ independent server-side; the cache is global (§5).
 | Hook time budget exceeded (fetch slow) | use cache/`unknown` per above | same |
 
 **Observe mode** collapses every row above to: allow, silent — no
-entry, no throw, no system push; the hypothetical decision is
-retained only in memory for the status tool (§4.1).
+entry, no throw, no system push; the evaluation is still appended
+to the evaluation journal (§4.1) exactly as in warn/block —
+"silent" means no session action, not "unrecorded".
 
 Rationale: fail-closed on *unknown* would brick every Go session
 during an outage or a token hiccup — a cure worse than the quota
@@ -515,7 +539,9 @@ Freshness/death rules (core-enforced, unit-tested):
 0. **Cache identity** (gate HIGH-1): an entry — positive *and*
    negative, file *and* in-memory — is usable only when its
    `identity` matches the current resolution context exactly:
-   normalised endpoint URL, key-source kind (the configured env
+   normalised, sanitised endpoint URL (no query string, no
+   userinfo — a custom `goUrl` must never write credentials into
+   the state file), key-source kind (the configured env
    **name**, or `credential-store`), source DB path and credential
    label when the store path is used. Mismatch ⇒ discard and
    refetch; never serve another account's/endpoint's snapshot
@@ -592,6 +618,12 @@ The port keeps a future swap cheap.
 
 ## 6. Core changes the implementation session must make (design only now)
 
+Order is binding (deep-audit P0): the §6.1–§6.3 core types and
+extractions land first, with their §9 tests, before
+`packages/opencode-plugin/` is created. The plugin session consumes
+them through the ports; it must not reimplement key resolution,
+recommend logic or gate decisions inline.
+
 ### 6.1 New pure use-case: quota gate (`src/core/quota-gate.ts`)
 
 - Ports (in core, implemented by plugin adapters):
@@ -605,8 +637,21 @@ The port keeps a future swap cheap.
   negative caching, monotonic save; single-flight and the deadline
   race live in the plugin instance, not core). Fetcher errors are
   returned as structured `kind`s (§5.1), never thrown raw messages.
+- `QuotaSourcePolicy` (core type): per-provider required/optional
+  window keys and which windows a provider's spend consumes; v1
+  registers only Go (required `rolling`/`weekly`, optional
+  `monthly`, §4.1). The decision function reads windows through
+  the policy — no Go window key is hard-coded in it.
+- `FlooredPercent` / `RemainingBound` (core types): one
+  representation of a floored provider percent (value, `[lower,
+  upper)` interval, remaining bound `100 − percent`, §4.2) shared
+  by `reconcileWindows`, residual computation and the gate. The
+  implementation session must align `residualFromProvider` to it:
+  an observed residual carries the bound/interval, never an
+  exact-looking remainder, and `report` labels the window it
+  shows (tightest, or explicitly monthly).
 - `evaluateUsageGate({snapshot|undefined, nowMs, mode, thresholds,
-  staleAgeMs?})` — **pure**: resolves per-window states (§4.2) and
+  policy, staleAgeMs?})` — **pure**: resolves per-window states (§4.2) and
   returns `{decision: "allow"|"warn"|"block", tightestWindow?,
   remainingBoundsByWindow, windowStates, partialBlind,
   reason (stable string code), observedAtMs, stale}`.
@@ -616,10 +661,12 @@ The port keeps a future swap cheap.
   mapping (hypothetical decision journalled, session action
   suppressed) lives in the plugin (§4.1).
 - `GateEvaluationRecord` (core type, journal `v: 1`): exactly the
-  §4.1 field set — nothing more. A pure builder stamps it from an
-  evaluation result; the plugin's file writer only serialises it.
+  §4.1 field set plus `mode` (which distinguishes hypothetical
+  observe decisions from actual warn/block ones) — nothing more.
+  A pure builder stamps it from an evaluation result; the plugin's
+  file writer only serialises it.
   `summarizeGateEvaluations(records)` (pure, status tool consumer):
-  counts by decision/reason, per-(provider, model) would-warn /
+  counts by mode/decision/reason, per-(provider, model) would-warn /
   would-block counts, minimum remaining bound per window,
   blind/stale/unknown shares, first/last timestamps.
   `replayWouldDecisions(records, {warn, block})` (pure): reapplies
@@ -638,6 +685,19 @@ per-message-signal dedup, manual-supersedes-automatic, cap 50,
 and `effTotal>0`) into `src/core/recommend.ts`; the CLI calls it and
 existing CLI tests must pass unchanged. The plugin status tool may
 then show groups with their `shadow`/`advise` labels intact.
+Extraction is not purely verbatim: it must also fix the known
+task-class defect (deep audit D5). Automatic outcomes carry
+`taskClass: null`, so a `--task-class` filter currently drops
+automatic failures entirely, and "can block advise" holds only
+for the unlabelled group. The extracted core function must
+therefore (a) keep untagged automatic failures visible as a
+separate per-(provider, model, variant) aggregate across classes
+(`untaggedFailures`), never silently filtered away, and (b) the
+CLI/status tool must surface them next to any advise group they
+could block. Giving automatic signals a real task class
+(classifier/source) remains an owner decision (deep-audit open
+question 3) and is out of scope here; until then the README and
+auto-signals design must not claim per-class blocking.
 **No enforce decision reads this in v1** (§TL;DR 6). If a future
 session wants recommend-driven redirect via `model.resolve`, that
 is a new design gate (and the point where the plan permits a
@@ -649,7 +709,14 @@ targeted Savant old-session check).
   from CLI inline resolution (~lines 960–986) into
   `src/adapters/usage/key.ts`, shared by CLI and plugin, semantics
   unchanged (env-first; store token only for the default URL;
-  double-T normalised, never read).
+  double-T normalised, never read). It returns the key for
+  in-memory use plus identity metadata (`keySource`,
+  `credentialLabel?`, sanitised `endpointUrl`, §5.2 rule 0) so the
+  plugin cache identity can be built without persisting secrets;
+  the credential-store reader must be extended to expose the
+  label it selects (today it returns only the token). Status and
+  logging paths receive presence/kind metadata only, never the
+  secret value (§9.4).
 - `fetchGoUsage` optional `signal` passthrough (back-compatible),
   and `GoUsageError.kind` structured classification (§5.1) with
   messages unchanged.
@@ -677,13 +744,17 @@ targeted Savant old-session check).
 No schema/layout change; no new sidecar tables; plugin writes
 **nothing** to sidecar in v1 (including no `decision_journal`
 events and no residual observations — a future
-`recordEnforcementDecision` core use-case is out of scope, Q5).
-The observe journal (§4.1) is a plugin-owned state file, not
-sidecar data: no layout change, deletable without consequence,
-and its record shape/aggregator live in core (§6.1) while IO
-stays in the plugin. Journal contents obey the §4.1 write
-criteria — plugin-consumable evaluation inputs nowhere else
-persisted, never a copy of sidecar/cache contents;
+`recordEnforcementDecision` core use-case is out of scope; Q5 is
+resolved for v1 by the plugin evaluation journal below).
+The evaluation journal (§4.1, appended in warn/block/observe) is
+a plugin-owned state file, not sidecar data: no layout change,
+deletable without consequence, and its record shape/aggregator
+live in core (§6.1) while IO stays in the plugin. It is the v1
+record of enforcement decisions (actual in warn/block,
+hypothetical in observe) — the only calibration/audit trail the
+gate path has. Journal contents obey the §4.1 write criteria —
+plugin-consumable evaluation inputs nowhere else persisted,
+never a copy of sidecar/cache contents;
 no config-file (`modeltally.jsonc`) changes required (plugin
 options live in OpenCode config, §7); thresholds are options, and
 changing shipped defaults later follows the project rule
@@ -734,7 +805,9 @@ packages/opencode-plugin/
 - **Options** (OpenCode config object form), validated before any
   hook registers; invalid ⇒ plugin loads inert (status tool reports
   why), calls fail open. No `providers` option in v1 — gating is
-  fixed to `opencode-go` (§4.1); unknown options are rejected.
+  fixed via the core-registered Go `QuotaSourcePolicy` (§6.1);
+  a later provider is a new policy/adapter behind the same gate,
+  not a gate rewrite. Unknown options are rejected.
 
   | Option | Rule |
   |---|---|
@@ -816,7 +889,10 @@ already limits block's teeth exactly when data is bad, so the
 default buys little hard protection for its risk; (c) warn-first
 collects real threshold/visibility experience on the owner's own
 clients, after which enabling block is a one-line config change
-with evidence. Block-mode machinery is still designed and tested
+with evidence. That evidence exists only because the evaluation
+journal (§4.1, all armed modes) persists every warn/block
+decision input for counting and replay; an earlier §4.3 wording
+("retained only in memory") contradicted this and is corrected. Block-mode machinery is still designed and tested
 in the implementation session (§9) — it is simply not armed by
 default.
 
@@ -830,7 +906,10 @@ Pure/core (no OpenCode process):
    mixed known-low+blind, `partial_blind` labelling, all-blind ⇒
    `quota_unknown`); floored-bound semantics (`remaining bound =
    100 − percent`, incl. non-integer percents and just-above-
-   threshold cases); invalid thresholds rejected.
+   threshold cases); invalid thresholds rejected. Core alignment
+   pins (§6.1): `residualFromProvider` carries the bound/interval,
+   never an exact-looking remainder, and `report` labels the
+   window it shows (tightest, or explicitly monthly).
 2. `getGateSnapshot` with fake fetcher/cache: TTL hit (no fetch),
    TTL miss refetch, fetch-failure stale serving within hard limit
    (labelled), past-hard-limit ⇒ `unknown`, window-reset death,
@@ -844,17 +923,21 @@ Pure/core (no OpenCode process):
    fetch storm), cache I/O failure preserving a valid fetch.
 3. `computeRecommendations` extraction: existing CLI recommend
    tests unchanged and green; unit pins for dedup/supersede/cap/
-   decay/`effTotal>0` carried over.
+   decay/`effTotal>0` carried over, plus pins for the §6.2
+   untagged-failure aggregate: automatic failures are not dropped
+   by a task-class filter and are reported per
+   (provider, model, variant).
 4. Key resolution extraction: env-first, store-only-default-URL,
    double-T normalised, custom URL never receives store token.
 5. Invariant: no `@opencode/plugin` import anywhere under
    `src/core` or `src/domain` (source scan test).
 6. Sidecar untouched: gate path with a temp sidecar present/absent
    creates/writes nothing (file hash/mtime + read-only open proof).
-6a. Observe journal core: `GateEvaluationRecord` shape pinned to
-   exactly the §4.1 fields (no sessionID, no percent/`resetsAt`/
-   status strings, no token counts, no text fields);
-   `summarizeGateEvaluations` counts/minima/shares;
+6a. Evaluation journal core: `GateEvaluationRecord` shape pinned
+   to exactly the §4.1 fields plus `mode` (no sessionID, no
+   percent/`resetsAt`/status strings, no token counts, no text
+   fields); `summarizeGateEvaluations` counts by
+   mode/decision, minima and shares;
    `replayWouldDecisions` under shifted thresholds incl. blind
    records (replay varies thresholds only).
 
@@ -874,8 +957,12 @@ Plugin wiring (fake ctx, no server):
    internal port exception ⇒ caught, logged (kind-only), allowed;
    **`observe` mode ⇒ no entry put/remove, no system push, no
    throw at any hypothetical decision** (one journal record
-   appended per §4.1; journal write failure swallowed, hook
-   unaffected); **hung fetcher ⇒ deadline race proceeds
+   appended per §4.1, as in warn/block; journal write failure
+   swallowed, hook unaffected); **warn/block ⇒ one journal
+   record per evaluation** (actual decision + `mode` recorded;
+   write failure swallowed, entry/throw behaviour unaffected);
+   **journal rotation** at the size cap keeps the newest records
+   and never blocks the hook; **hung fetcher ⇒ deadline race proceeds
    fail-open** and a late
    completion cannot regress the cache (rule 7).
 9. Status tool returns quota snapshot + recommend groups (or
@@ -958,9 +1045,12 @@ the worktree. Nothing from the spike is committed.
 - **Q4 (windows):** gate on tightest of rolling/weekly/monthly
   (proposed) vs monthly only. Tightest is stricter and matches
   provider 429 behaviour (any window can throttle).
-- **Q5 (journal):** v1 records no enforcement decisions in the
-  sidecar (plugin writes nothing). Revisit when a core
-  `recordEnforcementDecision` use-case is designed.
+- **Q5 (journal) — RESOLVED for v1 (deep-audit P0-5):**
+  enforcement evaluations in warn/block/observe are recorded in
+  the plugin-owned evaluation journal (§4.1); the sidecar still
+  receives nothing in v1. A sidecar `recordEnforcementDecision`
+  use-case remains deferred future work requiring its own layout
+  decision.
 - **Q6 (compaction/title spend):** v1 gates primary requests only;
   compaction hooks could warn/block later. Title spend is small
   but its model may differ — accepted limitation.
