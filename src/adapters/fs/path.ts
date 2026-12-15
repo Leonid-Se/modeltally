@@ -80,10 +80,10 @@ export function resolvePaths(input: ResolverInputs): ResolvedPaths {
           ...(input.env["APPDATA"] !== undefined ? { appData: input.env["APPDATA"] } : {}),
         });
   const sourceDbPath = pickExistingDbPath(candidates, input.exists);
-  const explicitSidecar =
-    input.explicitSidecarPath ??
-    input.env["MODELTALLY_DB"] ??
-    input.env["MODELTTALLY_DB"]; // legacy double-T spelling, remove at v1.0
+  const envSidecar = [input.env["MODELTALLY_DB"], input.env["MODELTTALLY_DB"]].find(
+    (v) => v !== undefined && v !== "",
+  ); // legacy double-T spelling, remove at v1.0
+  const explicitSidecar = input.explicitSidecarPath ?? envSidecar;
   const sidecarDbPath =
     explicitSidecar !== undefined && explicitSidecar !== ""
       ? explicitSidecar

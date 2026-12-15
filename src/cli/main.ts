@@ -143,8 +143,8 @@ function openCli(args: Args): {
   staleMs: number;
 } {
   const config = loadConfig(
-    flag(args, "config") ??
-      process.env["MODELTALLY_CONFIG"] ??
+    flag(args, "config") ||
+      process.env["MODELTALLY_CONFIG"] ||
       process.env["MODELTTALLY_CONFIG"], // legacy double-T spelling, remove at v1.0
   );
   if (config.providerAliases !== undefined) {
@@ -563,9 +563,9 @@ async function main(): Promise<void> {
         sourceDbPath: sourceDbPath ?? null,
         fingerprint,
         sidecarDbPath:
-          flag(args, "sidecar") ??
-          process.env["MODELTALLY_DB"] ??
-          process.env["MODELTTALLY_DB"] ??
+          flag(args, "sidecar") ||
+          process.env["MODELTALLY_DB"] ||
+          process.env["MODELTTALLY_DB"] ||
           null,
         deviceId,
         counts,
@@ -913,15 +913,26 @@ async function main(): Promise<void> {
         // Key resolution: explicit env first, then the owner's local
         // OpenCode credential store. The token is never printed.
         const apiKeyEnv = config.usage?.apiKeyEnv ?? "MODELTALLY_GO_API_KEY";
-        const apiKey =
-          process.env[apiKeyEnv] ??
-          // Legacy double-T spelling (pre-rename configs), remove at v1.0.
-          (apiKeyEnv === "MODELTTALLY_GO_API_KEY"
-            ? process.env["MODELTALLY_GO_API_KEY"]
-            : undefined) ??
-          (sourceDbPath !== undefined
+        // Legacy double-T spelling (pre-rename configs), remove at v1.0:
+        // either spelling falls back to the other, empty counts as unset.
+        const apiKeyNames =
+          apiKeyEnv === "MODELTALLY_GO_API_KEY"
+            ? ["MODELTALLY_GO_API_KEY", "MODELTTALLY_GO_API_KEY"]
+            : apiKeyEnv === "MODELTTALLY_GO_API_KEY"
+              ? ["MODELTTALLY_GO_API_KEY", "MODELTALLY_GO_API_KEY"]
+              : [apiKeyEnv];
+        let apiKey: string | undefined;
+        for (const name of apiKeyNames) {
+          const value = process.env[name];
+          if (value !== undefined && value !== "") {
+            apiKey = value;
+            break;
+          }
+        }
+        apiKey ??=
+          sourceDbPath !== undefined
             ? readOpencodeGoAccessToken(sourceDbPath)
-            : undefined);
+            : undefined;
         if (apiKey !== undefined && apiKey !== "") {
           provider = await fetchGoUsage({
             apiKey,
