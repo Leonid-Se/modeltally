@@ -1753,7 +1753,10 @@ export class SqliteSidecar implements SidecarStorePort {
 
 class DatabaseAdapter implements SidecarDatabase {
   private depth = 0;
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly readOnly = false,
+  ) {}
 
   transaction<T>(work: (tx: StorageTransaction) => T): T {
     if (this.depth > 0) {
@@ -1761,7 +1764,10 @@ class DatabaseAdapter implements SidecarDatabase {
     }
     this.depth++;
     try {
-      this.db.exec("BEGIN IMMEDIATE");
+      // Read-only connections take a deferred transaction: any write
+      // attempt inside fails at the SQLite layer instead of silently
+      // persisting (dry-run previews must truly write nothing).
+      this.db.exec(this.readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
       try {
         const result = work(new TxAdapter(this.db));
         this.db.exec("COMMIT");
@@ -2315,7 +2321,7 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
     if (fkRow.foreign_keys !== 1) {
       throw new Error("sidecar: failed to enable foreign_keys enforcement");
     }
-    const database = new DatabaseAdapter(db);
+    const database = new DatabaseAdapter(db, options.readOnly === true);
     const store = new SqliteSidecar(db);
     const port: SidecarStoragePort = {
       open: (p, o) => openSidecar(p, o).database,

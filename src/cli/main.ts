@@ -138,6 +138,7 @@ function openCli(args: Args): {
   opened: OpenedSidecar;
   deviceId: DeviceId;
   sourceDbPath?: string;
+  sidecarDbPath: string;
   candidates: string[];
   config: ModeltallyConfig;
   staleMs: number;
@@ -175,13 +176,41 @@ function openCli(args: Args): {
     cwd: process.cwd(),
     exists: existsSync,
   });
-  const opened = openSidecar(resolved.sidecarDbPath, { create: true });
-  const deviceId = ensureDevice(opened);
+  // Dry-run previews (ingest / signals compute) open the sidecar
+  // read-only: no file creation, no migration, no device creation —
+  // a preview must truly write nothing.
+  const commandName = args.positionals[0] ?? "";
+  const subName = args.positionals[1] ?? "";
+  const dryRunReadOnly =
+    hasFlag(args, "dry-run") &&
+    (commandName === "ingest" || (commandName === "signals" && subName === "compute"));
+  let opened: OpenedSidecar;
+  let deviceId: DeviceId;
+  if (dryRunReadOnly) {
+    if (!existsSync(resolved.sidecarDbPath)) {
+      throw new Error(
+        `dry-run: sidecar does not exist: ${resolved.sidecarDbPath} (nothing written; run ingest first)`,
+      );
+    }
+    opened = openSidecar(resolved.sidecarDbPath, { create: false, readOnly: true });
+    const existing = opened.database.transaction((tx) => opened.store.deviceId(tx));
+    if (existing === undefined) {
+      opened.database.close();
+      throw new Error(
+        "dry-run: sidecar has no device identity (nothing written; run a normal command first)",
+      );
+    }
+    deviceId = existing;
+  } else {
+    opened = openSidecar(resolved.sidecarDbPath, { create: true });
+    deviceId = ensureDevice(opened);
+  }
   const staleHours = config.catalogs?.maxAgeHours ?? 24;
   return {
     opened,
     deviceId,
     ...(resolved.sourceDbPath !== undefined ? { sourceDbPath: resolved.sourceDbPath } : {}),
+    sidecarDbPath: resolved.sidecarDbPath,
     candidates: resolved.sourceDbCandidates,
     config,
     staleMs: staleHours * 3600_000,
@@ -534,7 +563,7 @@ async function main(): Promise<void> {
   const sub = args.positionals[1];
 
   if (command === "doctor") {
-    const { opened, deviceId, sourceDbPath, candidates, staleMs } = openCli(args);
+    const { opened, deviceId, sourceDbPath, sidecarDbPath, candidates, staleMs } = openCli(args);
     try {
       let fingerprint: unknown;
       if (sourceDbPath === undefined) {
@@ -562,11 +591,7 @@ async function main(): Promise<void> {
       print({
         sourceDbPath: sourceDbPath ?? null,
         fingerprint,
-        sidecarDbPath:
-          flag(args, "sidecar") ||
-          process.env["MODELTALLY_DB"] ||
-          process.env["MODELTTALLY_DB"] ||
-          null,
+        sidecarDbPath,
         deviceId,
         counts,
       });

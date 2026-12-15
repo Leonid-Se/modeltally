@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -1633,6 +1633,40 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     rawGone.close();
     assert.equal(Number(autoLeft.c), 0);
     assert.equal(Number(usersLeft.c), 1);
+  });
+
+  test("CLI dry-run writes nothing: missing sidecar stays missing, outdated sidecar is not migrated", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const source = createSourceDb(sourcePath);
+    source.close();
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const runCli = (args: string[]) =>
+      spawnSync(process.execPath, [cliPath, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, MODELTALLY_GO_API_KEY: "", MODELTTALLY_GO_API_KEY: "" },
+      });
+    const missing = join(root, "missing-sidecar.db");
+    const r1 = runCli(["signals", "compute", "--dry-run", "--db", sourcePath, "--sidecar", missing]);
+    assert.notEqual(r1.status, 0);
+    assert.match(`${r1.stdout}${r1.stderr}`, /dry-run: sidecar does not exist/);
+    assert.equal(existsSync(missing), false);
+    const r2 = runCli(["ingest", "--dry-run", "--db", sourcePath, "--sidecar", missing]);
+    assert.notEqual(r2.status, 0);
+    assert.equal(existsSync(missing), false);
+
+    const outdatedPath = join(root, "outdated.db");
+    const old = new DatabaseSync(outdatedPath);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '1');
+    `);
+    old.close();
+    const hashBefore = createHash("sha256").update(readFileSync(outdatedPath)).digest("hex");
+    const r3 = runCli(["signals", "compute", "--dry-run", "--db", sourcePath, "--sidecar", outdatedPath]);
+    assert.notEqual(r3.status, 0);
+    assert.match(`${r3.stdout}${r3.stderr}`, /needs migration/);
+    assert.equal(createHash("sha256").update(readFileSync(outdatedPath)).digest("hex"), hashBefore);
   });
 
   test("plan set rejects a nonzero price for free_period via CLI", () => {
