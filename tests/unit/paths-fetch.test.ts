@@ -107,31 +107,26 @@ describe("default sidecar path (standard user data dir)", () => {
     assert.equal(norm(resolved.sidecarDbPath), "E:/xdg/modeltally/modeltally.db");
   });
 
-  test("MODELTALLY_DATA_DIR overrides the directory; legacy spelling still read", () => {
+  test("MODELTALLY_DATA_DIR overrides the directory", () => {
     assert.equal(
       norm(resolvePaths({ ...base, env: { MODELTALLY_DATA_DIR: "D:/data" } }).sidecarDbPath),
       "D:/data/modeltally.db",
     );
-    assert.equal(
-      norm(resolvePaths({ ...base, env: { MODELTTALLY_DATA_DIR: "D:/legacy" } }).sidecarDbPath),
-      "D:/legacy/modeltally.db",
-    );
   });
 
-  test("MODELTALLY_DB beats legacy MODELTTALLY_DB and the default", () => {
+  test("MODELTALLY_DB wins over the default; double-T spellings are ignored", () => {
     assert.equal(
-      resolvePaths({ ...base, env: { MODELTALLY_DB: "C:/canon.db", MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath,
+      resolvePaths({ ...base, env: { MODELTALLY_DB: "C:/canon.db" } }).sidecarDbPath,
       "C:/canon.db",
     );
     assert.equal(
-      resolvePaths({ ...base, env: { MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath,
-      "C:/legacy.db",
+      norm(resolvePaths({ ...base, env: { MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath),
+      "C:/home/.local/share/modeltally/modeltally.db",
     );
   });
 
   test("empty explicit sidecar falls back to env then default", () => {
     assert.equal(resolvePaths({ ...base, explicitSidecarPath: "", env: { MODELTALLY_DB: "C:/canon.db" } }).sidecarDbPath, "C:/canon.db");
-    assert.equal(resolvePaths({ ...base, explicitSidecarPath: "", env: { MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath, "C:/legacy.db");
     assert.match(norm(resolvePaths({ ...base, explicitSidecarPath: "", env: {} }).sidecarDbPath), /modeltally\/modeltally.db$/);
   });
 });

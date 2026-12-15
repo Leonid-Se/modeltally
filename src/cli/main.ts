@@ -25,7 +25,6 @@ import {
   CATALOG_PROVIDER_ALIASES,
 } from "../core/policy.js";
 import { loadConfig, type ModeltallyConfig } from "./config.js";
-import { legacySidecarWarning } from "./legacy-warning.js";
 import {
   compareModelEras,
   comparePlanEras,
@@ -145,9 +144,7 @@ function openCli(args: Args): {
   staleMs: number;
 } {
   const config = loadConfig(
-    flag(args, "config") ||
-      process.env["MODELTALLY_CONFIG"] ||
-      process.env["MODELTTALLY_CONFIG"], // legacy double-T spelling, remove at v1.0
+    flag(args, "config") || process.env["MODELTALLY_CONFIG"],
   );
   if (config.providerAliases !== undefined) {
     for (const key of Object.keys(CATALOG_PROVIDER_ALIASES)) {
@@ -539,8 +536,7 @@ Commands:
   version
 
 Key resolution for /usage: MODELTALLY_GO_API_KEY env (or config
-usage.apiKeyEnv; legacy MODELTTALLY_* spellings still read until v1.0),
-else the local OpenCode credential store.
+usage.apiKeyEnv), else the local OpenCode credential store.
 Config: --config <file> or MODELTALLY_CONFIG env (see
 config/modeltally.example.jsonc).`;
 
@@ -589,12 +585,10 @@ async function main(): Promise<void> {
         lastFullResyncAt: opened.store.getIngestState(tx, deviceId)?.lastFullResyncAt ?? null,
         integrity: opened.store.integrityReport(tx),
       }));
-      const warning = legacySidecarWarning(process.cwd(), sidecarDbPath);
       print({
         sourceDbPath: sourceDbPath ?? null,
         fingerprint,
         sidecarDbPath,
-        ...(warning !== undefined ? { warning } : {}),
         deviceId,
         counts,
       });
@@ -941,21 +935,9 @@ async function main(): Promise<void> {
         // Key resolution: explicit env first, then the owner's local
         // OpenCode credential store. The token is never printed.
         const apiKeyEnv = config.usage?.apiKeyEnv ?? "MODELTALLY_GO_API_KEY";
-        // Legacy double-T spelling (pre-rename configs), remove at v1.0:
-        // either spelling falls back to the other, empty counts as unset.
-        const apiKeyNames =
-          apiKeyEnv === "MODELTALLY_GO_API_KEY" ||
-          apiKeyEnv === "MODELTTALLY_GO_API_KEY"
-            ? ["MODELTALLY_GO_API_KEY", "MODELTTALLY_GO_API_KEY"]
-            : [apiKeyEnv];
-        let apiKey: string | undefined;
-        for (const name of apiKeyNames) {
-          const value = process.env[name];
-          if (value !== undefined && value !== "") {
-            apiKey = value;
-            break;
-          }
-        }
+        const envKey = process.env[apiKeyEnv];
+        let apiKey: string | undefined =
+          envKey !== undefined && envKey !== "" ? envKey : undefined;
         // The credential-store token is scoped to the default official
         // endpoint: a custom goUrl requires an explicitly configured
         // key env, never the auto-read store token.

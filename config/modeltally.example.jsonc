@@ -20,9 +20,8 @@
   },
   "usage": {
     "goUrl": "https://opencode.ai/inference/go/v1/usage",
-    // API key resolution: MODELTALLY_GO_API_KEY env first (legacy
-    // MODELTTALLY_GO_API_KEY still read until v1.0), then the local
-    // OpenCode credential store. Never put a key in this file.
+    // API key resolution: MODELTALLY_GO_API_KEY env first, then the
+    // local OpenCode credential store. Never put a key in this file.
     "apiKeyEnv": "MODELTALLY_GO_API_KEY"
   },
   // Explicit OpenCode providerID -> catalog provider key aliases.

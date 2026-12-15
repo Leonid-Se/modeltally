@@ -48,13 +48,13 @@ import type {
 import { PRICE_ALGO_VERSION } from "../../core/pricing.js";
 import { GO_TOKEN_NORM_VERSION } from "../../core/token-shape-go.js";
 
-export const SIDECAR_SCHEMA_VERSION = "2";
+/** The one and only supported storage schema: current. There are no
+ * schema versions to migrate between — incompatible sidecars are
+ * rebuilt from the source. */
+export const SIDECAR_SCHEMA_VERSION = "current";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS schema_migration (
-  version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS ingest_state (
   device_id TEXT PRIMARY KEY, cursor_rowid INTEGER NOT NULL,
   updated_watermark_ms INTEGER NOT NULL DEFAULT 0,
@@ -1825,9 +1825,6 @@ export interface OpenedSidecar {
   readonly port: SidecarStoragePort;
 }
 
-function tableCols(db: DatabaseSync, table: string): Array<{ name: string }> {
-  return db.prepare(`PRAGMA table_info(${JSON.stringify(table)})`).all() as Array<{ name: string }>;
-}
 
 function hasTable(db: DatabaseSync, table: string): boolean {
   return (
@@ -1836,305 +1833,6 @@ function hasTable(db: DatabaseSync, table: string): boolean {
   );
 }
 
-/**
- * Transactional v1 -> v2 migration (caller holds BEGIN IMMEDIATE with
- * foreign_keys OFF). Rebuilds peak_multiplier (rule_kind split),
- * token_count (norm_version in PK) + revision_norm extraction,
- * msg_cost/pricing_attempt split with sentinel snapshot ids, plan
- * dedupe for the unique index, snapshot last_seen normalization,
- * and ingest_state restructure. Conflicting priced duplicates
- * (same derivation key, different exact values) abort the migration.
- */
-function migrateV1toV2(db: DatabaseSync): void {
-  // --- plans: merge duplicates by (provider_id, tier_key) ---
-  if (hasTable(db, "plan") && hasTable(db, "plan_version")) {
-    const dupGroups = db
-      .prepare(
-        `SELECT provider_id, tier_key FROM plan
-         GROUP BY provider_id, tier_key HAVING COUNT(*) > 1`,
-      )
-      .all() as Array<{ provider_id: string; tier_key: string }>;
-    for (const group of dupGroups) {
-      const plans = db
-        .prepare("SELECT id FROM plan WHERE provider_id = ? AND tier_key = ? ORDER BY id ASC")
-        .all(group.provider_id, group.tier_key) as Array<{ id: string }>;
-      const canonical = plans[0]?.id as string;
-      for (const dup of plans.slice(1)) {
-        const versions = db
-          .prepare("SELECT * FROM plan_version WHERE plan_id = ?")
-          .all(dup.id) as Array<Record<string, unknown>>;
-        for (const v of versions) {
-          const existing = db
-            .prepare("SELECT * FROM plan_version WHERE plan_id = ? AND version = ?")
-            .get(canonical, Number(v["version"])) as Record<string, unknown> | undefined;
-          if (existing !== undefined) {
-            const differs =
-              String(existing["monthly_price_usd_micros"]) !== String(v["monthly_price_usd_micros"]) ||
-              Number(existing["effective_from"]) !== Number(v["effective_from"]) ||
-              String(existing["tier_key"]) !== String(v["tier_key"]) ||
-              String(existing["windows_json"]) !== String(v["windows_json"]);
-            if (differs) {
-              throw new Error(
-                `sidecar migration: conflicting plan_version ${String(v["version"])} for ${group.provider_id}/${group.tier_key}`,
-              );
-            }
-            // Identical twin version: the canonical row wins. Remap
-            // cost-row attributions to it, then delete the duplicate
-            // version row so deleting the duplicate plan below does
-            // not leave an orphan plan_version (FK violation).
-            if (hasTable(db, "msg_cost")) {
-              const costCols = tableCols(db, "msg_cost").map((c) => c.name);
-              if (costCols.includes("plan_version_id")) {
-                db.prepare(
-                  "UPDATE msg_cost SET plan_version_id = ? WHERE plan_version_id = ?",
-                ).run(String(existing["id"]), String(v["id"]));
-              }
-            }
-            db.prepare("DELETE FROM plan_version WHERE plan_id = ? AND version = ?")
-              .run(dup.id, Number(v["version"]));
-          } else {
-            db.prepare("UPDATE plan_version SET plan_id = ? WHERE plan_id = ? AND version = ?")
-              .run(canonical, dup.id, Number(v["version"]));
-          }
-        }
-        db.prepare("DELETE FROM plan WHERE id = ?").run(dup.id);
-      }
-    }
-  }
-
-  // --- src_session: fork lineage columns ---
-  if (hasTable(db, "src_session")) {
-    const sessCols = tableCols(db, "src_session").map((c) => c.name);
-    if (!sessCols.includes("fork_session_id")) {
-      db.exec("ALTER TABLE src_session ADD COLUMN fork_session_id TEXT");
-    }
-    if (!sessCols.includes("fork_boundary")) {
-      db.exec("ALTER TABLE src_session ADD COLUMN fork_boundary TEXT");
-    }
-  }
-
-  // --- price_snapshot: last_seen_at column + normalization ---
-  if (hasTable(db, "price_snapshot")) {
-    if (!tableCols(db, "price_snapshot").some((c) => c.name === "last_seen_at")) {
-      db.exec("ALTER TABLE price_snapshot ADD COLUMN last_seen_at INTEGER");
-    }
-    db.exec(
-      `UPDATE price_snapshot
-       SET last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < fetched_at
-                               THEN fetched_at ELSE last_seen_at END`,
-    );
-  }
-
-  // --- peak_multiplier rebuild with explicit rule_kind ---
-  if (hasTable(db, "peak_multiplier")) {
-    const cols = tableCols(db, "peak_multiplier").map((c) => c.name);
-    const hasDateFrom = cols.includes("date_from");
-    const hasRuleKind = cols.includes("rule_kind");
-    const kindExpr = hasRuleKind
-      ? "rule_kind"
-      : hasDateFrom
-        ? "CASE WHEN date_from IS NOT NULL THEN 'date' ELSE 'time' END"
-        : "'time'";
-    const dateExpr = hasDateFrom ? "COALESCE(date_from, 0)" : "0";
-    db.exec(`
-      CREATE TABLE peak_multiplier_v2 (
-        snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
-        provider_id TEXT NOT NULL, model_id TEXT NOT NULL,
-        factor_scaled INTEGER NOT NULL CHECK (factor_scaled > 0),
-        utc_days TEXT NOT NULL, utc_windows TEXT NOT NULL,
-        rule_kind TEXT NOT NULL CHECK (rule_kind IN ('time', 'date')),
-        date_from INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (snapshot_id, provider_id, model_id, factor_scaled, utc_days, utc_windows, rule_kind, date_from),
-        CHECK ((rule_kind = 'time' AND date_from = 0) OR (rule_kind = 'date' AND utc_days = '' AND utc_windows = ''))
-      );
-      INSERT OR IGNORE INTO peak_multiplier_v2
-        SELECT snapshot_id, provider_id, model_id, factor_scaled, utc_days, utc_windows,
-               ${kindExpr}, ${dateExpr}
-        FROM peak_multiplier;
-      DROP TABLE peak_multiplier;
-      ALTER TABLE peak_multiplier_v2 RENAME TO peak_multiplier;
-    `);
-  }
-
-  // --- src_message_revision + revision_norm + token_count rebuild ---
-  if (hasTable(db, "src_message_revision")) {
-    const revCols = tableCols(db, "src_message_revision").map((c) => c.name);
-    const hasNormCols = revCols.includes("norm_version");
-    if (hasNormCols) {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS revision_norm (
-          revision_id TEXT NOT NULL REFERENCES src_message_revision(revision_id),
-          norm_version TEXT NOT NULL, norm_status TEXT NOT NULL, created_at INTEGER NOT NULL,
-          PRIMARY KEY (revision_id, norm_version)
-        );
-        INSERT OR IGNORE INTO revision_norm(revision_id, norm_version, norm_status, created_at)
-          SELECT revision_id, norm_version, norm_status, created_at FROM src_message_revision;
-      `);
-      db.exec(`
-        CREATE TABLE token_count_v2 (
-          revision_id TEXT NOT NULL, norm_version TEXT NOT NULL,
-          kind TEXT NOT NULL, unit TEXT NOT NULL, count INTEGER NOT NULL,
-          PRIMARY KEY (revision_id, norm_version, kind, unit),
-          FOREIGN KEY (revision_id, norm_version) REFERENCES revision_norm(revision_id, norm_version)
-        );
-        INSERT OR IGNORE INTO token_count_v2(revision_id, norm_version, kind, unit, count)
-          SELECT tc.revision_id, r.norm_version, tc.kind, tc.unit, tc.count
-          FROM token_count tc JOIN src_message_revision r ON r.revision_id = tc.revision_id;
-        CREATE TABLE src_message_revision_v2 (
-          revision_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, message_id TEXT NOT NULL,
-          src_rowid INTEGER NOT NULL, session_id TEXT NOT NULL, source_type TEXT NOT NULL,
-          seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
-          provider_id TEXT, model_id TEXT, variant TEXT, stored_cost_text TEXT,
-          raw_data TEXT NOT NULL, raw_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
-          revoked_at INTEGER,
-          UNIQUE (device_id, message_id, raw_hash)
-        );
-        INSERT OR IGNORE INTO src_message_revision_v2
-          SELECT revision_id, device_id, message_id, src_rowid, session_id, source_type,
-                 seq, time_created, time_updated, provider_id, model_id, variant,
-                 stored_cost_text, raw_data, raw_hash, created_at, NULL
-          FROM src_message_revision;
-      `);
-      db.exec("DROP TABLE token_count");
-      db.exec("DROP TABLE src_message_revision");
-      db.exec("ALTER TABLE src_message_revision_v2 RENAME TO src_message_revision");
-      db.exec("ALTER TABLE token_count_v2 RENAME TO token_count");
-    }
-  }
-
-  // --- msg_cost split into priced facts + pricing_attempt ---
-  if (hasTable(db, "msg_cost")) {
-    const costCols = tableCols(db, "msg_cost").map((c) => c.name);
-    if (!costCols.includes("pricing_basis")) {
-      db.exec("ALTER TABLE msg_cost ADD COLUMN pricing_basis TEXT NOT NULL DEFAULT 'at_time'");
-    }
-    db.exec(
-      `UPDATE msg_cost SET pricing_basis = 'retroactive_estimate'
-       WHERE pricing_basis = 'at_time' AND lines_json LIKE '%"retroactive":true%'`,
-    );
-    const hasStatus = costCols.includes("status");
-    const pricedWhere = hasStatus ? "status = 'priced'" : "1 = 1";
-    const conflicts = db
-      .prepare(
-        `SELECT revision_id, norm_version, algo_version,
-                COALESCE(snapshot_id, '') AS snap, pricing_basis,
-                COUNT(DISTINCT exact_scaled_usd) AS distincts
-         FROM msg_cost WHERE ${pricedWhere}
-         GROUP BY revision_id, norm_version, algo_version, snap, pricing_basis
-         HAVING distincts > 1 LIMIT 1`,
-      )
-      .get() as unknown;
-    if (conflicts !== undefined) {
-      throw new Error(
-        "sidecar migration: conflicting priced msg_cost rows (same derivation key, different exact values); refusing to guess",
-      );
-    }
-    db.exec(`
-      CREATE TABLE msg_cost_v2 (
-        revision_id TEXT NOT NULL REFERENCES src_message_revision(revision_id),
-        norm_version TEXT NOT NULL, algo_version TEXT NOT NULL,
-        snapshot_id TEXT NOT NULL DEFAULT '', plan_version_id TEXT,
-        exact_scaled_usd TEXT NOT NULL, lines_json TEXT,
-        pricing_basis TEXT NOT NULL DEFAULT 'at_time',
-        priced_at INTEGER NOT NULL,
-        PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis)
-      );
-      CREATE TABLE pricing_attempt (
-        revision_id TEXT NOT NULL REFERENCES src_message_revision(revision_id),
-        norm_version TEXT NOT NULL, algo_version TEXT NOT NULL,
-        snapshot_id TEXT NOT NULL DEFAULT '', pricing_basis TEXT NOT NULL DEFAULT 'at_time',
-        reason TEXT NOT NULL, attempted_at INTEGER NOT NULL,
-        PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis)
-      );
-    `);
-    if (hasStatus) {
-      db.exec(`
-        INSERT OR IGNORE INTO msg_cost_v2
-          SELECT revision_id, norm_version, algo_version, COALESCE(snapshot_id, ''),
-                 plan_version_id, exact_scaled_usd, lines_json, pricing_basis, priced_at
-          FROM msg_cost WHERE status = 'priced';
-        INSERT OR IGNORE INTO pricing_attempt
-          SELECT revision_id, norm_version, algo_version, COALESCE(snapshot_id, ''),
-                 pricing_basis, COALESCE(unknown_reason, 'unknown_token_semantics'), priced_at
-          FROM msg_cost WHERE status = 'unknown';
-      `);
-    } else {
-      db.exec(`
-        INSERT OR IGNORE INTO msg_cost_v2
-          SELECT revision_id, norm_version, algo_version, COALESCE(snapshot_id, ''),
-                 plan_version_id, exact_scaled_usd, lines_json, pricing_basis, priced_at
-          FROM msg_cost;
-      `);
-    }
-    db.exec("DROP TABLE msg_cost");
-    db.exec("ALTER TABLE msg_cost_v2 RENAME TO msg_cost");
-  }
-
-  // --- ingest_state restructure ---
-  if (hasTable(db, "ingest_state")) {
-    const stateCols = tableCols(db, "ingest_state").map((c) => c.name);
-    if (!stateCols.includes("identity_json")) {
-      const rows = db.prepare("SELECT * FROM ingest_state").all() as Array<
-        Record<string, unknown>
-      >;
-      db.exec(`
-        CREATE TABLE ingest_state_v2 (
-          device_id TEXT PRIMARY KEY, cursor_rowid INTEGER NOT NULL,
-          updated_watermark_ms INTEGER NOT NULL DEFAULT 0,
-          identity_json TEXT NOT NULL DEFAULT '{}', change_json TEXT NOT NULL DEFAULT '{}',
-          last_full_resync_at INTEGER, updated_at INTEGER NOT NULL
-        );
-      `);
-      const insert = db.prepare(
-        `INSERT INTO ingest_state_v2(device_id, cursor_rowid, updated_watermark_ms, identity_json, change_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      for (const row of rows) {
-        const rawFp = String(row["fingerprint"] ?? "{}");
-        let identity: Record<string, unknown> = {};
-        let change: Record<string, unknown> = {};
-        let watermark = 0;
-        let cursor = Number(row["cursor_rowid"] ?? 0);
-        try {
-          const parsed = JSON.parse(rawFp) as Record<string, unknown>;
-          const fp = (parsed["fingerprint"] ?? parsed) as Record<string, unknown>;
-          identity = {
-            schemaHash: fp["schemaHash"] ?? null,
-            userVersion: fp["userVersion"] ?? null,
-            headerSchemaCookie: fp["headerSchemaCookie"] ?? null,
-            fileInode: fp["fileInode"] ?? null,
-          };
-          change = {
-            walHash: fp["walHash"] ?? null,
-            walSize: fp["walSize"] ?? null,
-            fileSize: fp["fileSize"] ?? null,
-            dataVersion: fp["dataVersion"] ?? null,
-            headerChangeCounter: fp["headerChangeCounter"] ?? null,
-          };
-          watermark =
-            typeof parsed["updatedWatermarkMs"] === "number"
-              ? parsed["updatedWatermarkMs"]
-              : 0;
-        } catch {
-          // Preserve the original text for diagnosis; force a safe
-          // full resync instead of guessing an identity.
-          change = { legacyUnparseable: rawFp.slice(0, 500) };
-          cursor = 0;
-        }
-        insert.run(
-          String(row["device_id"]),
-          cursor,
-          watermark,
-          JSON.stringify(identity),
-          JSON.stringify(change),
-          Number(row["updated_at"] ?? 0),
-        );
-      }
-      db.exec("DROP TABLE ingest_state");
-      db.exec("ALTER TABLE ingest_state_v2 RENAME TO ingest_state");
-    }
-  }
-}
 
 function readSchemaVersion(db: DatabaseSync): string | undefined {
   if (!hasTable(db, "meta")) return undefined;
@@ -2173,150 +1871,52 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
   });
   try {
     db.exec("PRAGMA busy_timeout = 5000");
-    // Version gate BEFORE any DDL (both modes).
+    // No schema migrations, no legacy compatibility: only the current
+    // schema is supported. Older sidecars are rebuilt from the source
+    // (all sidecar content is derived except snapshots/plans/outcomes,
+    // which live in the current schema going forward).
     const existingVersion = readSchemaVersion(db);
-    const numericVersion =
-      existingVersion === undefined ? undefined : Number(existingVersion);
-    if (
-      existingVersion !== undefined &&
-      (numericVersion === undefined || Number.isNaN(numericVersion) || numericVersion > Number(SIDECAR_SCHEMA_VERSION) || numericVersion < 1)
-    ) {
+    if (existingVersion !== undefined && existingVersion !== SIDECAR_SCHEMA_VERSION) {
       throw new Error(
-        `sidecar: unsupported schema_version ${existingVersion}; export data first, then rebuild the sidecar`,
+        `sidecar: unsupported schema_version ${existingVersion}; rebuild the sidecar from source`,
       );
     }
-    if (!options.create) {
-      if (existingVersion === undefined) {
-        throw new Error("sidecar: schema not initialized (open with create first)");
-      }
-      if (existingVersion !== SIDECAR_SCHEMA_VERSION) {
-        throw new Error(
-          `sidecar: schema_version ${existingVersion} needs migration to ${SIDECAR_SCHEMA_VERSION}; open with create=true to migrate`,
-        );
-      }
+    if (!options.create && existingVersion === undefined) {
+      throw new Error("sidecar: schema not initialized (open with create first)");
     }
     if (options.create) {
       execWithBusyRetry(db, "PRAGMA journal_mode = WAL");
-      // FK OFF before BEGIN (pragma is a no-op inside a transaction),
-      // transactional v1->v2 migration, FK ON verified after COMMIT.
       db.exec("PRAGMA foreign_keys = OFF");
       execWithBusyRetry(db, "BEGIN IMMEDIATE");
       try {
         // Re-read the version INSIDE the write transaction: a
-        // concurrent initializer may have migrated/inserted the
-        // schema version while we waited for the lock. Acting on the
-        // stale pre-lock read re-runs migration or re-inserts meta.
+        // concurrent initializer may have inserted the schema version
+        // while we waited for the lock.
         const freshVersion = readSchemaVersion(db) ?? existingVersion;
-        if (freshVersion === "1") {
-          migrateV1toV2(db);
-        }
-        // Dedupe legacy outcome duplicates BEFORE SCHEMA creates the
-        // unique index that would otherwise fail the whole open.
-        if (hasTable(db, "model_outcome")) {
-          const cols = tableCols(db, "model_outcome").map((c) => c.name);
-          if (
-            cols.includes("message_id") &&
-            cols.includes("signal") &&
-            cols.includes("verdict")
-          ) {
-            const deviceExpr = cols.includes("device_id")
-              ? "COALESCE(device_id, '')"
-              : "''";
-            db.exec(
-              `DELETE FROM model_outcome WHERE message_id IS NOT NULL AND rowid NOT IN (
-                 SELECT MAX(rowid) FROM model_outcome
-                 WHERE message_id IS NOT NULL
-                 GROUP BY ${deviceExpr}, message_id, signal, verdict)`,
-            );
-          }
+        if (freshVersion !== undefined && freshVersion !== SIDECAR_SCHEMA_VERSION) {
+          throw new Error(
+            `sidecar: unsupported schema_version ${freshVersion}; rebuild the sidecar from source`,
+          );
         }
         db.exec(SCHEMA);
-        // Additive repair: journal linkage columns on databases whose
-        // decision_journal predates them (v1 shapes and early v2).
-        if (hasTable(db, "decision_journal")) {
-          const journalCols = tableCols(db, "decision_journal").map((c) => c.name);
-          for (const col of ["device_id", "message_id", "session_id"]) {
-            if (!journalCols.includes(col)) {
-              db.exec(`ALTER TABLE decision_journal ADD COLUMN ${col} TEXT`);
-            }
-          }
-        }
-        // Outcome linkage column + idempotency index on pre-existing DBs.
-        if (hasTable(db, "model_outcome")) {
-          const outcomeCols = tableCols(db, "model_outcome").map((c) => c.name);
-          if (!outcomeCols.includes("decision_id")) {
-            db.exec("ALTER TABLE model_outcome ADD COLUMN decision_id TEXT");
-          }
-          db.exec(
-            `DELETE FROM model_outcome WHERE message_id IS NOT NULL AND rowid NOT IN (
-               SELECT MAX(rowid) FROM model_outcome
-               WHERE message_id IS NOT NULL
-               GROUP BY COALESCE(device_id, ''), message_id, signal, verdict)`,
-          );
-          db.exec("DROP INDEX IF EXISTS model_outcome_message_signal_key");
-          db.exec(
-            `CREATE UNIQUE INDEX IF NOT EXISTS model_outcome_message_signal_key
-             ON model_outcome (COALESCE(device_id, ''), message_id, signal, verdict)
-             WHERE message_id IS NOT NULL`,
-          );
-        }
-        // Entitlement-era columns on plan_version (pre-era DBs).
-        if (hasTable(db, "plan_version")) {
-          const planCols = tableCols(db, "plan_version").map((c) => c.name);
-          if (!planCols.includes("kind")) {
-            db.exec(
-              "ALTER TABLE plan_version ADD COLUMN kind TEXT NOT NULL DEFAULT 'subscription'",
-            );
-          }
-          if (!planCols.includes("effective_to")) {
-            db.exec("ALTER TABLE plan_version ADD COLUMN effective_to INTEGER");
-          }
-          if (!planCols.includes("denominators_json")) {
-            db.exec("ALTER TABLE plan_version ADD COLUMN denominators_json TEXT");
-          }
-        }
-        // Backfill structured residual windows from stored payloads.
-        // json_each over an ARRAY yields the element index as .key, so
-        // the window name must come from the element's own $.key, and
-        // only genuinely numeric percent/key values may be backfilled
-        // (CAST of text would silently become 0). Rows an earlier
-        // buggy backfill wrote under the array index are removed first.
-        if (hasTable(db, "residual_observation") && hasTable(db, "residual_window")) {
-          db.exec(`
-            DELETE FROM residual_window WHERE EXISTS (
-              SELECT 1 FROM residual_observation o, json_each(o.payload_json, '$.windows') je
-              WHERE o.id = residual_window.observation_id
-                AND json_valid(o.payload_json)
-                AND CAST(je.key AS TEXT) = residual_window.window_key
-                AND json_type(je.value, '$.key') = 'text'
-                AND json_extract(je.value, '$.key') <> residual_window.window_key)
-          `);
-          db.exec(`
-            INSERT OR IGNORE INTO residual_window(observation_id, window_key, percent_scaled, resets_at, status)
-            SELECT o.id, json_extract(je.value, '$.key'),
-                   CAST(ROUND(json_extract(je.value, '$.percent') * 1000000) AS INTEGER),
-                   CASE WHEN json_type(je.value, '$.resetsAtMs') IN ('integer', 'real')
-                        THEN CAST(json_extract(je.value, '$.resetsAtMs') AS INTEGER) END,
-                   COALESCE(json_extract(je.value, '$.status'), '')
-            FROM residual_observation o, json_each(o.payload_json, '$.windows') je
-            WHERE o.kind = 'observed' AND json_valid(o.payload_json)
-              AND json_type(je.value, '$.key') = 'text'
-              AND json_type(je.value, '$.percent') IN ('integer', 'real')
-          `);
-        }
-        const now = Date.now();
+        // Single-generation derived rows: purge anything not stamped
+        // with the current algo/norm generation. Derived rows are
+        // regenerated by ingest/pricing from raw revisions and stored
+        // snapshots, so algorithm changes never need version bumps,
+        // renorm migrations, or compat shims ever again.
+        db.prepare("DELETE FROM token_count WHERE norm_version <> ?").run(GO_TOKEN_NORM_VERSION);
+        db.prepare("DELETE FROM revision_norm WHERE norm_version <> ?").run(GO_TOKEN_NORM_VERSION);
+        db.prepare("DELETE FROM msg_cost WHERE algo_version <> ? OR norm_version <> ?").run(
+          PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION,
+        );
+        db.prepare("DELETE FROM pricing_attempt WHERE algo_version <> ? OR norm_version <> ?").run(
+          PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION,
+        );
         if (freshVersion === undefined) {
           db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(
             SIDECAR_SCHEMA_VERSION,
           );
-        } else if (freshVersion !== SIDECAR_SCHEMA_VERSION) {
-          db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(
-            SIDECAR_SCHEMA_VERSION,
-          );
         }
-        db.prepare(
-          "INSERT OR IGNORE INTO schema_migration(version, applied_at) VALUES (?, ?)",
-        ).run(Number(SIDECAR_SCHEMA_VERSION), now);
         db.exec("COMMIT");
       } catch (err) {
         try { db.exec("ROLLBACK"); } catch { /* already rolled back */ }

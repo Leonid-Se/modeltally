@@ -80,18 +80,14 @@ export function resolvePaths(input: ResolverInputs): ResolvedPaths {
           ...(input.env["APPDATA"] !== undefined ? { appData: input.env["APPDATA"] } : {}),
         });
   const sourceDbPath = pickExistingDbPath(candidates, input.exists);
-  const envSidecar = [input.env["MODELTALLY_DB"], input.env["MODELTTALLY_DB"]].find(
-    (v) => v !== undefined && v !== "",
-  ); // legacy double-T spelling, remove at v1.0
+  const envSidecar = input.env["MODELTALLY_DB"];
   const explicitSidecar = input.explicitSidecarPath || envSidecar;
   // Production default (same layout on every OS, mirroring OpenCode):
   // <dataHome>/modeltally/modeltally.db where dataHome is XDG_DATA_HOME
-  // or ~/.local/share. MODELTALLY_DATA_DIR (legacy MODELTTALLY_DATA_DIR)
-  // overrides the modeltally directory itself. The repo-local
-  // ./.data/modeltally.db is no longer a silent default.
-  const envDataDir = [input.env["MODELTALLY_DATA_DIR"], input.env["MODELTTALLY_DATA_DIR"]].find(
-    (v) => v !== undefined && v !== "",
-  ); // legacy double-T spelling, remove at v1.0
+  // or ~/.local/share. MODELTALLY_DATA_DIR overrides the modeltally
+  // directory itself. The repo-local ./.data/modeltally.db is never a
+  // silent default.
+  const envDataDir = input.env["MODELTALLY_DATA_DIR"];
   const xdgDataHome = input.env["XDG_DATA_HOME"];
   const defaultDataDir =
     envDataDir ??

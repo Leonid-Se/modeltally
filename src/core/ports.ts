@@ -236,7 +236,7 @@ export interface SidecarStorePort
     readonly foreignKeyViolations: number;
   };
   countStaleSnapshots(tx: StorageTransaction, cutoffMs: number): number;
-  /** Deletes all user data rows (keeps meta/schema_migration); returns per-table counts. */
+  /** Deletes all user data rows (keeps meta); returns per-table counts. */
   deleteAllData(tx: StorageTransaction): Record<string, number>;
   /** SQLite VACUUM INTO snapshot at path (outside any transaction). */
   backupTo(path: string): void;
