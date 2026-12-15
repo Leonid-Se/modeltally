@@ -804,9 +804,20 @@ async function main(): Promise<void> {
 
     if (command === "recommend") {
       const taskFilter = flag(args, "task-class");
-      const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_000));
+      const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_001));
+      const outcomesTruncated = outcomes.length > 100_000;
+      // Latest verdict per (device,message,signal) wins: a corrected
+      // manual mark supersedes the earlier one instead of adding.
+      const seenMsgSignal = new Set<string>();
+      const effectiveOutcomes = outcomes.filter((o) => {
+        if (o.messageId === undefined) return true;
+        const k = `${o.deviceId ?? ""}\u0000${o.messageId}\u0000${o.signal}`;
+        if (seenMsgSignal.has(k)) return false;
+        seenMsgSignal.add(k);
+        return true;
+      });
       const byKey = new Map<string, typeof outcomes>();
-      for (const o of outcomes) {
+      for (const o of effectiveOutcomes) {
         if (taskFilter !== undefined && o.taskClass !== taskFilter) continue;
         const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}\u0000${o.taskClass ?? ""}`;
         const list = byKey.get(key) ?? [];
@@ -861,7 +872,7 @@ async function main(): Promise<void> {
       );
       print({
         autoSignals: "not_collected_yet",
-        outcomesTruncated: outcomes.length >= 100_000,
+        outcomesTruncated,
         groups: ranked,
       });
       return;

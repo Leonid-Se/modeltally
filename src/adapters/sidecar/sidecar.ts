@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS model_outcome (
 CREATE INDEX IF NOT EXISTS model_outcome_key_idx
   ON model_outcome (provider_id, model_id, variant, task_class);
 CREATE UNIQUE INDEX IF NOT EXISTS model_outcome_message_signal_key
-  ON model_outcome (device_id, message_id, signal, verdict)
+  ON model_outcome (COALESCE(device_id, ''), message_id, signal, verdict)
   WHERE message_id IS NOT NULL;
 `;
 
@@ -953,7 +953,7 @@ export class SqliteSidecar implements SidecarStorePort {
          variant, task_class, verdict, source, signal, reason)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        outcome.id, outcome.recordedAtMs, outcome.deviceId ?? null,
+        outcome.id, outcome.recordedAtMs, outcome.deviceId ?? "",
         outcome.messageId ?? null, outcome.sessionId ?? null,
         outcome.decisionId ?? null,
         outcome.providerId, outcome.modelId, outcome.variant ?? null,
@@ -975,7 +975,7 @@ export class SqliteSidecar implements SidecarStorePort {
     return rows.map((r) => ({
       id: String(r["id"]) as EntityId,
       recordedAtMs: Number(r["recorded_at"]),
-      ...(r["device_id"] != null
+      ...(r["device_id"] != null && String(r["device_id"]) !== ""
         ? { deviceId: asDeviceId(String(r["device_id"])) }
         : {}),
       ...(r["message_id"] != null ? { messageId: String(r["message_id"]) } : {}),
@@ -1770,13 +1770,14 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
           }
           db.exec(
             `DELETE FROM model_outcome WHERE message_id IS NOT NULL AND rowid NOT IN (
-               SELECT MIN(rowid) FROM model_outcome
+               SELECT MAX(rowid) FROM model_outcome
                WHERE message_id IS NOT NULL
-               GROUP BY device_id, message_id, signal, verdict)`,
+               GROUP BY COALESCE(device_id, ''), message_id, signal, verdict)`,
           );
+          db.exec("DROP INDEX IF EXISTS model_outcome_message_signal_key");
           db.exec(
             `CREATE UNIQUE INDEX IF NOT EXISTS model_outcome_message_signal_key
-             ON model_outcome (device_id, message_id, signal, verdict)
+             ON model_outcome (COALESCE(device_id, ''), message_id, signal, verdict)
              WHERE message_id IS NOT NULL`,
           );
         }

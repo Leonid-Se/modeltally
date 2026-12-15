@@ -852,6 +852,19 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const glm2 = rec2.groups.find((g) => g.modelId === "glm-5.3");
     assert.equal(glm2?.total, 3);
     assert.equal(glm2?.successes, 3);
+    // Correction: opposite verdict for same message supersedes in counting.
+    run([
+      "outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3",
+      "--task-class", "coding", "--verdict", "failure", "--message-id", "dup-1",
+    ]);
+    const rec3 = run(["recommend", "--task-class", "coding"]) as {
+      groups: Array<{ modelId: string; total: number; successes: number; failures: number; status: string }>;
+    };
+    const glm3 = rec3.groups.find((g) => g.modelId === "glm-5.3");
+    assert.equal(glm3?.total, 3);
+    assert.equal(glm3?.successes, 2);
+    assert.equal(glm3?.failures, 1);
+    assert.equal(glm3?.status, "advise");
   });
 
   test("journal linkage columns are added to a pre-linkage v2 sidecar on open", () => {
