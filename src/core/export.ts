@@ -5,7 +5,14 @@
 
 import type { DeviceId } from "../domain/identity.js";
 
-export const EXPORT_SCHEMA_VERSION = 2;
+/**
+ * v3: payloads may contain partial pricing rows (completeness in
+ * msg_cost.lines_json). Written by current code; v2 envelopes
+ * (full-only payloads) remain readable. Old binaries verify only
+ * their own version and fail closed on v3 (design §10).
+ */
+export const EXPORT_SCHEMA_VERSION = 3;
+export const EXPORT_SCHEMA_VERSION_LEGACY = 2;
 
 export interface ExportEnvelope {
   readonly schemaVersion: number;
@@ -57,7 +64,8 @@ export function verifyExportEnvelope(
   hash: Hasher,
 ): boolean {
   return (
-    envelope.schemaVersion === EXPORT_SCHEMA_VERSION &&
+    (envelope.schemaVersion === EXPORT_SCHEMA_VERSION ||
+      envelope.schemaVersion === EXPORT_SCHEMA_VERSION_LEGACY) &&
     envelope.payloadChecksum === hash(checksumInput(envelope))
   );
 }

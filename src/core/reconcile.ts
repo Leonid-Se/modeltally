@@ -32,6 +32,9 @@ import {
   exactScaledToUsdMicrosRounded,
   priceMessage,
   timeFactorScaledAt,
+  summarizeUnknownLines,
+  type UnknownTokenLine,
+  type UnknownTokenSummary,
 } from "./pricing.js";
 import type { TokenCount } from "../domain/tokens.js";
 import type { CatalogSnapshot } from "./catalog.js";
@@ -74,15 +77,41 @@ function absBigint(v: bigint): bigint {
   return v < 0n ? -v : v;
 }
 
-export interface ShareFact {
+interface ShareFactBase {
   readonly providerId?: string;
   readonly modelId?: string;
-  readonly exactScaledUsd: bigint;
   readonly snapshotId?: string;
   readonly pricingBasis?: string;
   readonly planVersionId?: string;
   /** Message time; enables report-time plan attribution fallback. */
   readonly timestampMs?: number;
+}
+
+/**
+ * Discriminated share fact (design §7.1): total-summing code must
+ * narrow to the full variant before reading `exactScaledUsd`.
+ * Absent `completeness` in synthetic literals reads as full.
+ */
+export type ShareFact = ShareFactBase & (
+  | {
+      readonly completeness?: "full";
+      readonly exactScaledUsd: bigint;
+      readonly unknownLines?: readonly [];
+    }
+  | {
+      readonly completeness: "partial";
+      readonly knownExactScaledUsd: bigint;
+      readonly unknownLines?: readonly UnknownTokenLine[];
+    }
+);
+
+export function isPartialShareFact(fact: ShareFact): boolean {
+  return fact.completeness === "partial";
+}
+
+/** Exact total of a full fact; undefined for partial facts. */
+export function fullShareExactScaledUsd(fact: ShareFact): bigint | undefined {
+  return fact.completeness === "partial" ? undefined : fact.exactScaledUsd;
 }
 
 /**
@@ -145,6 +174,8 @@ function shareWithDenominator(
   snapshots: readonly CatalogSnapshot[],
   denominatorUsdMicros: bigint | undefined,
 ): bigint | undefined {
+  // Partial known sums never enter quota (design §6).
+  if (fact.completeness === "partial") return undefined;
   if (fact.pricingBasis === "fallback_assumption") return undefined;
   const snapshot = snapshots.find((s) => s.id === fact.snapshotId);
   if (snapshot === undefined || snapshot.sourceKind !== "go") return undefined;
@@ -161,6 +192,8 @@ export function factQuotaShareScaled(
   tierKey: string,
   plans?: readonly Plan[],
 ): bigint | undefined {
+  // Partial known sums never enter quota, whatever the denominator.
+  if (fact.completeness === "partial") return undefined;
   if (fact.providerId === undefined || fact.modelId === undefined) return undefined;
   // Fallback estimates never contribute to quota share, whatever
   // snapshot priced them.
@@ -340,10 +373,10 @@ export function totalComputedShare(rows: readonly ModelShareRow[]): bigint {
 }
 
 /** A priced fact with the timestamps/devices era comparison needs. */
-export interface EraFact extends ShareFact {
+export type EraFact = ShareFact & {
   readonly timestampMs: number;
   readonly deviceId?: string;
-}
+};
 
 export interface PlanEraRow {
   readonly providerId: string;
@@ -367,6 +400,13 @@ export interface PlanEraRow {
   /** Share under the era's own denominator resolution; absent when no fact carries one. */
   readonly quotaSharePercentScaled?: bigint;
   readonly quotaFactsExcluded: number;
+  /** Partial facts in this group (excluded from every total/quota above). */
+  readonly partialFacts?: number;
+  /** Known-lines sum of partial facts, rounded at presentation. Never
+   * added to `listUsdMicrosRounded`. */
+  readonly partialKnownListUsdMicrosRounded?: bigint;
+  readonly quotaFactsExcludedPartial?: number;
+  readonly unknownTokens?: readonly UnknownTokenSummary[];
   /**
    * Labelled counterfactual: the same facts priced against the
    * opposite era's denominator (latest paid era for a free group and
@@ -458,20 +498,31 @@ export function comparePlanEras(input: {
       g.version !== undefined ? planVersionKind(g.version) : "unknown";
     let exactTotal = 0n;
     let exactEstimated = 0n;
+    let partialKnownExact = 0n;
+    let partialFacts = 0;
+    let partialExcluded = 0;
     let shareTotal = 0n;
     let shareFacts = 0;
     let excluded = 0;
     for (const fact of g.facts) {
-      exactTotal += fact.exactScaledUsd;
-      if (
-        fact.pricingBasis === "retroactive_estimate" ||
-        fact.pricingBasis === "fallback_assumption"
-      ) {
-        exactEstimated += fact.exactScaledUsd;
+      const fullExact = fullShareExactScaledUsd(fact);
+      if (fullExact !== undefined) {
+        exactTotal += fullExact;
+        if (
+          fact.pricingBasis === "retroactive_estimate" ||
+          fact.pricingBasis === "fallback_assumption"
+        ) {
+          exactEstimated += fullExact;
+        }
+      } else if (fact.completeness === "partial") {
+        partialFacts++;
+        partialKnownExact += fact.knownExactScaledUsd;
       }
       const share = factQuotaShareScaled(fact, input.snapshots, input.tierKey, plans);
-      if (share === undefined) excluded++;
-      else {
+      if (share === undefined) {
+        excluded++;
+        if (fact.completeness === "partial") partialExcluded++;
+      } else {
         shareTotal += share;
         shareFacts++;
       }
@@ -542,6 +593,14 @@ export function comparePlanEras(input: {
         : {}),
       ...(shareFacts > 0 ? { quotaSharePercentScaled: shareTotal } : {}),
       quotaFactsExcluded: excluded,
+      ...(partialFacts > 0
+        ? {
+            partialFacts,
+            partialKnownListUsdMicrosRounded: exactScaledToUsdMicrosRounded(partialKnownExact),
+            quotaFactsExcludedPartial: partialExcluded,
+            unknownTokens: summarizeUnknownLines(g.facts),
+          }
+        : {}),
       ...(counterfactual !== undefined ? { counterfactual } : {}),
     });
   }
@@ -557,13 +616,13 @@ export function comparePlanEras(input: {
 }
 
 /** A priced fact plus its canonical token counts (model-era comparison). */
-export interface ModelEraFact extends EraFact {
+export type ModelEraFact = EraFact & {
   readonly tokens: readonly {
     readonly kind: string;
     readonly unit: string;
     readonly count: bigint;
   }[];
-}
+};
 
 export type ModelEraKind = "free" | "paid" | "unknown";
 
@@ -601,6 +660,13 @@ export interface ModelEraRow {
    */
   readonly counterfactualUsdMicrosRounded?: bigint;
   readonly counterfactualExcludedFacts: number;
+  /** Partial facts in this group (excluded from actual/estimated above). */
+  readonly partialFacts?: number;
+  /** At-time partial facts' known-lines sums, rounded at presentation. */
+  readonly partialActualListUsdMicrosRounded?: bigint;
+  /** Retroactive/fallback partial facts' known-lines sums. */
+  readonly partialEstimatedListUsdMicrosRounded?: bigint;
+  readonly unknownTokens?: readonly UnknownTokenSummary[];
 }
 
 /**
@@ -712,15 +778,32 @@ export function compareModelEras(input: {
     let exactEstimated = 0n;
     let actualFacts = 0;
     let zeroUsageFacts = 0;
+    let partialFacts = 0;
+    let partialActualExact = 0n;
+    let partialActualFacts = 0;
+    let partialEstimatedExact = 0n;
+    let partialEstimatedFacts = 0;
     for (const fact of g.facts) {
-      if (
+      const isEstimatedBasis =
         fact.pricingBasis === "retroactive_estimate" ||
-        fact.pricingBasis === "fallback_assumption"
-      ) {
-        exactEstimated += fact.exactScaledUsd;
-      } else {
-        exactActual += fact.exactScaledUsd;
-        actualFacts++;
+        fact.pricingBasis === "fallback_assumption";
+      const fullExact = fullShareExactScaledUsd(fact);
+      if (fullExact !== undefined) {
+        if (isEstimatedBasis) {
+          exactEstimated += fullExact;
+        } else {
+          exactActual += fullExact;
+          actualFacts++;
+        }
+      } else if (fact.completeness === "partial") {
+        partialFacts++;
+        if (isEstimatedBasis) {
+          partialEstimatedExact += fact.knownExactScaledUsd;
+          partialEstimatedFacts++;
+        } else {
+          partialActualExact += fact.knownExactScaledUsd;
+          partialActualFacts++;
+        }
       }
       if (fact.tokens.length === 0) zeroUsageFacts++;
       for (const t of fact.tokens) {
@@ -748,6 +831,7 @@ export function compareModelEras(input: {
             snapshots: [paidSnap],
             options: {
               reasoningUsesOutputRate: policy.reasoningUsesOutputRate,
+              reasoningStatus: policy.reasoningStatus,
               applyTimeMultipliers: false,
               catalogProviderId: policy.catalogProviderId,
               contextTierDefinition: policy.contextTierDefinition,
@@ -795,6 +879,21 @@ export function compareModelEras(input: {
         ? { counterfactualUsdMicrosRounded }
         : {}),
       counterfactualExcludedFacts,
+      ...(partialFacts > 0
+        ? {
+            partialFacts,
+            ...(partialActualFacts > 0
+              ? { partialActualListUsdMicrosRounded: exactScaledToUsdMicrosRounded(partialActualExact) }
+              : {}),
+            ...(partialEstimatedFacts > 0
+              ? {
+                  partialEstimatedListUsdMicrosRounded:
+                    exactScaledToUsdMicrosRounded(partialEstimatedExact),
+                }
+              : {}),
+            unknownTokens: summarizeUnknownLines(g.facts),
+          }
+        : {}),
     });
   }
   rows.sort(

@@ -1,13 +1,14 @@
-# Partial pricing — design (session 2, design only, no implementation)
+# Partial pricing — design (session 2) + implementation (session 3)
 
-Status: DESIGN ONLY. Written against HEAD `011a53a`. No code, no schema
-change, no live-sidecar writes in this session. Gate: Savant review of this
-document before any implementation (session 3) — verdict **APPROVE WITH
-CHANGES**; the nine gate findings are incorporated below (§4.1 stamp-keyed
+Status: IMPLEMENTED. Design written against HEAD `011a53a`; Savant gate
+**APPROVE WITH CHANGES** (nine findings incorporated: §4.1 stamp-keyed
 strict parsing, §5.1 basis-primary composite rank at both selection
 stages, §7.1 discriminated `ShareFact`, §9 disjoint report buckets and
 breakdown precedence, §10 semantic `lines_json` import compare and
-token-partition validation). Owner questions Q1–Q7 (§13) remain open.
+token-partition validation); owner decisions Q1–Q7 resolved per the
+recommendations in §13 (current layout unchanged, basis-primary
+selection, envelope v3). Implemented generation stamp:
+`pricegen-policy2-partial1`. No schema change was made.
 Terminology follows
 `AGENTS.md`: storage layout is the single current one (`SIDECAR_LAYOUT =
 "current"`, no migrations); `pricegen-*` / `normgen-*` are calculation

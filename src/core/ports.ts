@@ -8,6 +8,7 @@ import type { CatalogSnapshot } from "./catalog.js";
 import type { Plan } from "../domain/plans.js";
 import type { StorageTransaction } from "../storage/port.js";
 import type { UnknownPriceReason } from "../domain/money.js";
+import type { UnknownTokenLine } from "./pricing.js";
 
 export interface SourceFingerprint {
   readonly schemaHash: string;
@@ -222,17 +223,41 @@ export interface PricingStorePort {
   ): StoredRevision[];
   insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean;
   insertPricingAttempt(tx: StorageTransaction, attempt: PricingAttemptInput): boolean;
-  countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number;
-  /** Revisions with no priced cost row (the honest "unknown" count). */
+  /** "priced" = FULL current-generation rows; "partial" = partial
+   * current-generation rows; "unknown" = pricing_attempt rows. */
+  countCostRows(tx: StorageTransaction, status?: "priced" | "partial" | "unknown"): number;
+  /** Revisions with no FULL current-generation cost row (partial-only
+   * revisions are included: they are unpriced as totals). */
   countUnpricedRevisions(tx: StorageTransaction): number;
-  /** Unpriced latest-revisions broken down by provider and reason. */
+  /** Subset of countUnpricedRevisions: partial current-gen row and no
+   * full current-gen row (all-revisions scope). */
+  countPartialRevisions(tx: StorageTransaction): number;
+  /** True-unknown latest-revisions (neither full nor partial
+   * current-gen row) broken down by provider and latest attempt reason. */
   countUnpricedByProvider(tx: StorageTransaction): UnpricedByProviderRow[];
+  /** Partial-only latest-revisions by provider (precedence:
+   * full > partial > attempt), with unknown-token totals and any
+   * pricing_attempt reasons retained as a sub-field. */
+  countPartialByProvider(tx: StorageTransaction): PartialByProviderRow[];
 }
 
 export interface UnpricedByProviderRow {
   readonly providerId: string;
   readonly reason: string;
   readonly count: number;
+}
+
+export interface PartialByProviderRow {
+  readonly providerId: string;
+  /** Latest revisions in the partial bucket (counted once each). */
+  readonly count: number;
+  readonly unknownTokens: ReadonlyArray<{
+    readonly kind: string;
+    readonly unit: string;
+    readonly reason: string;
+    readonly count: bigint;
+  }>;
+  readonly attemptReasons: ReadonlyArray<{ readonly reason: string; readonly count: number }>;
 }
 
 export interface CatalogStorePort {
@@ -272,8 +297,9 @@ export interface SidecarStorePort
   /** Reclaim space after bulk deletes (outside any transaction). */
   vacuum(): void;
   /**
-   * Revision ids already priced under (norm, algo), optionally only
-   * for the given pricing bases — lets a strict run supersede a
+   * Revision ids already FULLY priced under (norm, algo), optionally
+   * only for the given pricing bases — partial rows do not skip
+   * repricing (they are retryable). Lets a strict run supersede a
    * retroactive estimate without double-counting (facts view picks
    * the best basis per revision).
    */
@@ -343,6 +369,10 @@ export interface SidecarStorePort
     readonly revisions: number;
     readonly firstPricedAtMs: number;
     readonly lastPricedAtMs: number;
+    /** Rows classified full (legacy rows without completeness count full). */
+    readonly fullRows: number;
+    readonly partialRows: number;
+    readonly partialRevisions: number;
   }>;
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
@@ -356,14 +386,13 @@ export interface SidecarStorePort
   ): Record<string, number>;
 }
 
-export interface PricedFact {
+interface PricedFactBase {
   readonly revisionId: EntityId;
   readonly deviceId: DeviceId;
   readonly messageId: string;
   readonly providerId?: string;
   readonly modelId?: string;
   readonly timestampMs: number;
-  readonly exactScaledUsd: bigint;
   readonly snapshotId?: EntityId;
   readonly pricingBasis: string;
   /** Generation stamps of the row this fact displays under. */
@@ -371,6 +400,28 @@ export interface PricedFact {
   readonly normVersion?: string;
   /** Plan version attributed at pricing time (provenance for tier selection). */
   readonly planVersionId?: EntityId;
+}
+
+/** A fully priced fact: `exactScaledUsd` is the message total. */
+export type FullPricedFact = PricedFactBase & {
+  readonly completeness: "full";
+  readonly exactScaledUsd: bigint;
+  readonly unknownLines: readonly [];
+};
+
+/** A partial fact: `knownExactScaledUsd` is the known-lines sum only,
+ * never a message total and never quota-bearing. */
+export type PartialPricedFact = PricedFactBase & {
+  readonly completeness: "partial";
+  readonly knownExactScaledUsd: bigint;
+  readonly unknownLines: readonly UnknownTokenLine[];
+};
+
+export type PricedFact = FullPricedFact | PartialPricedFact;
+
+/** Exact total of a full fact; undefined for partial facts. */
+export function fullExactScaledUsd(fact: PricedFact): bigint | undefined {
+  return fact.completeness === "full" ? fact.exactScaledUsd : undefined;
 }
 
 /** Signal features of one user message (no raw text is ever stored). */

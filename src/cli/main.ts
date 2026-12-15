@@ -19,6 +19,7 @@ import { DEFAULT_GO_USAGE_URL, fetchGoUsage } from "../adapters/usage/go-usage.j
 import { readOpencodeGoAccessToken } from "../adapters/usage/credential-token.js";
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
+import { summarizeUnknownLines } from "../core/pricing.js";
 import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
 import {
   policyForProvider,
@@ -596,6 +597,9 @@ async function main(): Promise<void> {
         staleSnapshots: opened.store.countStaleSnapshots(tx, Date.now() - staleMs),
         pricedRevisions: opened.store.countRevisions(tx) - opened.store.countUnpricedRevisions(tx),
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+        partialRevisions: opened.store.countPartialRevisions(tx),
+        unknownRevisions:
+          opened.store.countUnpricedRevisions(tx) - opened.store.countPartialRevisions(tx),
         revokedRevisions: opened.store.countRevokedRevisions(tx),
         lastFullResyncAt: opened.store.getIngestState(tx, deviceId)?.lastFullResyncAt ?? null,
         generations: opened.store.generationBreakdown(tx),
@@ -926,8 +930,11 @@ async function main(): Promise<void> {
         snapshots: opened.store.listSnapshots(tx),
         plans: opened.store.listPlans(tx),
         pricedRows: opened.store.countCostRows(tx, "priced"),
+        partialRows: opened.store.countCostRows(tx, "partial"),
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
+        partialRevisions: opened.store.countPartialRevisions(tx),
         unpricedByProvider: opened.store.countUnpricedByProvider(tx),
+        partialByProvider: opened.store.countPartialByProvider(tx),
       }));
       // Latest plan version effective now across all stored plans.
       let version: Plan["versions"][number] | undefined;
@@ -1016,6 +1023,10 @@ async function main(): Promise<void> {
       let monthlyInterval = { startMs: 0, endMs: Number.MAX_SAFE_INTEGER };
       const monthlyBasisCounts: Record<string, number> = {};
       let monthlyExcludedFromQuota = 0;
+      let monthlyFullFacts = 0;
+      let monthlyPartialFacts = 0;
+      let monthlyPartialKnownExact = 0n;
+      let monthlyUnknownTokens: ReturnType<typeof summarizeUnknownLines> = [];
       for (const spec of specs) {
         const interval =
           basis === "all_history_no_plan"
@@ -1046,7 +1057,14 @@ async function main(): Promise<void> {
           monthlyExcludedFromQuota = countExcludedFromQuota(windowFacts, data.snapshots, tier, data.plans);
           for (const f of windowFacts) {
             monthlyBasisCounts[f.pricingBasis] = (monthlyBasisCounts[f.pricingBasis] ?? 0) + 1;
+            if (f.completeness === "partial") {
+              monthlyPartialFacts++;
+              monthlyPartialKnownExact += f.knownExactScaledUsd;
+            } else {
+              monthlyFullFacts++;
+            }
           }
+          monthlyUnknownTokens = summarizeUnknownLines(windowFacts);
         }
         windowRows.push({
           key: spec.key,
@@ -1070,7 +1088,7 @@ async function main(): Promise<void> {
       // estimated residual (it would read as ~full remaining
       // allowance) and warn prominently instead.
       const noPricedFactsAvailable =
-        data.unpricedRevisions > 0 && (data.facts.length === 0 || monthlyTotal === 0n);
+        data.unpricedRevisions > 0 && (monthlyFullFacts === 0 || monthlyTotal === 0n);
       const estimatedResidual = noPricedFactsAvailable
         ? []
         : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
@@ -1124,15 +1142,30 @@ async function main(): Promise<void> {
       // native costs; Zen/BYOK spend is visible here in balance USD.
       const listByProvider = new Map<
         string,
-        { scaled: bigint; facts: number; freeFacts: number }
+        {
+          scaled: bigint;
+          facts: number;
+          freeFacts: number;
+          partialFacts: number;
+          partialKnownScaled: bigint;
+          partialFactList: Array<(typeof data.facts)[number]>;
+        }
       >();
       for (const f of data.facts) {
         if (f.timestampMs < monthlyInterval.startMs || f.timestampMs >= monthlyInterval.endMs) continue;
         if (f.providerId === undefined) continue; // zero-usage rows: no spend to show
-        const entry = listByProvider.get(f.providerId) ?? { scaled: 0n, facts: 0, freeFacts: 0 };
-        entry.scaled += f.exactScaledUsd;
-        entry.facts++;
-        if (f.exactScaledUsd === 0n) entry.freeFacts++;
+        const entry =
+          listByProvider.get(f.providerId) ??
+          { scaled: 0n, facts: 0, freeFacts: 0, partialFacts: 0, partialKnownScaled: 0n, partialFactList: [] };
+        if (f.completeness === "partial") {
+          entry.partialFacts++;
+          entry.partialKnownScaled += f.knownExactScaledUsd;
+          entry.partialFactList.push(f);
+        } else {
+          entry.scaled += f.exactScaledUsd;
+          entry.facts++;
+          if (f.exactScaledUsd === 0n) entry.freeFacts++;
+        }
         listByProvider.set(f.providerId, entry);
       }
       const listUsdByProvider = [...listByProvider.entries()]
@@ -1143,6 +1176,13 @@ async function main(): Promise<void> {
           freePricedFacts: v.freeFacts,
           reasoningPolicyStatus: policyForProvider(providerId).reasoningStatus,
           usdMicrosRounded: exactScaledToUsdMicrosRounded(v.scaled).toString(),
+          ...(v.partialFacts > 0
+            ? {
+                partialPricedFacts: v.partialFacts,
+                partialKnownUsdMicrosRounded: exactScaledToUsdMicrosRounded(v.partialKnownScaled).toString(),
+                unknownTokens: summarizeUnknownLines(v.partialFactList),
+              }
+            : {}),
         }));
       print({
         tier,
@@ -1173,7 +1213,7 @@ async function main(): Promise<void> {
         tightestWindowKey: tightest?.spec.key ?? null,
         windows: windowRows,
         ...(noPricedFactsAvailable
-          ? { warning: "computed quota consumption unavailable: no priced facts available for this window (or all priced facts excluded from quota) while unpriced revisions exist; estimated residual suppressed" }
+          ? { warning: `computed quota consumption unavailable: no FULL priced facts contribute share for this window while unpriced revisions exist (partialRevisions=${data.partialRevisions}, unknownRevisions=${data.unpricedRevisions - data.partialRevisions}); estimated residual suppressed` }
           : {}),
         computedMonthlyPercentScaled: monthlyTotal,
         topModelShares: topShares,
@@ -1183,13 +1223,28 @@ async function main(): Promise<void> {
         ...(hasFlag(args, "verbose") ? { modelShares: monthlyShares } : {}),
         pricingSummary: {
           pricedRows: data.pricedRows,
+          partialRows: data.partialRows,
           unpricedRevisions: data.unpricedRevisions,
+          partialRevisions: data.partialRevisions,
+          unknownRevisions: data.unpricedRevisions - data.partialRevisions,
           unpricedByProvider: data.unpricedByProvider,
+          partialByProvider: data.partialByProvider,
           catalogStale: data.snapshots.some((s) => isSnapshotStale(s, now, staleMs)),
           monthlyBasisCounts,
+          monthlyCompletenessCounts: { full: monthlyFullFacts, partial: monthlyPartialFacts },
+          ...(monthlyPartialFacts > 0
+            ? {
+                monthlyPartialFacts,
+                monthlyPartialKnownUsdMicrosRounded:
+                  exactScaledToUsdMicrosRounded(monthlyPartialKnownExact).toString(),
+                monthlyUnknownTokens: monthlyUnknownTokens,
+                partialNote:
+                  "partial facts in the monthly window are excluded from computed shares, pace and list totals; their known sums are shown separately and never presented as message totals",
+              }
+            : {}),
           excludedFromQuotaFacts: monthlyExcludedFromQuota,
           ...(data.unpricedRevisions > 0
-            ? { note: "unpriced revisions are excluded from computed shares; strict-mode history needs price --retroactive" }
+            ? { note: "unpriced and partial revisions are excluded from computed shares; strict-mode history needs price --retroactive" }
             : {}),
           ...((monthlyBasisCounts["retroactive_estimate"] ?? 0) > 0 ||
           (monthlyBasisCounts["fallback_assumption"] ?? 0) > 0
@@ -1261,7 +1316,7 @@ async function main(): Promise<void> {
         },
         eras,
         modelEras,
-        note: "eras: owner's entitlement episodes (free trial vs paid subscription) with own-denominator quota shares and labelled counterfactual shares; modelEras: the model's own free launch era vs paid era by catalog snapshot, token totals are the consumption metric and counterfactualUsdMicrosRounded prices free-era tokens at the latest paid snapshot's base rates (estimate, never stored spend); estimatedListUsdMicrosRounded portions are retroactive/fallback estimates, never actual spend; list-USD figures are list-price equivalents, not subscription price",
+        note: "eras: owner's entitlement episodes (free trial vs paid subscription) with own-denominator quota shares and labelled counterfactual shares; modelEras: the model's own free launch era vs paid era by catalog snapshot, token totals are the consumption metric and counterfactualUsdMicrosRounded prices free-era tokens at the latest paid snapshot's base rates (estimate, never stored spend); estimatedListUsdMicrosRounded portions are retroactive/fallback estimates, never actual spend; partialFacts/partialKnown* buckets are known-lines sums of partially priced facts (unknown token kinds listed in unknownTokens), never included in totals, quota or actual spend; list-USD figures are list-price equivalents, not subscription price",
       });
       return;
     }

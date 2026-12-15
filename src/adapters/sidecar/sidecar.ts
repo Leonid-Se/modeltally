@@ -33,6 +33,7 @@ import type {
   SidecarStorePort,
   SourceSessionRow,
   StoredRevision,
+  PartialByProviderRow,
   UnpricedByProviderRow,
   UserMessageFactInput,
   UserMessageFact,
@@ -46,7 +47,12 @@ import type {
   SqlValue,
   StorageTransaction,
 } from "../../storage/port.js";
-import { PRICE_GENERATION } from "../../core/pricing.js";
+import {
+  PRICE_GENERATION,
+  parseCostLinesJson,
+  type ParsedCostLines,
+  type UnknownTokenLine,
+} from "../../core/pricing.js";
 import { NORM_GENERATION } from "../../core/token-shape-go.js";
 
 /** The one and only supported storage schema: current. There are no
@@ -487,16 +493,101 @@ export class SqliteSidecar implements SidecarStorePort {
     return out;
   }
 
+  /** Classify one msg_cost row's completeness from lines_json.
+   * Strict for the partial-capable generation / explicit-completeness
+   * rows; legacy rows without the field are opaque full (see
+   * parseCostLinesJson). */
+  private classifyCostRow(
+    linesJson: unknown,
+    algoVersion: string,
+    exactScaledUsd?: bigint,
+  ): ParsedCostLines {
+    return parseCostLinesJson(
+      linesJson === null || linesJson === undefined ? null : String(linesJson),
+      {
+        algoVersion,
+        ...(exactScaledUsd !== undefined ? { expectedExactScaledUsd: exactScaledUsd } : {}),
+      },
+    );
+  }
+
+  private static basisRank(basis: string): number {
+    return basis === "at_time" ? 0 : basis === "retroactive_estimate" ? 1 : 2;
+  }
+
+  /** Current-generation cost-row classification scan (JS-side because
+   * completeness lives in lines_json, not a column). */
+  private currentGenClassification(tx: StorageTransaction): {
+    byRevision: Map<
+      string,
+      {
+        hasFull: boolean;
+        partialEntries: Array<{
+          unknownLines: readonly UnknownTokenLine[];
+          pricingBasis: string;
+          pricedAt: number;
+          rowid: number;
+        }>;
+      }
+    >;
+    fullRows: number;
+    partialRows: number;
+  } {
+    const rows = this.all(
+      tx,
+      `SELECT revision_id, pricing_basis, lines_json, exact_scaled_usd, priced_at, rowid AS cost_rowid
+       FROM msg_cost WHERE algo_version = ? AND norm_version = ?`,
+      [PRICE_GENERATION, NORM_GENERATION],
+    );
+    const byRevision = new Map<
+      string,
+      {
+        hasFull: boolean;
+        partialEntries: Array<{
+          unknownLines: readonly UnknownTokenLine[];
+          pricingBasis: string;
+          pricedAt: number;
+          rowid: number;
+        }>;
+      }
+    >();
+    let fullRows = 0;
+    let partialRows = 0;
+    for (const row of rows) {
+      const revisionId = String(row["revision_id"]);
+      const parsed = this.classifyCostRow(
+        row["lines_json"],
+        PRICE_GENERATION,
+        BigInt(String(row["exact_scaled_usd"] ?? "0")),
+      );
+      const entry = byRevision.get(revisionId) ?? { hasFull: false, partialEntries: [] };
+      if (parsed.completeness === "full") {
+        entry.hasFull = true;
+        fullRows++;
+      } else {
+        partialRows++;
+        entry.partialEntries.push({
+          unknownLines: parsed.unknownLines,
+          pricingBasis: String(row["pricing_basis"] ?? "at_time"),
+          pricedAt: Number(row["priced_at"] ?? 0),
+          rowid: Number(row["cost_rowid"] ?? 0),
+        });
+      }
+      byRevision.set(revisionId, entry);
+    }
+    return { byRevision, fullRows, partialRows };
+  }
+
   pricedRevisionKeys(
     tx: StorageTransaction,
     normVersion: string,
     algoVersion: string,
     bases?: readonly string[],
   ): Set<string> {
-    // Only priced rows skip repricing; unknown rows are retried when
-    // new snapshots arrive (their PK differs by snapshot).
+    // Only FULL priced rows skip repricing; partial rows are retryable
+    // (a later snapshot may complete them), unknown rows likewise.
     const baseSql =
-      "SELECT revision_id FROM msg_cost WHERE norm_version = ? AND algo_version = ?";
+      "SELECT revision_id, lines_json, exact_scaled_usd FROM msg_cost WHERE norm_version = ? AND algo_version = ?";
     const rows =
       bases !== undefined && bases.length > 0
         ? this.all(
@@ -505,7 +596,16 @@ export class SqliteSidecar implements SidecarStorePort {
             [normVersion, algoVersion, ...bases],
           )
         : this.all(tx, baseSql, [normVersion, algoVersion]);
-    return new Set(rows.map((r) => String(r["revision_id"])));
+    const keys = new Set<string>();
+    for (const row of rows) {
+      const parsed = this.classifyCostRow(
+        row["lines_json"],
+        algoVersion,
+        BigInt(String(row["exact_scaled_usd"] ?? "0")),
+      );
+      if (parsed.completeness === "full") keys.add(String(row["revision_id"]));
+    }
+    return keys;
   }
 
   insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean {
@@ -539,67 +639,146 @@ export class SqliteSidecar implements SidecarStorePort {
   }
 
   countUnpricedRevisions(tx: StorageTransaction): number {
-    // Current norm/algo only: stale algorithm rows must not make
-    // doctor/reconcile claim everything is priced.
-    const row = this.one(
-      tx,
-      `SELECT COUNT(*) AS c FROM src_message_revision r
-       WHERE NOT EXISTS (
-         SELECT 1 FROM msg_cost c
-         WHERE c.revision_id = r.revision_id
-           AND c.algo_version = ? AND c.norm_version = ?)`,
-      [PRICE_GENERATION, NORM_GENERATION],
-    );
-    return Number(row?.["c"] ?? 0);
+    // Current norm/algo only: revisions with no FULL current-gen row.
+    // Partial-only revisions count as unpriced (they have no total).
+    const { byRevision } = this.currentGenClassification(tx);
+    const totalRow = this.one(tx, "SELECT COUNT(*) AS c FROM src_message_revision");
+    const total = Number(totalRow?.["c"] ?? 0);
+    let fullRevisions = 0;
+    for (const entry of byRevision.values()) if (entry.hasFull) fullRevisions++;
+    return total - fullRevisions;
   }
 
-  countUnpricedByProvider(tx: StorageTransaction): UnpricedByProviderRow[] {
-    const rows = this.all(
+  countPartialRevisions(tx: StorageTransaction): number {
+    const { byRevision } = this.currentGenClassification(tx);
+    let n = 0;
+    for (const entry of byRevision.values()) {
+      if (!entry.hasFull && entry.partialEntries.length > 0) n++;
+    }
+    return n;
+  }
+
+  /** Latest revision per (device, message) with provider — the
+   * by-provider breakdown scope. */
+  private latestRevisionsForBreakdown(
+    tx: StorageTransaction,
+  ): Array<{ revisionId: string; providerId: string }> {
+    return this.all(
       tx,
-      `SELECT COALESCE(r.provider_id, '') AS provider_id,
-              COALESCE((
-                SELECT c.reason FROM pricing_attempt c
-                WHERE c.revision_id = r.revision_id
-                ORDER BY c.rowid DESC LIMIT 1), 'no_cost_row') AS reason,
-              COUNT(*) AS n
+      `SELECT r.revision_id, COALESCE(r.provider_id, '') AS provider_id
        FROM src_message_revision r
        WHERE NOT EXISTS (
          SELECT 1 FROM src_message_revision newer
          WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
-           AND newer.rowid > r.rowid)
-         AND NOT EXISTS (
-           SELECT 1 FROM msg_cost p
-           WHERE p.revision_id = r.revision_id
-             AND p.algo_version = ? AND p.norm_version = ?)
-       GROUP BY provider_id, reason
-       ORDER BY n DESC`,
-      [PRICE_GENERATION, NORM_GENERATION],
-    );
-    return rows.map((r) => ({
+           AND newer.rowid > r.rowid)`,
+      [],
+    ).map((r) => ({
+      revisionId: String(r["revision_id"]),
       providerId: String(r["provider_id"] ?? ""),
-      reason: String(r["reason"] ?? "no_cost_row"),
-      count: Number(r["n"] ?? 0),
     }));
   }
 
-  countCostRows(tx: StorageTransaction, status?: "priced" | "unknown"): number {
-    // v2: priced facts live in msg_cost, failed attempts in
+  private latestAttemptReasonByRevision(tx: StorageTransaction): Map<string, string> {
+    const rows = this.all(
+      tx,
+      "SELECT revision_id, reason FROM pricing_attempt ORDER BY rowid ASC",
+      [],
+    );
+    const map = new Map<string, string>();
+    for (const row of rows) map.set(String(row["revision_id"]), String(row["reason"]));
+    return map;
+  }
+
+  countUnpricedByProvider(tx: StorageTransaction): UnpricedByProviderRow[] {
+    // True unknowns only (precedence full > partial > attempt):
+    // latest revisions with neither a full nor a partial
+    // current-gen row, grouped by provider + latest attempt reason.
+    const { byRevision } = this.currentGenClassification(tx);
+    const reasons = this.latestAttemptReasonByRevision(tx);
+    const groups = new Map<string, { providerId: string; reason: string; count: number }>();
+    for (const rev of this.latestRevisionsForBreakdown(tx)) {
+      const entry = byRevision.get(rev.revisionId);
+      if (entry !== undefined && (entry.hasFull || entry.partialEntries.length > 0)) continue;
+      const reason = reasons.get(rev.revisionId) ?? "no_cost_row";
+      const key = `${rev.providerId}\u0000${reason}`;
+      const group = groups.get(key) ?? { providerId: rev.providerId, reason, count: 0 };
+      group.count++;
+      groups.set(key, group);
+    }
+    return [...groups.values()].sort(
+      (a, b) => b.count - a.count || a.providerId.localeCompare(b.providerId) || a.reason.localeCompare(b.reason),
+    );
+  }
+
+  countPartialByProvider(tx: StorageTransaction): PartialByProviderRow[] {
+    const { byRevision } = this.currentGenClassification(tx);
+    const reasons = this.latestAttemptReasonByRevision(tx);
+    interface GroupAcc {
+      providerId: string;
+      count: number;
+      unknown: Map<string, { kind: string; unit: string; reason: string; count: bigint }>;
+      attempts: Map<string, number>;
+    }
+    const groups = new Map<string, GroupAcc>();
+    for (const rev of this.latestRevisionsForBreakdown(tx)) {
+      const entry = byRevision.get(rev.revisionId);
+      if (entry === undefined || entry.hasFull || entry.partialEntries.length === 0) continue;
+      const group =
+        groups.get(rev.providerId) ??
+        ({ providerId: rev.providerId, count: 0, unknown: new Map(), attempts: new Map() } satisfies GroupAcc);
+      group.count++;
+      // Representative partial row: best basis, then latest priced.
+      const sorted = [...entry.partialEntries].sort(
+        (a, b) =>
+          SqliteSidecar.basisRank(a.pricingBasis) - SqliteSidecar.basisRank(b.pricingBasis) ||
+          b.pricedAt - a.pricedAt ||
+          b.rowid - a.rowid,
+      );
+      const rep = sorted[0] as (typeof sorted)[number];
+      for (const u of rep.unknownLines) {
+        const key = `${u.kind}\u0000${u.unit}\u0000${u.reason}`;
+        const cur = group.unknown.get(key) ?? { kind: u.kind, unit: u.unit, reason: u.reason, count: 0n };
+        cur.count += u.count;
+        group.unknown.set(key, cur);
+      }
+      const attemptReason = reasons.get(rev.revisionId);
+      if (attemptReason !== undefined) {
+        group.attempts.set(attemptReason, (group.attempts.get(attemptReason) ?? 0) + 1);
+      }
+      groups.set(rev.providerId, group);
+    }
+    return [...groups.values()]
+      .sort((a, b) => b.count - a.count || a.providerId.localeCompare(b.providerId))
+      .map((g) => ({
+        providerId: g.providerId,
+        count: g.count,
+        unknownTokens: [...g.unknown.values()].sort(
+          (a, b) =>
+            a.kind.localeCompare(b.kind) || a.unit.localeCompare(b.unit) || a.reason.localeCompare(b.reason),
+        ),
+        attemptReasons: [...g.attempts.entries()]
+          .map(([reason, count]) => ({ reason, count }))
+          .sort((a, b) => a.reason.localeCompare(b.reason)),
+      }));
+  }
+
+  countCostRows(tx: StorageTransaction, status?: "priced" | "partial" | "unknown"): number {
+    // Priced facts live in msg_cost, failed attempts in
     // pricing_attempt. Counts are for the CURRENT algo/norm only:
     // after an algo/policy bump, stale rows must not masquerade as
-    // priced history (sync uses this to trigger retroactive reprice).
-    const row =
-      status === "unknown"
-        ? this.one(
-            tx,
-            "SELECT COUNT(*) AS c FROM pricing_attempt WHERE algo_version = ? AND norm_version = ?",
-            [PRICE_GENERATION, NORM_GENERATION],
-          )
-        : this.one(
-            tx,
-            "SELECT COUNT(*) AS c FROM msg_cost WHERE algo_version = ? AND norm_version = ?",
-            [PRICE_GENERATION, NORM_GENERATION],
-          );
-    return Number(row?.["c"] ?? 0);
+    // priced history (sync uses countCostRows("priced") === 0 to
+    // trigger retroactive reprice — partial rows must not suppress
+    // that bootstrap, so "priced" counts FULL rows only).
+    if (status === "unknown") {
+      const row = this.one(
+        tx,
+        "SELECT COUNT(*) AS c FROM pricing_attempt WHERE algo_version = ? AND norm_version = ?",
+        [PRICE_GENERATION, NORM_GENERATION],
+      );
+      return Number(row?.["c"] ?? 0);
+    }
+    const { fullRows, partialRows } = this.currentGenClassification(tx);
+    return status === "partial" ? partialRows : fullRows;
   }
 
   saveSnapshot(tx: StorageTransaction, snapshot: CatalogSnapshot): boolean {
@@ -953,13 +1132,15 @@ export class SqliteSidecar implements SidecarStorePort {
     // (at_time > retroactive_estimate > other), except when the best
     // available quality is retroactive-only, where the latest
     // generation wins (bootstrap estimates are superseded by better
-    // estimates). Stamps travel with the fact so generations can be
-    // compared explicitly instead of silently replacing history.
-    const rows = this.all(
+    // estimates). Completeness is secondary to basis at both stages
+    // (basis-primary composite rank): full beats partial only within
+    // equal basis quality. Stamps travel with the fact so generations
+    // can be compared explicitly instead of silently replacing history.
+    const rawRows = this.all(
       tx,
       `SELECT r.revision_id, r.device_id, r.message_id, r.provider_id, r.model_id, r.time_created,
               c.rowid AS cost_rowid, c.exact_scaled_usd, c.snapshot_id, c.pricing_basis,
-              c.plan_version_id, c.algo_version, c.norm_version, c.priced_at
+              c.plan_version_id, c.algo_version, c.norm_version, c.priced_at, c.lines_json
        FROM msg_cost c JOIN src_message_revision r ON r.revision_id = c.revision_id
        WHERE 1 = 1
          -- NOTE: revoked (deleted-in-source) revisions intentionally
@@ -981,9 +1162,25 @@ export class SqliteSidecar implements SidecarStorePort {
        ORDER BY r.time_created ASC, c.priced_at ASC, c.rowid ASC`,
       [],
     );
-    type CostRow = (typeof rows)[number];
+    type CostRow = (typeof rawRows)[number] & {
+      parsedCompleteness: "full" | "partial";
+      parsedUnknownLines: readonly UnknownTokenLine[];
+    };
+    const rows: CostRow[] = rawRows.map((row) => {
+      const parsed = this.classifyCostRow(
+        row["lines_json"],
+        String(row["algo_version"] ?? ""),
+        BigInt(String(row["exact_scaled_usd"] ?? "0")),
+      );
+      return {
+        ...row,
+        parsedCompleteness: parsed.completeness,
+        parsedUnknownLines: parsed.unknownLines,
+      } as unknown as CostRow;
+    });
     const basisRank = (basis: string): number =>
       basis === "at_time" ? 0 : basis === "retroactive_estimate" ? 1 : 2;
+    const completenessRank = (row: CostRow): number => (row.parsedCompleteness === "full" ? 0 : 1);
     const byRevision = new Map<string, CostRow[]>();
     for (const row of rows) {
       const key = String(row["revision_id"]);
@@ -1016,6 +1213,7 @@ export class SqliteSidecar implements SidecarStorePort {
         const sorted = [...gen.rows].sort(
           (a, b) =>
             basisRank(String(a["pricing_basis"])) - basisRank(String(b["pricing_basis"])) ||
+            completenessRank(a) - completenessRank(b) ||
             Number(b["priced_at"] ?? 0) - Number(a["priced_at"] ?? 0) ||
             Number(b["cost_rowid"] ?? 0) - Number(a["cost_rowid"] ?? 0),
         );
@@ -1028,21 +1226,21 @@ export class SqliteSidecar implements SidecarStorePort {
         (rep) => basisRank(String(rep.row["pricing_basis"])) === bestRank,
       );
       candidates.sort((a, b) =>
-        bestRank === 1
+        completenessRank(a.row) - completenessRank(b.row) ||
+        (bestRank === 1
           ? b.firstPricedAt - a.firstPricedAt ||
             Number(b.row["priced_at"] ?? 0) - Number(a.row["priced_at"] ?? 0)
           : a.firstPricedAt - b.firstPricedAt ||
-            Number(b.row["priced_at"] ?? 0) - Number(a.row["priced_at"] ?? 0),
+            Number(b.row["priced_at"] ?? 0) - Number(a.row["priced_at"] ?? 0)),
       );
       const r = candidates[0]?.row as CostRow;
-      facts.push({
+      const baseFact = {
         revisionId: String(r["revision_id"]) as EntityId,
         deviceId: asDeviceId(String(r["device_id"])),
         messageId: String(r["message_id"]),
         ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),
         ...(r["model_id"] != null ? { modelId: String(r["model_id"]) } : {}),
         timestampMs: Number(r["time_created"]),
-        exactScaledUsd: BigInt(String(r["exact_scaled_usd"] ?? "0")),
         ...(r["snapshot_id"] != null && r["snapshot_id"] !== ""
           ? { snapshotId: String(r["snapshot_id"]) as EntityId }
           : {}),
@@ -1052,7 +1250,23 @@ export class SqliteSidecar implements SidecarStorePort {
         ...(r["plan_version_id"] != null && r["plan_version_id"] !== ""
           ? { planVersionId: String(r["plan_version_id"]) as EntityId }
           : {}),
-      });
+      };
+      const exact = BigInt(String(r["exact_scaled_usd"] ?? "0"));
+      if (r.parsedCompleteness === "partial") {
+        facts.push({
+          ...baseFact,
+          completeness: "partial",
+          knownExactScaledUsd: exact,
+          unknownLines: r.parsedUnknownLines,
+        });
+      } else {
+        facts.push({
+          ...baseFact,
+          completeness: "full",
+          exactScaledUsd: exact,
+          unknownLines: [],
+        });
+      }
     }
     return facts;
   }
@@ -1066,23 +1280,76 @@ export class SqliteSidecar implements SidecarStorePort {
     revisions: number;
     firstPricedAtMs: number;
     lastPricedAtMs: number;
+    fullRows: number;
+    partialRows: number;
+    partialRevisions: number;
   }> {
-    return this.all(
+    const rows = this.all(
       tx,
-      `SELECT algo_version, norm_version, COUNT(*) AS rows,
-              COUNT(DISTINCT revision_id) AS revisions,
-              MIN(priced_at) AS first_priced_at, MAX(priced_at) AS last_priced_at
-       FROM msg_cost GROUP BY algo_version, norm_version
-       ORDER BY algo_version, norm_version`,
+      `SELECT algo_version, norm_version, revision_id, priced_at, lines_json, exact_scaled_usd
+       FROM msg_cost ORDER BY algo_version, norm_version`,
       [],
-    ).map((r) => ({
-      algoVersion: String(r["algo_version"]),
-      normVersion: String(r["norm_version"]),
-      rows: Number(r["rows"] ?? 0),
-      revisions: Number(r["revisions"] ?? 0),
-      firstPricedAtMs: Number(r["first_priced_at"] ?? 0),
-      lastPricedAtMs: Number(r["last_priced_at"] ?? 0),
-    }));
+    );
+    interface Acc {
+      algoVersion: string;
+      normVersion: string;
+      rows: number;
+      revisions: Set<string>;
+      firstPricedAtMs: number;
+      lastPricedAtMs: number;
+      fullRows: number;
+      partialRows: number;
+      partialRevisionSet: Set<string>;
+    }
+    const groups = new Map<string, Acc>();
+    for (const row of rows) {
+      const algoVersion = String(row["algo_version"]);
+      const normVersion = String(row["norm_version"]);
+      const key = `${algoVersion}\u0000${normVersion}`;
+      const pricedAt = Number(row["priced_at"] ?? 0);
+      const acc =
+        groups.get(key) ??
+        ({
+          algoVersion,
+          normVersion,
+          rows: 0,
+          revisions: new Set<string>(),
+          firstPricedAtMs: Number.POSITIVE_INFINITY,
+          lastPricedAtMs: Number.NEGATIVE_INFINITY,
+          fullRows: 0,
+          partialRows: 0,
+          partialRevisionSet: new Set<string>(),
+        } satisfies Acc);
+      acc.rows++;
+      acc.revisions.add(String(row["revision_id"]));
+      acc.firstPricedAtMs = Math.min(acc.firstPricedAtMs, pricedAt);
+      acc.lastPricedAtMs = Math.max(acc.lastPricedAtMs, pricedAt);
+      const parsed = this.classifyCostRow(
+        row["lines_json"],
+        algoVersion,
+        BigInt(String(row["exact_scaled_usd"] ?? "0")),
+      );
+      if (parsed.completeness === "partial") {
+        acc.partialRows++;
+        acc.partialRevisionSet.add(String(row["revision_id"]));
+      } else {
+        acc.fullRows++;
+      }
+      groups.set(key, acc);
+    }
+    return [...groups.values()]
+      .sort((a, b) => a.algoVersion.localeCompare(b.algoVersion) || a.normVersion.localeCompare(b.normVersion))
+      .map((g) => ({
+        algoVersion: g.algoVersion,
+        normVersion: g.normVersion,
+        rows: g.rows,
+        revisions: g.revisions.size,
+        firstPricedAtMs: g.firstPricedAtMs === Number.POSITIVE_INFINITY ? 0 : g.firstPricedAtMs,
+        lastPricedAtMs: g.lastPricedAtMs === Number.NEGATIVE_INFINITY ? 0 : g.lastPricedAtMs,
+        fullRows: g.fullRows,
+        partialRows: g.partialRows,
+        partialRevisions: g.partialRevisionSet.size,
+      }));
   }
 
   getMetaValue(tx: StorageTransaction, key: string): string | undefined {
@@ -1558,6 +1825,59 @@ export class SqliteSidecar implements SidecarStorePort {
             }
           }
         }
+        if (table === "msg_cost" && col === "lines_json" && v !== null && v !== undefined && String(v) !== "") {
+          // Strict rows (explicit completeness, or current partial-capable
+          // generation) are parser-validated and must partition the
+          // revision's positive token counts (design §§4.1/10).
+          let rawObj: unknown;
+          try {
+            rawObj = JSON.parse(String(v));
+          } catch {
+            rawObj = undefined;
+          }
+          const strict =
+            String(row["algo_version"] ?? "") === PRICE_GENERATION ||
+            (rawObj !== null && typeof rawObj === "object" && !Array.isArray(rawObj) && "completeness" in (rawObj as Record<string, unknown>));
+          let parsedLines: ReturnType<typeof parseCostLinesJson>;
+          try {
+            parsedLines = this.classifyCostRow(
+              v,
+              String(row["algo_version"] ?? ""),
+              BigInt(String(row["exact_scaled_usd"] ?? "0")),
+            );
+          } catch (err) {
+            throw new Error(`import: msg_cost lines_json invalid: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (strict) {
+            const tokenRows = this.all(
+              tx,
+              "SELECT kind, unit, count FROM token_count WHERE revision_id = ? AND norm_version = ?",
+              [String(row["revision_id"]), String(row["norm_version"])],
+            );
+            const expected = new Map<string, bigint>();
+            for (const t of tokenRows) {
+              const c = BigInt(String(t["count"] ?? "0"));
+              if (c > 0n) expected.set(`${String(t["kind"])}\u0000${String(t["unit"])}`, c);
+            }
+            const actual = new Map<string, bigint>();
+            for (const l of parsedLines.lines) {
+              const key = `${l.kind}\u0000${l.unit}`;
+              actual.set(key, (actual.get(key) ?? 0n) + l.count);
+            }
+            for (const u of parsedLines.unknownLines) {
+              const key = `${u.kind}\u0000${u.unit}`;
+              actual.set(key, (actual.get(key) ?? 0n) + u.count);
+            }
+            const partitions =
+              expected.size === actual.size &&
+              [...expected.entries()].every(([k, c]) => actual.get(k) === c);
+            if (!partitions) {
+              throw new Error(
+                `import: msg_cost lines do not partition token_count for revision ${String(row["revision_id"])} norm ${String(row["norm_version"])}`,
+              );
+            }
+          }
+        }
         if (INTEGER_COLS.has(col) && v !== null && v !== undefined) {
           const s = String(v);
           if (!/^-?\d+$/.test(s)) {
@@ -1601,8 +1921,34 @@ export class SqliteSidecar implements SidecarStorePort {
             (r) => r,
           );
           if (existing !== undefined) {
+            const canonicalJsonText = (text: string): string | undefined => {
+              try {
+                const sortDeep = (x: unknown): unknown => {
+                  if (Array.isArray(x)) return x.map(sortDeep);
+                  if (x !== null && typeof x === "object") {
+                    const entries = Object.entries(x as Record<string, unknown>).sort(
+                      ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+                    );
+                    return Object.fromEntries(entries.map(([k, val]) => [k, sortDeep(val)]));
+                  }
+                  return x;
+                };
+                return JSON.stringify(sortDeep(JSON.parse(text) as unknown));
+              } catch {
+                return undefined;
+              }
+            };
             for (const col of cols) {
-              if (String(existing[col] ?? "") !== String(toSqlValue(row[col]) ?? "")) {
+              const existingText = String(existing[col] ?? "");
+              const incomingText = String(toSqlValue(row[col]) ?? "");
+              let differs = existingText !== incomingText;
+              if (differs && table === "msg_cost" && col === "lines_json") {
+                // Semantic compare: key order/whitespace alone is not a conflict.
+                const a = canonicalJsonText(existingText);
+                const b = canonicalJsonText(incomingText);
+                if (a !== undefined && b !== undefined) differs = a !== b;
+              }
+              if (differs) {
                 throw new Error(
                   `import: conflicting ${table} row for key ${pkCols.map((c) => `${c}=${String(row[c])}`).join(", ")}`,
                 );

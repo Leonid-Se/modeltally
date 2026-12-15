@@ -225,7 +225,7 @@ describe("BYOK golden providers (models.dev)", () => {
     assert.equal(result.exactScaledUsd, expected);
   });
 
-  test("google model without cache-write rate: cache-write usage stays unknown", () => {
+  test("google model without cache-write rate: cache-write usage is a partial unknown", () => {
     const snap = loadModelsDev();
     const withWrite = priceMessage({
       counts: counts({ input: 1000, cacheWrite: 10 }),
@@ -235,7 +235,14 @@ describe("BYOK golden providers (models.dev)", () => {
       snapshots: [snap],
       options: { reasoningUsesOutputRate: true },
     });
-    assert.equal(withWrite.status, "unknown");
+    assert.equal(withWrite.status, "partial");
+    if (withWrite.status === "partial") {
+      assert.deepEqual(
+        withWrite.unknownLines.map((u) => [u.kind, u.unit, u.count]),
+        [["cache_write", "tokens", 10n]],
+      );
+      assert.deepEqual(withWrite.lines.map((l) => l.kind), ["input"]);
+    }
     const without = priceMessage({
       counts: counts({ input: 1000, output: 100 }),
       timestampMs: FETCHED_AT + 60_000,

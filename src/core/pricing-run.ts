@@ -8,14 +8,27 @@
 import type { TokenCount } from "../domain/tokens.js";
 import { planVersionAt, type Plan } from "../domain/plans.js";
 import type { SidecarDatabase } from "../storage/port.js";
-import { PRICE_GENERATION, priceMessage, type PricingBasis } from "./pricing.js";
+import {
+  PRICE_GENERATION,
+  priceMessage,
+  serializeCostLines,
+  type PricingBasis,
+} from "./pricing.js";
 import { NORM_GENERATION } from "./token-shape-go.js";
 import { policyForProvider } from "./policy.js";
 import type { SidecarStorePort } from "./ports.js";
 import type { CatalogSnapshot } from "./catalog.js";
 
 export interface PricingRunReport {
+  /** New FULL rows inserted (partial rows are not counted here). */
   readonly priced: number;
+  /** New PARTIAL rows inserted. Disjoint from `priced`. */
+  readonly partial: number;
+  /** Retried partials already stored under the same PK (no-op). */
+  readonly partialAlreadyPresent: number;
+  /** `"kind:unit"` -> partial revisions with that unknown kind.
+   * A revision with two unknown kinds counts in both (histogram). */
+  readonly partialUnknownByKind: Readonly<Record<string, number>>;
   readonly unknown: number;
   readonly unknownByReason: Readonly<Record<string, number>>;
   readonly skippedAlreadyPriced: number;
@@ -35,6 +48,9 @@ export function runPricing(input: {
 }): PricingRunReport {
   const batchSize = input.batchSize ?? 500;
   let priced = 0;
+  let partial = 0;
+  let partialAlreadyPresent = 0;
+  const partialUnknownByKind: Record<string, number> = {};
   let unknown = 0;
   let skipped = 0;
   let plansPriced = 0;
@@ -119,6 +135,7 @@ export function runPricing(input: {
           snapshots: input.snapshots,
           options: {
             reasoningUsesOutputRate: policy.reasoningUsesOutputRate,
+            reasoningStatus: policy.reasoningStatus,
             catalogProviderId: policy.catalogProviderId,
             contextTierDefinition: policy.contextTierDefinition,
             applyTimeMultipliers: policy.peakAppliesToListUsd,
@@ -137,16 +154,43 @@ export function runPricing(input: {
             ...planFields,
             exactScaledUsd: result.exactScaledUsd,
             pricingBasis: result.pricingBasis,
-            linesJson: JSON.stringify(
-              { retroactive: result.retroactive ?? false, lines: result.lines },
-              (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v),
-            ),
+            linesJson: serializeCostLines({
+              retroactive: result.retroactive ?? false,
+              completeness: "full",
+              lines: result.lines,
+              unknownLines: [],
+            }),
           });
           if (inserted) {
             priced++;
             if (planVersion !== undefined) plansPriced++;
           } else {
             skipped++;
+          }
+        } else if (result.status === "partial") {
+          const inserted = input.store.insertCostRow(tx, {
+            revisionId: rev.revisionId,
+            normVersion: NORM_GENERATION,
+            algoVersion: PRICE_GENERATION,
+            snapshotId: result.snapshotId,
+            ...planFields,
+            exactScaledUsd: result.knownExactScaledUsd,
+            pricingBasis: result.pricingBasis,
+            linesJson: serializeCostLines({
+              retroactive: result.retroactive ?? false,
+              completeness: "partial",
+              lines: result.lines,
+              unknownLines: result.unknownLines,
+            }),
+          });
+          if (inserted) {
+            partial++;
+            for (const u of result.unknownLines) {
+              const key = `${u.kind}:${u.unit}`;
+              partialUnknownByKind[key] = (partialUnknownByKind[key] ?? 0) + 1;
+            }
+          } else {
+            partialAlreadyPresent++;
           }
         } else {
           const inserted = input.store.insertPricingAttempt(tx, {
@@ -168,5 +212,14 @@ export function runPricing(input: {
     });
     if (batch.length < batchSize) break;
   }
-  return { priced, unknown, unknownByReason, skippedAlreadyPriced: skipped, plansPriced };
+  return {
+    priced,
+    partial,
+    partialAlreadyPresent,
+    partialUnknownByKind,
+    unknown,
+    unknownByReason,
+    skippedAlreadyPriced: skipped,
+    plansPriced,
+  };
 }

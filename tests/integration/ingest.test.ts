@@ -19,6 +19,7 @@ import { runIngest } from "../../src/core/ingest.js";
 import { runPricing } from "../../src/core/pricing-run.js";
 import { snapshotInEffectAt } from "../../src/core/catalog.js";
 import { PRICE_GENERATION } from "../../src/core/pricing.js";
+import type { PricedFact } from "../../src/core/ports.js";
 import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
 import {
   createSourceDb,
@@ -29,6 +30,11 @@ import {
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
+
+/** Exact total of a full fact (undefined for partial/absent). */
+function fullExactOf(fact: PricedFact | undefined): bigint | undefined {
+  return fact !== undefined && fact.completeness === "full" ? fact.exactScaledUsd : undefined;
+}
 
 function tmpRoot(): string {
   return mkdtempSync(join(tmpdir(), "modeltally test-"));
@@ -258,7 +264,7 @@ describe("absent tokens semantics", () => {
       // The old priced fact remains displayable under its own generation.
       const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
       assert.equal(facts.length, 1);
-      assert.equal(facts[0]?.exactScaledUsd, 500n);
+      assert.equal(fullExactOf(facts[0]), 500n);
       assert.equal(facts[0]?.algoVersion, "pricegen-policy1");
     } finally {
       sidecar.database.close();
@@ -592,7 +598,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       });
       const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
       assert.equal(facts.length, 1);
-      assert.equal(facts[0]?.exactScaledUsd, 100n);
+      assert.equal(fullExactOf(facts[0]), 100n);
       assert.equal(facts[0]?.pricingBasis, "at_time");
 
       // A newer revision of the same message supersedes the old one
@@ -617,7 +623,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       );
       const facts2 = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
       assert.equal(facts2.length, 1);
-      assert.equal(facts2[0]?.exactScaledUsd, 200n);
+      assert.equal(fullExactOf(facts2[0]), 200n);
     } finally {
       sidecar.database.close();
     }
@@ -906,22 +912,22 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       });
       const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
       const byMsg = new Map(facts.map((f) => [f.messageId, f]));
-      assert.equal(byMsg.get("era-old")?.exactScaledUsd, 100n);
+      assert.equal(fullExactOf(byMsg.get("era-old")), 100n);
       assert.equal(byMsg.get("era-old")?.algoVersion, "pricing-v1");
       assert.equal(byMsg.get("era-old")?.normVersion, "go-tokens-v1");
-      assert.equal(byMsg.get("era-retro")?.exactScaledUsd, 200n);
+      assert.equal(fullExactOf(byMsg.get("era-retro")), 200n);
       assert.equal(byMsg.get("era-retro")?.algoVersion, PRICE_GENERATION);
-      assert.equal(byMsg.get("era-only-old")?.exactScaledUsd, 300n);
+      assert.equal(fullExactOf(byMsg.get("era-only-old")), 300n);
       const currentOnly = sidecar.database.transaction((tx) =>
         sidecar.store.listPricedFacts(tx, { algoVersion: PRICE_GENERATION, normVersion: NORM_GENERATION }),
       );
       const currentByMsg = new Map(currentOnly.map((f) => [f.messageId, f]));
-      assert.equal(currentByMsg.get("era-old")?.exactScaledUsd, 200n);
+      assert.equal(fullExactOf(currentByMsg.get("era-old")), 200n);
       assert.equal(currentByMsg.has("era-only-old"), false);
       const breakdown = sidecar.database.transaction((tx) => sidecar.store.generationBreakdown(tx));
       assert.deepEqual(
         breakdown.map((g) => [g.algoVersion, g.rows]),
-        [["pricegen-policy2", 2], ["pricing-v1", 3]],
+        [[PRICE_GENERATION, 2], ["pricing-v1", 3]],
       );
     } finally {
       sidecar.database.close();
@@ -1893,7 +1899,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       warning?: string;
       residual: unknown[];
     };
-    assert.match(report.warning ?? "", /no priced facts available/);
+    assert.match(report.warning ?? "", /no FULL priced facts contribute share/);
     assert.deepEqual(report.residual, []);
   });
 
@@ -2021,13 +2027,13 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       // + cache_read 3000*2e5, peak factor 20000
       const expectedPeak =
         (150_000n * 1_000_000n + 600_000n * 500_000n + 600_000n * 100_000n + 3_000n * 200_000n) * 20_000n;
-      assert.equal(peak.exactScaledUsd, expectedPeak);
+      assert.equal(fullExactOf(peak), expectedPeak);
 
       const grok = facts.find((f) => f.messageId === "msg-grok-tier");
       assert.ok(grok);
       // context 350k > 200k -> tier: input 4_000_000*300_000 + cache_read 1_000_000*50_000, factor 10000
       const expectedGrok = (4_000_000n * 300_000n + 1_000_000n * 50_000n) * 10_000n;
-      assert.equal(grok.exactScaledUsd, expectedGrok);
+      assert.equal(fullExactOf(grok), expectedGrok);
     } finally {
       sidecar.database.close();
     }

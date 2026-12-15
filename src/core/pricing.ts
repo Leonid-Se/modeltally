@@ -10,7 +10,13 @@
 
 import type { EntityId } from "../domain/identity.js";
 import type { UnknownPriceReason } from "../domain/money.js";
-import type { TokenCount, TokenKind } from "../domain/tokens.js";
+import {
+  TOKEN_KINDS,
+  TOKEN_UNITS,
+  type TokenCount,
+  type TokenKind,
+  type TokenUnit,
+} from "../domain/tokens.js";
 import {
   resolveCatalogModel,
   snapshotInEffectAt,
@@ -18,7 +24,7 @@ import {
   type CatalogSnapshot,
   type RateEntry,
 } from "./catalog.js";
-import { sourceKindForProvider } from "./policy.js";
+import { sourceKindForProvider, type PolicyStatus } from "./policy.js";
 
 /**
  * Generation stamp, NOT a schema version. Price rows are immutable
@@ -30,7 +36,13 @@ import { sourceKindForProvider } from "./policy.js";
  * or rewritten. (The storage schema itself has exactly one
  * current version — see SIDECAR_LAYOUT.)
  */
-export const PRICE_GENERATION = "pricegen-policy2";
+/**
+ * Partial-capable generation: rows of this generation may be partial
+ * (known lines priced, unknown lines listed explicitly). All earlier
+ * generations are full-only by construction. See PRICE_GENERATION
+ * history note above; this is a generation stamp, not layout.
+ */
+export const PRICE_GENERATION = "pricegen-policy2-partial1";
 
 export interface PricedLine {
   readonly kind: TokenKind;
@@ -42,18 +54,52 @@ export interface PricedLine {
   readonly factorScaled: number;
   /** rate * count * factorScaled, exact integer, no division applied. */
   readonly exactScaledUsd: bigint;
+  /** Kind whose rate was actually used; defaults to `kind` when absent
+   * (legacy rows). Differs only for reasoning priced via output. */
+  readonly rateKind?: TokenKind;
+  /** Policy status at pricing time; present only for reasoning priced
+   * via the output fallback. */
+  readonly reasoningStatus?: PolicyStatus;
+}
+
+/** One token kind (positive count) that could not be priced. */
+export interface UnknownTokenLine {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  readonly count: bigint;
+  readonly reason: UnknownPriceReason;
+  /** Reasoning only: "output" when the output-rate fallback was tried
+   * and also missing, null when policy forbids the fallback. */
+  readonly triedRateKind?: TokenKind | null;
+  /** Reasoning only: policy status at pricing time. */
+  readonly reasoningStatus?: PolicyStatus;
 }
 
 export type PriceResult =
   | {
       readonly status: "priced";
+      readonly completeness: "full";
       /** Absent only for zero-usage messages priced before any snapshot. */
       readonly snapshotId?: EntityId;
       /** True when a snapshot fetched after the message priced it. */
       readonly retroactive?: boolean;
       readonly pricingBasis: PricingBasis;
       readonly lines: readonly PricedLine[];
+      readonly unknownLines: readonly [];
       readonly exactScaledUsd: bigint;
+    }
+  | {
+      /** Some kinds priced from the pinned snapshot/model, others not.
+       * `knownExactScaledUsd` is the known-lines sum only — never a
+       * message total, never quota-bearing. */
+      readonly status: "partial";
+      readonly completeness: "partial";
+      readonly snapshotId: EntityId;
+      readonly retroactive?: boolean;
+      readonly pricingBasis: PricingBasis;
+      readonly lines: readonly PricedLine[];
+      readonly unknownLines: readonly UnknownTokenLine[];
+      readonly knownExactScaledUsd: bigint;
     }
   | {
       readonly status: "unknown";
@@ -70,6 +116,9 @@ export type PricingBasis =
 export interface PriceOptions {
   /** Reasoning tokens are priced at the output rate, per-provider policy. */
   readonly reasoningUsesOutputRate: boolean;
+  /** Provider policy status for reasoning (recorded on lines priced via
+   * the output fallback, and on unknown reasoning lines). */
+  readonly reasoningStatus?: PolicyStatus;
   /**
    * "in_effect" (default): last snapshot fetched no later than the
    * message. "latest": newest snapshot overall — a retroactive view
@@ -202,9 +251,11 @@ export function priceMessage(input: {
     const snapshot = snapshotInEffectAt(pool, input.timestampMs);
     return {
       status: "priced",
+      completeness: "full",
       snapshotId: snapshot?.id as EntityId,
       pricingBasis: "no_usage",
       lines: [],
+      unknownLines: [],
       exactScaledUsd: 0n,
     };
   }
@@ -266,14 +317,41 @@ export function priceMessage(input: {
       ? 10_000
       : timeFactorScaledAt(model, input.timestampMs);
   const lines: PricedLine[] = [];
+  const unknownByKey = new Map<string, UnknownTokenLine>();
   let total = 0n;
   for (const count of positive) {
     let rate = pickRate(model, count.kind, count.unit, contextTokens);
+    let rateKind: TokenKind = count.kind;
+    let viaOutputFallback = false;
     if (rate === undefined && count.kind === "reasoning" && input.options.reasoningUsesOutputRate) {
       rate = pickRate(model, "output", count.unit, contextTokens);
+      if (rate !== undefined) {
+        rateKind = "output";
+        viaOutputFallback = true;
+      }
     }
     if (rate === undefined) {
-      return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id };
+      // Partial pricing: record this (kind, unit) as unknown and keep
+      // pricing the remaining kinds from the same pinned model.
+      // Never borrow a rate from another snapshot/source (§8.4).
+      const key = `${count.kind}\u0000${count.unit}`;
+      const existing = unknownByKey.get(key);
+      const base: UnknownTokenLine = {
+        kind: count.kind,
+        unit: count.unit,
+        count: count.count,
+        reason: "unknown_token_semantics",
+        ...(count.kind === "reasoning"
+          ? {
+              triedRateKind: input.options.reasoningUsesOutputRate ? ("output" as const) : null,
+              ...(input.options.reasoningStatus !== undefined
+                ? { reasoningStatus: input.options.reasoningStatus }
+                : {}),
+            }
+          : {}),
+      };
+      unknownByKey.set(key, existing === undefined ? base : { ...existing, count: existing.count + count.count });
+      continue;
     }
     const exact = rate.usdMicrosPerMillionTokens * count.count * BigInt(factorScaled);
     lines.push({
@@ -284,17 +362,295 @@ export function priceMessage(input: {
       tierMinContextTokens: rate.tierMinContextTokens,
       factorScaled,
       exactScaledUsd: exact,
+      rateKind,
+      ...(viaOutputFallback && input.options.reasoningStatus !== undefined
+        ? { reasoningStatus: input.options.reasoningStatus }
+        : {}),
     });
     total += exact;
   }
+  const unknownLines = [...unknownByKey.values()];
+  if (unknownLines.length > 0 && lines.length === 0) {
+    // All kinds unknown: a zero known sum must never read as a price.
+    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id };
+  }
+  if (unknownLines.length > 0) {
+    return {
+      status: "partial",
+      completeness: "partial",
+      snapshotId: snapshot.id,
+      ...(retroactive ? { retroactive: true } : {}),
+      pricingBasis,
+      lines,
+      unknownLines,
+      knownExactScaledUsd: total,
+    };
+  }
   return {
     status: "priced",
+    completeness: "full",
     snapshotId: snapshot.id,
     ...(retroactive ? { retroactive: true } : {}),
     pricingBasis,
     lines,
+    unknownLines: [],
     exactScaledUsd: total,
   };
+}
+
+/** Canonical lines_json writer for msg_cost rows (deterministic key
+ * order; bigint fields as decimal strings). */
+export function serializeCostLines(input: {
+  readonly retroactive?: boolean;
+  readonly completeness: "full" | "partial";
+  readonly lines: readonly PricedLine[];
+  readonly unknownLines: readonly UnknownTokenLine[];
+}): string {
+  return JSON.stringify(
+    {
+      retroactive: input.retroactive ?? false,
+      completeness: input.completeness,
+      lines: input.lines,
+      unknownLines: input.unknownLines,
+    },
+    (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v),
+  );
+}
+
+export interface ParsedCostLines {
+  readonly completeness: "full" | "partial";
+  readonly lines: readonly PricedLine[];
+  readonly unknownLines: readonly UnknownTokenLine[];
+  readonly retroactive: boolean;
+}
+
+function isRecordValue(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function linesJsonError(message: string): Error {
+  return new Error(`pricing: lines_json ${message}`);
+}
+
+function parseDecimalField(value: unknown, field: string): bigint {
+  if (typeof value === "string" && /^\d+$/.test(value)) return BigInt(value);
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+  throw linesJsonError(`field ${field} must be a non-negative integer decimal`);
+}
+
+function parseIntField(value: unknown, field: string, min: number): number {
+  if (typeof value === "number" && Number.isInteger(value) && value >= min) return value;
+  throw linesJsonError(`field ${field} must be an integer >= ${min}`);
+}
+
+function parseKindField(value: unknown, field: string): TokenKind {
+  if (typeof value === "string" && (TOKEN_KINDS as readonly string[]).includes(value)) {
+    return value as TokenKind;
+  }
+  throw linesJsonError(`field ${field} is not a known token kind`);
+}
+
+function parseUnitField(value: unknown, field: string): TokenUnit {
+  if (typeof value === "string" && (TOKEN_UNITS as readonly string[]).includes(value)) {
+    return value as TokenUnit;
+  }
+  throw linesJsonError(`field ${field} is not a known token unit`);
+}
+
+function parseReasoningStatusField(value: unknown, field: string): PolicyStatus {
+  if (value === "confirmed" || value === "assumed" || value === "unconfirmed") return value;
+  throw linesJsonError(`field ${field} is not a policy status`);
+}
+
+function parsePricedLineRecord(value: unknown, index: number): PricedLine {
+  if (!isRecordValue(value)) throw linesJsonError(`lines[${index}] is not an object`);
+  const kind = parseKindField(value["kind"], `lines[${index}].kind`);
+  const unit = parseUnitField(value["unit"], `lines[${index}].unit`);
+  const count = parseDecimalField(value["count"], `lines[${index}].count`);
+  const rate = parseDecimalField(
+    value["rateUsdMicrosPerMillionTokens"],
+    `lines[${index}].rateUsdMicrosPerMillionTokens`,
+  );
+  const exact = parseDecimalField(value["exactScaledUsd"], `lines[${index}].exactScaledUsd`);
+  const tierMinContextTokens = parseIntField(
+    value["tierMinContextTokens"],
+    `lines[${index}].tierMinContextTokens`,
+    0,
+  );
+  const factorScaled = parseIntField(value["factorScaled"], `lines[${index}].factorScaled`, 1);
+  if (rate * count * BigInt(factorScaled) !== exact) {
+    throw linesJsonError(`lines[${index}] exactScaledUsd does not equal rate*count*factor`);
+  }
+  const rateKindRaw = value["rateKind"];
+  const reasoningStatusRaw = value["reasoningStatus"];
+  return {
+    kind,
+    unit,
+    count,
+    rateUsdMicrosPerMillionTokens: rate,
+    tierMinContextTokens,
+    factorScaled,
+    exactScaledUsd: exact,
+    ...(rateKindRaw !== undefined ? { rateKind: parseKindField(rateKindRaw, `lines[${index}].rateKind`) } : {}),
+    ...(reasoningStatusRaw !== undefined
+      ? { reasoningStatus: parseReasoningStatusField(reasoningStatusRaw, `lines[${index}].reasoningStatus`) }
+      : {}),
+  };
+}
+
+function parseUnknownLineRecord(value: unknown, index: number): UnknownTokenLine {
+  if (!isRecordValue(value)) throw linesJsonError(`unknownLines[${index}] is not an object`);
+  const kind = parseKindField(value["kind"], `unknownLines[${index}].kind`);
+  const unit = parseUnitField(value["unit"], `unknownLines[${index}].unit`);
+  const count = parseDecimalField(value["count"], `unknownLines[${index}].count`);
+  if (count <= 0n) throw linesJsonError(`unknownLines[${index}].count must be positive`);
+  if (value["reason"] !== "unknown_token_semantics") {
+    throw linesJsonError(`unknownLines[${index}].reason must be unknown_token_semantics`);
+  }
+  const triedRaw = value["triedRateKind"];
+  const statusRaw = value["reasoningStatus"];
+  return {
+    kind,
+    unit,
+    count,
+    reason: "unknown_token_semantics",
+    ...(triedRaw !== undefined
+      ? { triedRateKind: triedRaw === null ? null : parseKindField(triedRaw, `unknownLines[${index}].triedRateKind`) }
+      : {}),
+    ...(statusRaw !== undefined
+      ? { reasoningStatus: parseReasoningStatusField(statusRaw, `unknownLines[${index}].reasoningStatus`) }
+      : {}),
+  };
+}
+
+/**
+ * Parses msg_cost.lines_json. Strictness is keyed to the partial-capable
+ * generation (docs/research/partial-pricing.md §4.1): rows of the
+ * current PRICE_GENERATION must carry explicit completeness, and any
+ * row carrying the field is fully validated. Pre-partial legacy rows
+ * without the field are opaque full rows — their JSON is not trusted
+ * or required to parse. NULL/empty text reads as full (manual/test
+ * rows and pre-lines_json history).
+ */
+export function parseCostLinesJson(
+  text: string | null | undefined,
+  opts?: {
+    readonly algoVersion?: string;
+    readonly expectedExactScaledUsd?: bigint;
+  },
+): ParsedCostLines {
+  const isCurrent = opts?.algoVersion !== undefined && opts.algoVersion === PRICE_GENERATION;
+  const full: ParsedCostLines = { completeness: "full", lines: [], unknownLines: [], retroactive: false };
+  if (text === null || text === undefined || text === "") return full;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    if (isCurrent) throw linesJsonError(`malformed JSON for generation ${String(opts?.algoVersion)}`);
+    return full;
+  }
+  if (!isRecordValue(parsed)) {
+    if (isCurrent) throw linesJsonError(`not an object for generation ${String(opts?.algoVersion)}`);
+    return full;
+  }
+  if (!("completeness" in parsed)) {
+    if (isCurrent) throw linesJsonError(`missing completeness for generation ${String(opts?.algoVersion)}`);
+    // Legacy opaque full row: best-effort lines for audit consumers.
+    const legacyLines: PricedLine[] = [];
+    if (Array.isArray(parsed["lines"])) {
+      for (let i = 0; i < parsed["lines"].length; i++) {
+        try {
+          legacyLines.push(parsePricedLineRecord(parsed["lines"][i], i));
+        } catch {
+          // Opaque legacy payload: skip unparseable entries.
+        }
+      }
+    }
+    return {
+      completeness: "full",
+      lines: legacyLines,
+      unknownLines: [],
+      retroactive: parsed["retroactive"] === true,
+    };
+  }
+  const completeness = parsed["completeness"];
+  if (completeness !== "full" && completeness !== "partial") {
+    throw linesJsonError(`completeness must be "full" or "partial"`);
+  }
+  if (parsed["retroactive"] !== undefined && typeof parsed["retroactive"] !== "boolean") {
+    throw linesJsonError(`retroactive must be boolean`);
+  }
+  if (!Array.isArray(parsed["lines"])) throw linesJsonError(`lines must be an array`);
+  if (!Array.isArray(parsed["unknownLines"])) throw linesJsonError(`unknownLines must be an array`);
+  const lines = parsed["lines"].map((v, i) => parsePricedLineRecord(v, i));
+  const unknownLines = parsed["unknownLines"].map((v, i) => parseUnknownLineRecord(v, i));
+  if (completeness === "full" && unknownLines.length > 0) {
+    throw linesJsonError(`completeness "full" with non-empty unknownLines`);
+  }
+  if (completeness === "partial" && unknownLines.length === 0) {
+    throw linesJsonError(`completeness "partial" with empty unknownLines`);
+  }
+  if (completeness === "partial" && lines.length === 0) {
+    throw linesJsonError(`completeness "partial" with no known lines`);
+  }
+  const knownKeys = new Set(lines.map((l) => `${l.kind}\u0000${l.unit}`));
+  const unknownKeys = new Set<string>();
+  for (const u of unknownLines) {
+    const key = `${u.kind}\u0000${u.unit}`;
+    if (unknownKeys.has(key)) throw linesJsonError(`duplicate unknownLines entry ${u.kind}:${u.unit}`);
+    unknownKeys.add(key);
+    if (knownKeys.has(key)) throw linesJsonError(`kind/unit ${u.kind}:${u.unit} both known and unknown`);
+  }
+  if (opts?.expectedExactScaledUsd !== undefined) {
+    let sum = 0n;
+    for (const l of lines) sum += l.exactScaledUsd;
+    if (sum !== opts.expectedExactScaledUsd) {
+      throw linesJsonError(`known lines sum ${sum} != exact_scaled_usd ${opts.expectedExactScaledUsd}`);
+    }
+  }
+  return {
+    completeness,
+    lines,
+    unknownLines,
+    retroactive: parsed["retroactive"] === true,
+  };
+}
+
+export interface UnknownTokenSummary {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  readonly reason: UnknownPriceReason;
+  readonly count: bigint;
+  readonly facts: number;
+}
+
+/** Aggregates unknown token lines across facts, per (kind, unit, reason).
+ * Counts stay unit-segregated; `facts` counts contributing facts once
+ * per key. Deterministically sorted. */
+export function summarizeUnknownLines(
+  facts: Iterable<{ readonly unknownLines?: readonly UnknownTokenLine[] }>,
+): UnknownTokenSummary[] {
+  const byKey = new Map<
+    string,
+    { kind: TokenKind; unit: TokenUnit; reason: UnknownPriceReason; count: bigint; facts: number }
+  >();
+  for (const fact of facts) {
+    const seenInFact = new Set<string>();
+    for (const u of fact.unknownLines ?? []) {
+      const key = `${u.kind}\u0000${u.unit}\u0000${u.reason}`;
+      const cur = byKey.get(key) ?? { kind: u.kind, unit: u.unit, reason: u.reason, count: 0n, facts: 0 };
+      cur.count += u.count;
+      if (!seenInFact.has(key)) {
+        cur.facts += 1;
+        seenInFact.add(key);
+      }
+      byKey.set(key, cur);
+    }
+  }
+  return [...byKey.values()].sort(
+    (a, b) =>
+      a.kind.localeCompare(b.kind) || a.unit.localeCompare(b.unit) || a.reason.localeCompare(b.reason),
+  );
 }
 
 /**

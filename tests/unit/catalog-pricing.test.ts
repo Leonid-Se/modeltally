@@ -251,24 +251,36 @@ describe("pricing engine", () => {
     assert.equal(unknownModel.status, "unknown");
     if (unknownModel.status === "unknown") assert.equal(unknownModel.reason, "unknown_model");
 
-    // deepseek fixture has no cache-write rate: positive cache_write -> unknown
+    // deepseek fixture has no cache-write rate: positive cache_write ->
+    // PARTIAL (input known, cache_write listed unknown), never a guess.
     const unpricedKind = priceMessage({
       counts: counts({ input: 100, cacheWrite: 5 }),
       timestampMs: FETCHED_AT + 1000,
       providerId: "opencode-go", modelId: "deepseek-v4.1-flash",
       snapshots: [snap], options: { reasoningUsesOutputRate: true },
     });
-    assert.equal(unpricedKind.status, "unknown");
-    if (unpricedKind.status === "unknown") assert.equal(unpricedKind.reason, "unknown_token_semantics");
+    assert.equal(unpricedKind.status, "partial");
+    if (unpricedKind.status === "partial") {
+      assert.deepEqual(
+        unpricedKind.unknownLines.map((u) => [u.kind, u.unit, u.count, u.reason]),
+        [["cache_write", "tokens", 5n, "unknown_token_semantics"]],
+      );
+      assert.deepEqual(unpricedKind.lines.map((l) => l.kind), ["input"]);
+    }
 
-    // reasoning without the output-rate option and without its own rate -> unknown
+    // reasoning without the output-rate option and without its own rate
+    // -> reasoning is the unknown line of a partial result.
     const reasoningNoFallback = priceMessage({
       counts: counts({ input: 100, reasoning: 10 }),
       timestampMs: FETCHED_AT + 1000,
       providerId: "opencode-go", modelId: "glm-5.3",
       snapshots: [snap], options: { reasoningUsesOutputRate: false },
     });
-    assert.equal(reasoningNoFallback.status, "unknown");
+    assert.equal(reasoningNoFallback.status, "partial");
+    if (reasoningNoFallback.status === "partial") {
+      assert.equal(reasoningNoFallback.unknownLines[0]?.kind, "reasoning");
+      assert.equal(reasoningNoFallback.unknownLines[0]?.triedRateKind, null);
+    }
   });
 
   test("retroactive latest mode prices pre-snapshot history and flags it", () => {

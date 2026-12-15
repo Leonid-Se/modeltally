@@ -70,11 +70,14 @@ Live `/usage` reconciliation needs a Go API key in
 
 ## Known limitations (phase 0)
 
-- One message with an unpriceable token kind (e.g. TTL-banded
-  cache-write with no single rate) prices as fully unknown — no
-  partial pricing yet. Cache TTL split, batch flags, service tier
-  and grounding charges are not recorded in the source database;
-  interactive local messages are assumed non-batch/standard tier.
+- A message with an unpriceable token kind (e.g. TTL-banded
+  cache-write with no single rate) prices partially: known kinds
+  are priced exactly, unknown kinds are listed explicitly, and the
+  known sum never enters quota or totals as a message price (see
+  `docs/research/partial-pricing.md`). Cache TTL split, batch flags,
+  service tier and grounding charges are not recorded in the source
+  database; interactive local messages are assumed non-batch /
+  standard tier.
 - Deleted source rows are revoked only on full-audit runs
   (`sync --full-audit` / identity resync); session reverts are not
   detected. Revoked rows stay in quota facts because the provider

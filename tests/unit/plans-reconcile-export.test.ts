@@ -647,10 +647,26 @@ describe("export envelope", () => {
       payload: { token_count: [{ id: "a" }] },
       hash,
     });
-    assert.equal(envelope.schemaVersion, 2);
+    assert.equal(envelope.schemaVersion, 3);
     assert.equal(verifyExportEnvelope(envelope, hash), true);
     const tampered = { ...envelope, payload: { token_count: [{ id: "b" }] } };
     assert.equal(verifyExportEnvelope(tampered, hash), false);
+  });
+
+  test("legacy v2 envelope still verifies (full-only payloads)", () => {
+    const payload = { token_count: [{ id: "a" }] };
+    const base = {
+      schemaVersion: 2,
+      deviceId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      cursor: "42",
+      exportedAtMs: 1000,
+      payload,
+    };
+    const checksum = hash(JSON.stringify(base));
+    const envelope = { ...base, payloadChecksum: checksum };
+    assert.equal(verifyExportEnvelope(envelope as never, hash), true);
+    const wrongVersion = { ...envelope, schemaVersion: 99 };
+    assert.equal(verifyExportEnvelope(wrongVersion as never, hash), false);
   });
 
   test("dedupeById keeps first and skips existing on re-import", () => {

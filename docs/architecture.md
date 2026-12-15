@@ -75,7 +75,12 @@ committed.
    Cost rows are immutable and keyed by fact revision, norm
    version, algorithm version, snapshot and plan version.
    Anything before the first snapshot, or with unknown token
-   semantics, is "price unknown", never zero.
+   semantics, is "price unknown", never zero. A message with some
+   priceable and some unpriceable token kinds (e.g. TTL-banded
+   cache-write) prices partially under the partial-capable
+   generation: known lines are stored exactly, unknown kinds are
+   listed on the row, and the known sum never enters quota or
+   totals (see `docs/research/partial-pricing.md`).
 6. **Reconcile** — compare against provider usage (`/usage` for Go)
    at account scope, with a coverage indicator naming which
    devices' data are included. Cost and quota share are separate
