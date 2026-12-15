@@ -808,6 +808,39 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("journal record, outcome marks and shadow/advise recommendation via CLI", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "journal-sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args, "--sidecar", sidecarPath], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    const recorded = run([
+      "journal", "record", "--provider", "opencode-go", "--model", "glm-5.3",
+      "--task-class", "coding", "--reason", "quota-ok",
+    ]);
+    assert.equal(recorded["recorded"], true);
+    run(["outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3", "--task-class", "coding", "--verdict", "success"]);
+    run(["outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3", "--task-class", "coding", "--verdict", "success"]);
+    run(["outcome", "mark", "--provider", "opencode", "--model", "zen-test-sonnet", "--task-class", "coding", "--verdict", "failure"]);
+    const listed = run(["journal", "list"]) as { events: unknown[] };
+    assert.equal(listed.events.length, 1);
+    const rec = run(["recommend", "--task-class", "coding"]) as {
+      autoSignals: string;
+      groups: Array<{ modelId: string; total: number; status: string; successRatePercentScaled: string }>;
+    };
+    assert.equal(rec.autoSignals, "not_collected_yet");
+    const glm = rec.groups.find((g) => g.modelId === "glm-5.3");
+    const zen = rec.groups.find((g) => g.modelId === "zen-test-sonnet");
+    assert.equal(glm?.status, "advise");
+    assert.equal(glm?.successRatePercentScaled, "100000000");
+    assert.equal(zen?.status, "shadow");
+  });
+
   test("schema gate rejects a database without the pinned V2 columns", () => {
     const root = tmpRoot();
     const sourcePath = join(root, "broken.db");

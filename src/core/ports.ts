@@ -239,6 +239,9 @@ export interface SidecarStorePort
   /** All priced cost rows joined with revision facts, for reports/reconcile. */
   listPricedFacts(tx: StorageTransaction): PricedFact[];
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
+  listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
+  recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean;
+  listOutcomes(tx: StorageTransaction, limit: number): StoredOutcome[];
   exportTables(tx: StorageTransaction): Record<string, unknown[]>;
   /** Idempotent import of an exported payload; returns inserted counts per table. */
   importTables(
@@ -260,6 +263,26 @@ export interface PricedFact {
   /** Plan version attributed at pricing time (provenance for tier selection). */
   readonly planVersionId?: EntityId;
 }
+
+export interface OutcomeInput {
+  readonly id: EntityId;
+  readonly recordedAtMs: number;
+  readonly deviceId?: DeviceId;
+  readonly messageId?: string;
+  readonly sessionId?: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly taskClass?: string;
+  readonly verdict: "success" | "failure";
+  readonly source: "manual" | "automatic";
+  readonly signal?: string;
+  readonly reason?: string;
+}
+
+export type StoredOutcome = OutcomeInput;
+
+export type StoredDecisionEvent = DecisionEventInput;
 
 export interface DecisionEventInput {
   readonly id: EntityId;

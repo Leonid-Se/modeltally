@@ -22,6 +22,9 @@ import type {
   CostRowInput,
   PricingAttemptInput,
   DecisionEventInput,
+  OutcomeInput,
+  StoredDecisionEvent,
+  StoredOutcome,
   IngestState,
   MessageRevisionInput,
   PricedFact,
@@ -172,6 +175,16 @@ CREATE TABLE IF NOT EXISTS decision_journal (
   reaction TEXT, source TEXT NOT NULL, reason TEXT,
   device_id TEXT, message_id TEXT, session_id TEXT
 );
+CREATE TABLE IF NOT EXISTS model_outcome (
+  id TEXT PRIMARY KEY, recorded_at INTEGER NOT NULL,
+  device_id TEXT, message_id TEXT, session_id TEXT,
+  provider_id TEXT NOT NULL, model_id TEXT NOT NULL, variant TEXT, task_class TEXT,
+  verdict TEXT NOT NULL CHECK (verdict IN ('success', 'failure')),
+  source TEXT NOT NULL CHECK (source IN ('manual', 'automatic')),
+  signal TEXT NOT NULL DEFAULT 'manual_mark', reason TEXT
+);
+CREATE INDEX IF NOT EXISTS model_outcome_key_idx
+  ON model_outcome (provider_id, model_id, variant, task_class);
 `;
 
 type AnyRow = Record<string, SqlValue>;
@@ -869,7 +882,7 @@ export class SqliteSidecar implements SidecarStorePort {
       "token_count", "revision_norm", "pricing_attempt", "msg_cost",
       "residual_window", "residual_observation", "decision_journal",
       "plan_version", "peak_multiplier", "model_privacy", "go_monthly_usage",
-      "model_alias", "price_rate", "plan", "price_snapshot",
+      "model_alias", "price_rate", "plan", "price_snapshot", "model_outcome",
       "src_message_revision", "src_session", "ingest_state",
     ];
     const counts: Record<string, number> = {};
@@ -901,6 +914,77 @@ export class SqliteSidecar implements SidecarStorePort {
     return Number(res.changes) > 0;
   }
 
+  listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[] {
+    const rows = this.all(
+      tx,
+      `SELECT id, shown_at, provider_id, model_id, variant, task_class,
+              recommendation_json, reaction, source, reason, device_id, message_id, session_id
+       FROM decision_journal ORDER BY shown_at DESC, id DESC LIMIT ?`,
+      [limit],
+    );
+    return rows.map((r) => ({
+      id: String(r["id"]) as EntityId,
+      shownAtMs: Number(r["shown_at"]),
+      ...(r["device_id"] != null
+        ? { deviceId: asDeviceId(String(r["device_id"])) }
+        : {}),
+      ...(r["message_id"] != null ? { messageId: String(r["message_id"]) } : {}),
+      ...(r["session_id"] != null ? { sessionId: String(r["session_id"]) } : {}),
+      ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),
+      ...(r["model_id"] != null ? { modelId: String(r["model_id"]) } : {}),
+      ...(r["variant"] != null ? { variant: String(r["variant"]) } : {}),
+      ...(r["task_class"] != null ? { taskClass: String(r["task_class"]) } : {}),
+      recommendationJson: String(r["recommendation_json"]),
+      ...(r["reaction"] != null ? { reaction: String(r["reaction"]) } : {}),
+      source: String(r["source"]) === "automatic" ? "automatic" : "manual",
+      ...(r["reason"] != null ? { reason: String(r["reason"]) } : {}),
+    }));
+  }
+
+  recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean {
+    const res = tx.execute(
+      `INSERT OR IGNORE INTO model_outcome(
+         id, recorded_at, device_id, message_id, session_id, provider_id, model_id,
+         variant, task_class, verdict, source, signal, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        outcome.id, outcome.recordedAtMs, outcome.deviceId ?? null,
+        outcome.messageId ?? null, outcome.sessionId ?? null,
+        outcome.providerId, outcome.modelId, outcome.variant ?? null,
+        outcome.taskClass ?? null, outcome.verdict, outcome.source,
+        outcome.signal ?? "manual_mark", outcome.reason ?? null,
+      ],
+    );
+    return Number(res.changes) > 0;
+  }
+
+  listOutcomes(tx: StorageTransaction, limit: number): StoredOutcome[] {
+    const rows = this.all(
+      tx,
+      `SELECT id, recorded_at, device_id, message_id, session_id, provider_id, model_id,
+              variant, task_class, verdict, source, signal, reason
+       FROM model_outcome ORDER BY recorded_at DESC, id DESC LIMIT ?`,
+      [limit],
+    );
+    return rows.map((r) => ({
+      id: String(r["id"]) as EntityId,
+      recordedAtMs: Number(r["recorded_at"]),
+      ...(r["device_id"] != null
+        ? { deviceId: asDeviceId(String(r["device_id"])) }
+        : {}),
+      ...(r["message_id"] != null ? { messageId: String(r["message_id"]) } : {}),
+      ...(r["session_id"] != null ? { sessionId: String(r["session_id"]) } : {}),
+      providerId: String(r["provider_id"]),
+      modelId: String(r["model_id"]),
+      ...(r["variant"] != null ? { variant: String(r["variant"]) } : {}),
+      ...(r["task_class"] != null ? { taskClass: String(r["task_class"]) } : {}),
+      verdict: String(r["verdict"]) === "failure" ? "failure" : "success",
+      source: String(r["source"]) === "automatic" ? "automatic" : "manual",
+      signal: String(r["signal"] ?? "manual_mark"),
+      ...(r["reason"] != null ? { reason: String(r["reason"]) } : {}),
+    }));
+  }
+
   exportTables(tx: StorageTransaction): Record<string, unknown[]> {
     // Sanitized, self-contained export surface: raw message payloads,
     // session titles/directories and machine-local ingest state never
@@ -928,7 +1012,7 @@ export class SqliteSidecar implements SidecarStorePort {
       "price_snapshot", "price_rate", "model_alias", "go_monthly_usage",
       "peak_multiplier", "model_privacy", "plan", "plan_version", "revision_norm",
       "token_count", "msg_cost", "pricing_attempt",
-      "residual_observation", "residual_window", "decision_journal",
+      "residual_observation", "residual_window", "decision_journal", "model_outcome",
     ];
     for (const table of tables) {
       out[table] = this.all(tx, `SELECT * FROM ${table}`);
@@ -1239,6 +1323,7 @@ export class SqliteSidecar implements SidecarStorePort {
     insertAll("residual_observation", asRows("residual_observation"));
     insertAll("residual_window", asRows("residual_window"));
     insertAll("decision_journal", asRows("decision_journal"));
+    insertAll("model_outcome", asRows("model_outcome"));
     return counts;
   }
 }

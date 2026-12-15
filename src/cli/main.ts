@@ -702,6 +702,122 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === "journal" && sub === "record") {
+      const providerId = flag(args, "provider");
+      const modelId = flag(args, "model");
+      if (providerId === undefined || modelId === undefined) {
+        fail("journal record: --provider and --model are required");
+      }
+      const id = createUlid(Date.now(), randomBytes(10));
+      const variant = flag(args, "variant");
+      const taskClass = flag(args, "task-class");
+      const inserted = opened.database.transaction((tx) =>
+        opened.store.insertDecisionEvent(tx, {
+          id,
+          shownAtMs: Date.now(),
+          deviceId,
+          ...(flag(args, "message-id") !== undefined ? { messageId: flag(args, "message-id") } : {}),
+          ...(flag(args, "session-id") !== undefined ? { sessionId: flag(args, "session-id") } : {}),
+          providerId: providerId as string,
+          modelId: modelId as string,
+          ...(variant !== undefined ? { variant } : {}),
+          ...(taskClass !== undefined ? { taskClass } : {}),
+          recommendationJson: JSON.stringify({
+            providerId, modelId, variant: variant ?? null, taskClass: taskClass ?? null,
+          }),
+          ...(flag(args, "reaction") !== undefined ? { reaction: flag(args, "reaction") } : {}),
+          source: flag(args, "source") === "automatic" ? "automatic" : "manual",
+          ...(flag(args, "reason") !== undefined ? { reason: flag(args, "reason") } : {}),
+        }),
+      );
+      print({ recorded: inserted, id });
+      return;
+    }
+
+    if (command === "journal" && (sub === "list" || sub === undefined)) {
+      const limit = Number(flag(args, "limit") ?? 20);
+      const events = opened.database.transaction((tx) => opened.store.listDecisionEvents(tx, limit));
+      print({ events });
+      return;
+    }
+
+    if (command === "outcome" && sub === "mark") {
+      const providerId = flag(args, "provider");
+      const modelId = flag(args, "model");
+      const verdictRaw = flag(args, "verdict");
+      if (providerId === undefined || modelId === undefined) {
+        fail("outcome mark: --provider and --model are required");
+      }
+      if (verdictRaw !== "success" && verdictRaw !== "failure") {
+        fail("outcome mark: --verdict success|failure is required");
+      }
+      const id = createUlid(Date.now(), randomBytes(10));
+      const inserted = opened.database.transaction((tx) =>
+        opened.store.recordOutcome(tx, {
+          id,
+          recordedAtMs: Date.now(),
+          deviceId,
+          ...(flag(args, "message-id") !== undefined ? { messageId: flag(args, "message-id") } : {}),
+          ...(flag(args, "session-id") !== undefined ? { sessionId: flag(args, "session-id") } : {}),
+          providerId: providerId as string,
+          modelId: modelId as string,
+          ...(flag(args, "variant") !== undefined ? { variant: flag(args, "variant") } : {}),
+          ...(flag(args, "task-class") !== undefined ? { taskClass: flag(args, "task-class") } : {}),
+          verdict: verdictRaw,
+          source: "manual",
+          signal: "manual_mark",
+          ...(flag(args, "reason") !== undefined ? { reason: flag(args, "reason") } : {}),
+        }),
+      );
+      print({ recorded: inserted, id });
+      return;
+    }
+
+    if (command === "recommend") {
+      const taskFilter = flag(args, "task-class");
+      const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_000));
+      const groups = new Map<string, {
+        providerId: string; modelId: string; variant?: string; taskClass?: string;
+        successes: number; failures: number;
+      }>();
+      for (const o of outcomes) {
+        if (taskFilter !== undefined && o.taskClass !== taskFilter) continue;
+        const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}\u0000${o.taskClass ?? ""}`;
+        const g = groups.get(key) ?? {
+          providerId: o.providerId,
+          modelId: o.modelId,
+          ...(o.variant !== undefined ? { variant: o.variant } : {}),
+          ...(o.taskClass !== undefined ? { taskClass: o.taskClass } : {}),
+          successes: 0,
+          failures: 0,
+        };
+        if (o.verdict === "success") g.successes++;
+        else g.failures++;
+        groups.set(key, g);
+      }
+      const ranked = [...groups.values()]
+        .map((g) => {
+          const total = g.successes + g.failures;
+          return {
+            ...g,
+            total,
+            successRatePercentScaled: (BigInt(g.successes) * 100_000_000n) / BigInt(total),
+            // Learning starts at >=2 verified outcomes: below that a
+            // candidate is shadow-only; at/above it may advise.
+            status: total >= 2 ? "advise" : "shadow",
+          };
+        })
+        .sort((a, b) =>
+          b.total - a.total ||
+          (a.successRatePercentScaled < b.successRatePercentScaled ? 1 : -1),
+        );
+      print({
+        autoSignals: "not_collected_yet",
+        groups: ranked,
+      });
+      return;
+    }
+
     if (command === "backup") {
       const out = flag(args, "out");
       if (out === undefined) fail("backup: --out <path.db> is required");
@@ -764,7 +880,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|export|import|backup|delete-all)`);
+    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|export|import|backup|delete-all|journal|outcome|recommend)`);
   } finally {
     opened.database.close();
   }
