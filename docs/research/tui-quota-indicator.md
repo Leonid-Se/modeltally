@@ -877,10 +877,14 @@ beyond the pinned host `2.5.1`.
    when no source has ever answered (recommended split — it
    distinguishes "gate blind" from "plugin absent"). Alternative:
    always show, or never show unknowns.
+   **Decided 2026-12-16: the split** — `quota ?` when a source
+   answered unknown, hidden when no source has ever answered.
 4. **D4 — digits vs ring in v1.** Recommendation: digits (text
    label) in v1 on both surfaces; TUI glyph-ring and GUI
    popover-SVG-ring as Phase 2/3b options behind
    `indicatorStyle`, never ring-only.
+   **Decided 2026-12-16: digits in v1**; ring only as a later
+   option behind `indicatorStyle`, never ring-only.
 
 Implementation must not arm the new surfaces for the owner beyond
 Temp smoke until the relevant Phase-0 spike + Phase-2/3 live smoke
