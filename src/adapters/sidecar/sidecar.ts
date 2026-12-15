@@ -33,6 +33,9 @@ import type {
   SourceSessionRow,
   StoredRevision,
   UnpricedByProviderRow,
+  UserMessageFactInput,
+  UserMessageFact,
+  AssistantSignalFact,
 } from "../../core/ports.js";
 import type {
   SidecarDatabase,
@@ -193,6 +196,14 @@ CREATE INDEX IF NOT EXISTS model_outcome_key_idx
 CREATE UNIQUE INDEX IF NOT EXISTS model_outcome_message_signal_key
   ON model_outcome (COALESCE(device_id, ''), message_id, signal, verdict)
   WHERE message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS src_user_message (
+  device_id TEXT NOT NULL, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+  text_hash TEXT NOT NULL, word_count INTEGER NOT NULL, char_len INTEGER NOT NULL,
+  rework_marker INTEGER NOT NULL DEFAULT 0, stop_continuation INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, message_id)
+);
 `;
 
 type AnyRow = Record<string, SqlValue>;
@@ -917,6 +928,109 @@ export class SqliteSidecar implements SidecarStorePort {
     }));
   }
 
+  getMetaValue(tx: StorageTransaction, key: string): string | undefined {
+    const row = this.one(tx, "SELECT value FROM meta WHERE key = ?", [key]);
+    return row === undefined ? undefined : String(row["value"]);
+  }
+
+  setMetaValue(tx: StorageTransaction, key: string, value: string): void {
+    tx.execute(
+      `INSERT INTO meta(key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [key, value],
+    );
+  }
+
+  upsertUserMessage(
+    tx: StorageTransaction,
+    row: UserMessageFactInput,
+  ): boolean {
+    const res = tx.execute(
+      `INSERT INTO src_user_message(
+         device_id, message_id, session_id, seq, time_created, time_updated,
+         text_hash, word_count, char_len, rework_marker, stop_continuation,
+         created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(device_id, message_id) DO UPDATE SET
+         session_id = excluded.session_id, seq = excluded.seq,
+         time_created = excluded.time_created, time_updated = excluded.time_updated,
+         text_hash = excluded.text_hash, word_count = excluded.word_count,
+         char_len = excluded.char_len, rework_marker = excluded.rework_marker,
+         stop_continuation = excluded.stop_continuation, updated_at = excluded.updated_at`,
+      [
+        row.deviceId, row.messageId, row.sessionId, row.seq,
+        row.timeCreatedMs, row.timeUpdatedMs, row.textHash, row.wordCount,
+        row.charLen, row.reworkMarker ? 1 : 0, row.stopContinuation ? 1 : 0,
+        Date.now(), Date.now(),
+      ],
+    );
+    return Number(res.changes) > 0;
+  }
+
+  listUserMessages(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+  ): UserMessageFact[] {
+    const rows = this.all(
+      tx,
+      `SELECT u.message_id, u.session_id, u.seq, u.time_created, u.time_updated,
+              u.text_hash, u.word_count, u.char_len, u.rework_marker, u.stop_continuation,
+              CASE WHEN s.fork_session_id IS NOT NULL AND u.time_created < s.time_created
+                   THEN 1 ELSE 0 END AS pre_fork
+       FROM src_user_message u
+       LEFT JOIN src_session s ON s.device_id = u.device_id AND s.id = u.session_id
+       WHERE u.device_id = ?
+       ORDER BY u.session_id ASC, u.seq ASC, u.time_created ASC, u.message_id ASC`,
+      [deviceId],
+    );
+    return rows.map((r) => ({
+      deviceId,
+      messageId: String(r["message_id"]),
+      sessionId: String(r["session_id"]),
+      seq: Number(r["seq"]),
+      timeCreatedMs: Number(r["time_created"]),
+      timeUpdatedMs: Number(r["time_updated"]),
+      textHash: String(r["text_hash"]),
+      wordCount: Number(r["word_count"]),
+      charLen: Number(r["char_len"]),
+      reworkMarker: Number(r["rework_marker"]) !== 0,
+      stopContinuation: Number(r["stop_continuation"]) !== 0,
+      preForkCopy: Number(r["pre_fork"]) !== 0,
+    }));
+  }
+
+  listAssistantMessagesForSignals(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+  ): AssistantSignalFact[] {
+    const rows = this.all(
+      tx,
+      `SELECT r.message_id, r.session_id, r.seq, r.time_created, r.provider_id, r.model_id, r.variant,
+              CASE WHEN s.fork_session_id IS NOT NULL AND r.time_created < s.time_created
+                   THEN 1 ELSE 0 END AS pre_fork
+       FROM (
+         SELECT r.*, ROW_NUMBER() OVER (
+           PARTITION BY r.device_id, r.message_id ORDER BY r.rowid DESC) AS rn
+         FROM src_message_revision r
+         WHERE r.device_id = ? AND r.source_type IN ('assistant', 'compaction')
+       ) r
+       LEFT JOIN src_session s ON s.device_id = ? AND s.id = r.session_id
+       WHERE r.rn = 1
+       ORDER BY r.session_id ASC, r.seq ASC, r.time_created ASC, r.message_id ASC`,
+      [deviceId, deviceId],
+    );
+    return rows.map((r) => ({
+      messageId: String(r["message_id"]),
+      sessionId: String(r["session_id"]),
+      seq: Number(r["seq"]),
+      timeCreatedMs: Number(r["time_created"]),
+      ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),
+      ...(r["model_id"] != null ? { modelId: String(r["model_id"]) } : {}),
+      ...(r["variant"] != null ? { variant: String(r["variant"]) } : {}),
+      preForkCopy: Number(r["pre_fork"]) !== 0,
+    }));
+  }
+
   listTokenCountsByRevision(
     tx: StorageTransaction,
     revisionIds: readonly string[],
@@ -975,7 +1089,7 @@ export class SqliteSidecar implements SidecarStorePort {
 
   deleteAllData(tx: StorageTransaction): Record<string, number> {
     const order = [
-      "token_count", "revision_norm", "pricing_attempt", "msg_cost",
+      "src_user_message", "token_count", "revision_norm", "pricing_attempt", "msg_cost",
       "residual_window", "residual_observation", "decision_journal",
       "plan_version", "peak_multiplier", "model_privacy", "go_monthly_usage",
       "model_alias", "price_rate", "plan", "price_snapshot", "model_outcome",

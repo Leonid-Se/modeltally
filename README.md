@@ -15,7 +15,7 @@ append-only ingest, catalog snapshots (Go/Zen/models.dev), pricing,
 reconcile, plan windows/residual, entitlement eras (free period vs
 paid subscription comparison via `compare`), versioned export
 envelope and a CLI
-(`doctor|ingest|catalog|price|plan|reconcile|report|compare|sync|export|import|backup|delete-all|journal|outcome|recommend`).
+(`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
 Live `/usage` reconciliation needs a Go API key in
 `MODELTTALLY_GO_API_KEY`. No plugin or UI yet.
 
@@ -80,6 +80,10 @@ Live `/usage` reconciliation needs a Go API key in
 - Custom provider endpoints whose ID differs from the catalog key
   price as unknown until an explicit alias is configured
   (`providerAliases` in the config file).
+- Automatic signals are failure-only in v1 (repeat request,
+  rework marker, majority tool errors; auto_steps deferred pending
+  calibration) and carry no task class yet; they can block
+  `advise` but never enable it.
 - Entitlement eras (free period vs paid): record episodes with
   `plan set --kind free_period --effective-from/--effective-to ...`;
   the pricing-time stamp wins, and reports resolve still-

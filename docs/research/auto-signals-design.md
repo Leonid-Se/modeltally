@@ -1,8 +1,16 @@
-# Auto-signals ingestion — design proposal v1 (pending Savant gate)
+# Auto-signals ingestion — design v1 (Savant: APPROVE WITH CHANGES, implemented)
 
-Status: PROPOSAL. Not implemented. Gate: Savant stage review must
-approve the signal definitions before code. Luna/Beam integrity
-blockers from the 963fa0e audit are fixed in 71ed8aa.
+Status: IMPLEMENTED as v1 with the gate changes: HMAC-SHA256 with a
+device-local secret instead of bare sha256; shingles dropped;
+tool-part stats aggregated in memory at compute time (no
+revision-keyed stats table); repeat requires >=5 words or >=30
+chars and a non-negative gap; rework markers narrowed;
+tool-error requires errors>=2 and errors>completed; auto_steps
+computed for calibration but NOT emitted in v1; automatic rows
+carry the event time as recorded_at; manual supersede applies
+before the recommend sample cap; per-group source counters and
+`--manual-only` added. `signals compute` CLI + sync integration
+(`--no-signals` to skip).
 
 ## Goal and non-goals
 

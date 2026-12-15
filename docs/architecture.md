@@ -86,6 +86,12 @@ fixtures for golden tests are committed.
    and the reason; outcomes come from automatic signals plus an
    optional manual mark. Learning starts at 2 verified outcomes
    per key (shadow/advise only), recency decay, capped sample.
+   Automatic signals v1 are negative-evidence only (repeat
+   request, rework marker, majority tool errors; steps deferred
+   pending calibration) computed from HMAC-only user-message
+   features and final-state tool parts — raw user text never
+   enters the sidecar, and a manual mark supersedes automatic
+   outcomes for the same message.
 
 Exports are versioned envelopes (schema version, device id,
 cursor, timestamp, checksum) with idempotent import and

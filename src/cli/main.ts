@@ -50,6 +50,12 @@ import {
   verifyExportEnvelope,
   type ExportEnvelope,
 } from "../core/export.js";
+import {
+  computeAutoSignals,
+  hmacUserText,
+  userTextFeatures,
+} from "../core/signals.js";
+import type { SourceMessageRow } from "../core/ports.js";
 
 interface Args {
   readonly positionals: string[];
@@ -173,6 +179,139 @@ function openCli(args: Args): {
   };
 }
 
+const SIGNAL_SECRET_META_KEY = "signal_hmac_secret";
+const SIGNAL_COMPUTED_META_KEY = "auto_signals_computed_at";
+const USER_CURSOR_META_KEY = "user_cursor_rowid";
+
+/**
+ * Ingest user-message signal features (HMAC hash + length/marker
+ * flags only — raw user text never enters the sidecar). Forward
+ * rowid cursor plus a 300-row tail recheck for prompt edits.
+ */
+function ingestUserMessages(
+  opened: OpenedSidecar,
+  sourceDbPath: string,
+  deviceId: DeviceId,
+): { ingested: number } {
+  const secret = opened.database.transaction((tx) => {
+    const existing = opened.store.getMetaValue(tx, SIGNAL_SECRET_META_KEY);
+    if (existing !== undefined) return existing;
+    const created = randomBytes(32).toString("hex");
+    opened.store.setMetaValue(tx, SIGNAL_SECRET_META_KEY, created);
+    return created;
+  });
+  const reader = new OpencodeDbReader(sourceDbPath);
+  let ingested = 0;
+  reader.withSnapshot((snap) => {
+    const cursor = Number(
+      opened.database.transaction(
+        (tx) => opened.store.getMetaValue(tx, USER_CURSOR_META_KEY) ?? "0",
+      ),
+    ) || 0;
+    const rows: SourceMessageRow[] = [];
+    let after = cursor;
+    for (;;) {
+      const batch = snap.readUserMessages(after, 500);
+      if (batch.length === 0) break;
+      rows.push(...batch);
+      after = batch[batch.length - 1]?.rowid ?? after;
+      if (batch.length < 500) break;
+    }
+    const tail = snap.readLastUserMessages(300);
+    const byId = new Map<string, SourceMessageRow>();
+    for (const r of [...rows, ...tail]) byId.set(r.id, r);
+    opened.database.transaction((tx) => {
+      for (const r of byId.values()) {
+        let text = "";
+        try {
+          const data = JSON.parse(r.dataJson) as { text?: unknown };
+          if (typeof data.text === "string") text = data.text;
+        } catch {
+          continue;
+        }
+        if (text === "") continue;
+        const f = userTextFeatures(text);
+        opened.store.upsertUserMessage(tx, {
+          deviceId,
+          messageId: r.id,
+          sessionId: r.sessionId,
+          seq: r.seq,
+          timeCreatedMs: r.timeCreatedMs,
+          timeUpdatedMs: r.timeUpdatedMs,
+          textHash: hmacUserText(secret, f.normalized),
+          wordCount: f.wordCount,
+          charLen: f.charLen,
+          reworkMarker: f.reworkMarker,
+          stopContinuation: f.stopContinuation,
+        });
+        ingested++;
+      }
+      opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
+    });
+  });
+  return { ingested };
+}
+
+function runSignalsCompute(
+  opened: OpenedSidecar,
+  sourceDbPath: string,
+  deviceId: DeviceId,
+): {
+  userMessages: number;
+  drafts: number;
+  inserted: number;
+  bySignal: Record<string, number>;
+  turnsScanned: number;
+} {
+  const { ingested } = ingestUserMessages(opened, sourceDbPath, deviceId);
+  const reader = new OpencodeDbReader(sourceDbPath);
+  const toolStats = reader.withSnapshot((snap) => snap.readToolPartStats());
+  const statsMap = new Map(
+    toolStats.map((s) => [s.messageId, { completed: s.completed, errors: s.errors }]),
+  );
+  const data = opened.database.transaction((tx) => ({
+    users: opened.store.listUserMessages(tx, deviceId),
+    assistants: opened.store.listAssistantMessagesForSignals(tx, deviceId),
+  }));
+  const { drafts, turnStepTotals } = computeAutoSignals({
+    deviceId,
+    userMessages: data.users,
+    assistantMessages: data.assistants,
+    toolStatsByMessage: statsMap,
+  });
+  let inserted = 0;
+  const bySignal: Record<string, number> = {};
+  opened.database.transaction((tx) => {
+    for (const d of drafts) {
+      const ok = opened.store.recordOutcome(tx, {
+        id: createUlid(Date.now(), randomBytes(10)),
+        recordedAtMs: d.eventAtMs,
+        deviceId,
+        messageId: d.messageId,
+        sessionId: d.sessionId,
+        providerId: d.providerId,
+        modelId: d.modelId,
+        ...(d.variant !== undefined ? { variant: d.variant } : {}),
+        verdict: d.verdict,
+        source: "automatic",
+        signal: d.signal,
+      });
+      if (ok) {
+        inserted++;
+        bySignal[d.signal] = (bySignal[d.signal] ?? 0) + 1;
+      }
+    }
+    opened.store.setMetaValue(tx, SIGNAL_COMPUTED_META_KEY, String(Date.now()));
+  });
+  return {
+    userMessages: ingested,
+    drafts: drafts.length,
+    inserted,
+    bySignal,
+    turnsScanned: turnStepTotals.length,
+  };
+}
+
 function mondayAnchorMs(atMs: number): number {
   const d = new Date(atMs);
   const day = d.getUTCDay();
@@ -199,7 +338,8 @@ Commands:
   journal record --provider P --model M [--variant V] [--task-class C] [--reaction R] [--reason X] [--message-id ID] [--session-id ID]
   journal list [--limit N]
   outcome mark --provider P --model M --verdict success|failure [--variant V] [--task-class C] [--reason X]
-  recommend [--task-class C]
+  recommend [--task-class C] [--manual-only]
+  signals compute        (automatic outcome signals from user/tool events)
   export --out F | import --file F
   backup --out F.db
   delete-all --confirm
@@ -554,6 +694,17 @@ async function main(): Promise<void> {
         snapshots: snapshotsAll, plans: plansAll,
         retroactive: pricedBefore === 0,
       });
+      progress("signals");
+      if (hasFlag(args, "no-signals")) {
+        progress("signals skipped (--no-signals)");
+      } else if (sourceDbPath !== undefined) {
+        try {
+          const report = runSignalsCompute(opened, sourceDbPath, deviceId);
+          progress(`signals computed (inserted ${report.inserted})`);
+        } catch (err) {
+          progress(`signals compute failed (continuing): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       }
       progress("reconcile");
       // Fall through into the reconcile block below.
@@ -873,6 +1024,13 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === "signals" && sub === "compute") {
+      if (sourceDbPath === undefined) fail("signals compute: source database not found (see doctor)");
+      const report = runSignalsCompute(opened, sourceDbPath as string, deviceId);
+      print({ signals: report });
+      return;
+    }
+
     if (command === "journal" && sub === "record") {
       const providerId = flag(args, "provider")?.trim();
       const modelId = flag(args, "model")?.trim();
@@ -959,8 +1117,26 @@ async function main(): Promise<void> {
         seenMsgSignal.add(k);
         return true;
       });
-      const byKey = new Map<string, typeof outcomes>();
+      // A manual mark supersedes automatic evidence for the same
+      // message, applied BEFORE the per-group sample cap below so
+      // automatic failures cannot evict older manual successes.
+      const manualKeys = new Set<string>();
       for (const o of effectiveOutcomes) {
+        if (o.signal === "manual_mark" && o.messageId !== undefined) {
+          manualKeys.add(`${o.deviceId ?? ""}\u0000${o.messageId}`);
+        }
+      }
+      let countedOutcomes = effectiveOutcomes.filter(
+        (o) =>
+          o.source !== "automatic" ||
+          o.messageId === undefined ||
+          !manualKeys.has(`${o.deviceId ?? ""}\u0000${o.messageId}`),
+      );
+      if (hasFlag(args, "manual-only")) {
+        countedOutcomes = countedOutcomes.filter((o) => o.source === "manual");
+      }
+      const byKey = new Map<string, typeof outcomes>();
+      for (const o of countedOutcomes) {
         if (taskFilter !== undefined && o.taskClass !== taskFilter) continue;
         const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}\u0000${o.taskClass ?? ""}`;
         const list = byKey.get(key) ?? [];
@@ -977,7 +1153,11 @@ async function main(): Promise<void> {
         let successes = 0;
         let effSuccess = 0n;
         let effTotal = 0n;
+        let manualCount = 0;
+        let automaticCount = 0;
         for (const o of capped) {
+          if (o.source === "automatic") automaticCount++;
+          else manualCount++;
           const ageMs = Math.max(0, nowMs - o.recordedAtMs);
           const weightScaled = BigInt(Math.round(Math.pow(0.5, ageMs / HALF_LIFE_MS) * 1000));
           effTotal += weightScaled;
@@ -1008,6 +1188,10 @@ async function main(): Promise<void> {
             successes >= 2 && effTotal > 0n && effSuccess * 2n >= effTotal
               ? "advise"
               : "shadow",
+          sources: { manual: manualCount, automatic: automaticCount },
+          ...(successes === 0 && automaticCount > 0
+            ? { noPositiveEvidence: true }
+            : {}),
         };
       }).sort((a, b) =>
         b.total - a.total ||
@@ -1018,8 +1202,12 @@ async function main(): Promise<void> {
             : a.providerId.localeCompare(b.providerId) ||
               a.modelId.localeCompare(b.modelId)),
       );
+      const signalsComputedAt = opened.database.transaction((tx) =>
+        opened.store.getMetaValue(tx, SIGNAL_COMPUTED_META_KEY),
+      );
       print({
-        autoSignals: "not_collected_yet",
+        autoSignals:
+          signalsComputedAt !== undefined ? "collected" : "not_collected_yet",
         outcomesTruncated,
         groups: ranked,
       });
@@ -1088,7 +1276,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|compare|export|import|backup|delete-all|journal|outcome|recommend)`);
+    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|compare|signals|export|import|backup|delete-all|journal|outcome|recommend)`);
   } finally {
     opened.database.close();
   }

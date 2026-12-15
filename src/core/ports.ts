@@ -64,6 +64,19 @@ export interface SourceSnapshotReader {
   readUsageKeys(): ReadonlyArray<{ readonly messageId: string; readonly srcRowid: number }>;
   readSession(id: string): SourceSessionRow | undefined;
   maxRowid(): number;
+  /** User-typed rows after a rowid cursor (auto-signals source facts). */
+  readUserMessages(afterRowid: number, limit: number): SourceMessageRow[];
+  /** Last `limit` user rows in rowid order (tail recheck for edits). */
+  readLastUserMessages(limit: number): SourceMessageRow[];
+  /**
+   * Final-state tool-call counts per assistant message from
+   * session_part: running parts excluded, completed/error counted.
+   */
+  readToolPartStats(): ReadonlyArray<{
+    readonly messageId: string;
+    readonly completed: number;
+    readonly errors: number;
+  }>;
 }
 
 export interface SourceReaderPort {
@@ -243,6 +256,17 @@ export interface SidecarStorePort
   ): Set<string>;
   /** All priced cost rows joined with revision facts, for reports/reconcile. */
   listPricedFacts(tx: StorageTransaction): PricedFact[];
+  /** Generic meta key/value (device-local secrets and cursors live here). */
+  getMetaValue(tx: StorageTransaction, key: string): string | undefined;
+  setMetaValue(tx: StorageTransaction, key: string, value: string): void;
+  /** Upsert the latest signal features for one user message. */
+  upsertUserMessage(tx: StorageTransaction, row: UserMessageFactInput): boolean;
+  listUserMessages(tx: StorageTransaction, deviceId: DeviceId): UserMessageFact[];
+  /** Latest assistant/compaction revision per message, for signal attribution. */
+  listAssistantMessagesForSignals(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+  ): AssistantSignalFact[];
   /**
    * Canonical token counts for the given revisions (current norm
    * version). Caller passes revision ids from listPricedFacts, so
@@ -281,6 +305,38 @@ export interface PricedFact {
   readonly pricingBasis: string;
   /** Plan version attributed at pricing time (provenance for tier selection). */
   readonly planVersionId?: EntityId;
+}
+
+/** Signal features of one user message (no raw text is ever stored). */
+export interface UserMessageFactInput {
+  readonly deviceId: DeviceId;
+  readonly messageId: string;
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly timeCreatedMs: number;
+  readonly timeUpdatedMs: number;
+  /** HMAC-SHA256 (device secret) of the normalized text, hex. */
+  readonly textHash: string;
+  readonly wordCount: number;
+  readonly charLen: number;
+  readonly reworkMarker: boolean;
+  readonly stopContinuation: boolean;
+}
+
+export interface UserMessageFact extends UserMessageFactInput {
+  /** Inside a forked session before its creation: a copied-history row. */
+  readonly preForkCopy: boolean;
+}
+
+export interface AssistantSignalFact {
+  readonly messageId: string;
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly timeCreatedMs: number;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly variant?: string;
+  readonly preForkCopy: boolean;
 }
 
 export interface OutcomeInput {

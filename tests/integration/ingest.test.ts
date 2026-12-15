@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1319,6 +1320,89 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     } finally {
       sidecar.database.close();
     }
+  });
+
+  test("signals compute: repeat + tool-error outcomes, manual supersede, idempotent recompute", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    const t0 = FETCHED_AT + 100_000;
+    const text = "please refactor the billing module and add tests for it";
+    insertSession(db, "sess-sig", FETCHED_AT);
+    insertRawMessage(db, {
+      id: "u1", sessionId: "sess-sig", type: "user", timeMs: t0,
+      data: JSON.stringify({ text, time: { created: t0 } }),
+    });
+    insertMessage(db, {
+      id: "a1", sessionId: "sess-sig", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: t0 + 60_000, tokens: { input: 1000 },
+    });
+    insertRawMessage(db, {
+      id: "u2", sessionId: "sess-sig", type: "user", timeMs: t0 + 600_000,
+      data: JSON.stringify({ text, time: { created: t0 + 600_000 } }),
+    });
+    insertMessage(db, {
+      id: "a2", sessionId: "sess-sig", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: t0 + 660_000, tokens: { input: 1000 },
+    });
+    const insertPart = db.prepare(
+      "INSERT INTO session_part(message_id, session_id, ordinal, type, data) VALUES (?, 'sess-sig', ?, 'tool', ?)",
+    );
+    insertPart.run("a2", 0, JSON.stringify({ state: { status: "error", error: "boom", input: {} } }));
+    insertPart.run("a2", 1, JSON.stringify({ state: { status: "error", error: "boom", input: {} } }));
+    insertPart.run("a2", 2, JSON.stringify({ state: { status: "completed", content: [{ type: "text", text: "ok" }], input: {} } }));
+    db.close();
+    const sidecarPath = join(root, "sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
+    const first = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      signals: { inserted: number; bySignal: Record<string, number>; userMessages: number };
+    };
+    assert.equal(first.signals.userMessages, 2);
+    assert.equal(first.signals.inserted, 2);
+    assert.equal(first.signals.bySignal["auto_repeat_request"], 1);
+    assert.equal(first.signals.bySignal["auto_tool_error"], 1);
+    const second = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      signals: { inserted: number };
+    };
+    assert.equal(second.signals.inserted, 0);
+    // Privacy: stored hash must not be the bare sha256 of the text.
+    const raw = new DatabaseSync(sidecarPath, { readOnly: true });
+    const hashes = raw.prepare("SELECT text_hash FROM src_user_message").all() as Array<{ text_hash: string }>;
+    raw.close();
+    const bare = createHash("sha256").update(text).digest("hex");
+    assert.equal(hashes.length, 2);
+    assert.ok(hashes.every((h) => h.text_hash !== bare));
+    assert.ok(hashes.every((h) => /^[0-9a-f]{64}$/.test(h.text_hash)));
+    // Manual success on a2 supersedes its automatic tool-error failure.
+    run([
+      "outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3",
+      "--verdict", "success", "--message-id", "a2", "--sidecar", sidecarPath,
+    ]);
+    const rec = run(["recommend", "--sidecar", sidecarPath]) as {
+      autoSignals: string;
+      groups: Array<{
+        successes: number; failures: number; status: string;
+        sources: { manual: number; automatic: number };
+      }>;
+    };
+    assert.equal(rec.autoSignals, "collected");
+    assert.equal(rec.groups.length, 1);
+    assert.equal(rec.groups[0]?.successes, 1);
+    assert.equal(rec.groups[0]?.failures, 1);
+    assert.deepEqual(rec.groups[0]?.sources, { manual: 1, automatic: 1 });
+    const manualOnly = run(["recommend", "--manual-only", "--sidecar", sidecarPath]) as {
+      groups: Array<{ failures: number; sources: { manual: number; automatic: number } }>;
+    };
+    assert.equal(manualOnly.groups[0]?.failures, 0);
+    assert.deepEqual(manualOnly.groups[0]?.sources, { manual: 1, automatic: 0 });
   });
 
   test("schema gate rejects a database without the pinned V2 columns", () => {

@@ -243,6 +243,61 @@ class SnapshotReader implements SourceSnapshotReader {
       .get() as { m: number };
     return row.m;
   }
+
+  readUserMessages(afterRowid: number, limit: number): SourceMessageRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
+         FROM session_message
+         WHERE rowid > ? AND type = 'user'
+         ORDER BY rowid ASC LIMIT ?`,
+      )
+      .all(afterRowid, limit) as unknown as MessageDbRow[];
+    return rows.map(mapMessage);
+  }
+
+  readLastUserMessages(limit: number): SourceMessageRow[] {
+    if (limit <= 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
+         FROM (SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
+               FROM session_message
+               WHERE type = 'user'
+               ORDER BY rowid DESC LIMIT ?)
+         ORDER BY rowid ASC`,
+      )
+      .all(limit) as unknown as MessageDbRow[];
+    return rows.map(mapMessage);
+  }
+
+  readToolPartStats(): ReadonlyArray<{
+    messageId: string;
+    completed: number;
+    errors: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT message_id,
+                json_extract(data, '$.state.status') AS st,
+                COUNT(*) AS c
+         FROM session_part
+         WHERE type = 'tool'
+           AND json_extract(data, '$.state.status') IN ('completed', 'error')
+         GROUP BY message_id, st`,
+      )
+      .all() as unknown as Array<{ message_id: string; st: string; c: number }>;
+    const byMessage = new Map<string, { messageId: string; completed: number; errors: number }>();
+    for (const r of rows) {
+      const cur = byMessage.get(r.message_id) ?? {
+        messageId: r.message_id, completed: 0, errors: 0,
+      };
+      if (r.st === "completed") cur.completed += Number(r.c);
+      else if (r.st === "error") cur.errors += Number(r.c);
+      byMessage.set(r.message_id, cur);
+    }
+    return [...byMessage.values()];
+  }
 }
 
 function mapMessage(row: MessageDbRow): SourceMessageRow {

@@ -12,3 +12,4 @@ export * from "./core/ingest.js";
 export * from "./core/reconcile.js";
 export * from "./core/plan.js";
 export * from "./core/export.js";
+export * from "./core/signals.js";
