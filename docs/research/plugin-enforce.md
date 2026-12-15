@@ -475,6 +475,23 @@ the implementation commit message:
    reliably user-visible, activation documentation must say warn
    is model-visible only, and the owner re-confirms mode choice
    with that limitation known (§8 wording reflects this).
+
+   Probe results (2026-12-16, host 2.5.1): CLI `run` transcript
+   shows no entry text. Desktop TUI shows a one-time collapsed
+   «Инструкции обновлены api/modeltally-quota» announcement when
+   the entry is created (model switch/first call) — key only, no
+   warning text, nothing to expand, absent afterwards. The
+   synthetic fallback was then probed and implemented: on a warn
+   state transition the plugin admits one synthetic notice with
+   the full warning text (`delivery:"queue"`, `resume:false`),
+   deduplicated per distinct warning state per session and
+   re-armed on recovery. The notice is stored as a synthetic
+   session message (desktop transcripts render synthetic
+   messages; CLI print mode does not show it) and wakes one extra
+   model step in the same execution — the dedup key prevents a
+   notice loop (probed: exactly one synthetic, two hook
+   evaluations, then idle). `observe`/`off` never send notices;
+   block mode relies on its thrown error, not a notice.
 2. **Block error presentation** in TUI (CLI-proven in spike).
 3. **Coverage**: tool-driven continuations still pass the context
    hook; a child/subagent session is gated identically; switching
