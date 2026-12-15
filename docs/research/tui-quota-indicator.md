@@ -718,7 +718,7 @@ validator pins (malformed, `v:2`, missing thresholds ⇒
 `undefined`). Invariant test extension: no `@opencode/plugin`
 import under `src/core` (existing guard) covers the new file.
 
-### Phase 2 — First surface adapter (whichever of S-TUI-1/S-GUI-1 passes first; expected TUI)
+### Phase 2 — First surface adapter (whichever of S-TUI-1/S-GUI-1 passes first; owner decision D1 puts the desktop GUI pill first)
 
 - Extract shared pure options validator (§5d) — behaviour-
   preserving; existing option pins green.
@@ -861,12 +861,17 @@ beyond the pinned host `2.5.1`.
    vs desktop GUI pill (the screenshot surface; bundle build is
    the cost, S-GUI-1 decides feasibility). Both are planned
    (§6 Phases 2–3); this orders them.
+   **Decided 2026-12-16: desktop GUI pill first** (the owner's
+   daily surface), Phase-0 spikes still run for both; the plan
+   order in §6 Phase 2/3 is inverted accordingly (GUI adapter
+   first, TUI slot second), each still gated by its own spike.
 2. **D2 — publishing while `mode: "off"` (or inert).** Publish an
    explicit off/inert state (indicator shows a labelled off/
    unknown face; honest "plugin present but disarmed") vs register
    no RPC (UI falls back per §5b or hides). Recommendation:
    publish — it keeps one code path and makes drift diagnosable
    from the indicator itself.
+   **Decided 2026-12-16: publish the explicit off/inert state.**
 3. **D3 — unknown presentation.** Show a `quota ?` face whenever
    a source answered *unknown/blind/stale-dead*; hide entirely
    when no source has ever answered (recommended split — it
