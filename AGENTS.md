@@ -26,9 +26,13 @@
 
 - Источник `opencode.db` — только read-only. ModelTally пишет
   только свою sidecar.
-- Рабочая база пользователя — стандартная папка
-  `~/.local/share/modeltally/modeltally.db` (не проектный
-  `.data/`, не Temp). Всегда явные `--sidecar`/`--db` в командах.
+- Боевая папка пользователя — XDG-зеркало на всех ОС, как у
+  самого OpenCode (утверждено владельцем): data
+  `~/.local/share/modeltally/` (или `$XDG_DATA_HOME/modeltally/`),
+  config `~/.config/modeltally/`, cache `~/.cache/modeltally/`,
+  state `~/.local/state/modeltally/`. Файл базы:
+  `modeltally.db` в data-каталоге. Всегда явные
+  `--sidecar`/`--db` в командах.
 - Временные БД и копии под проверки — только в
   `Temp/opencode/`; проверки и миграции — только на копиях.
 - Служебные файлы проекта — в `.local/` (`ops-ready/` —
