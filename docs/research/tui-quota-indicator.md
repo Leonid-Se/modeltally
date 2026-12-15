@@ -263,11 +263,17 @@ owner-visible render half still pending):
    at the package) loaded the plugin, and
    `client.plugin.gui({id: "<packageID>"})` returned the bundle
    (revision hash, code length matches the built file).
-   A **GUI-only package (no server entry) is not activatable**:
-   `plugin.gui` answered `PluginNotFoundError` until a minimal
-   server stub with the same `Plugin.define` id was added —
-   config-plugin GUI parts ride on an active server part.
-   `plugin.list` returned `[]` throughout despite loading.
+   A GUI-only package (no server entry) was **not activatable
+   in this probe sequence**: `plugin.gui` answered
+   `PluginNotFoundError` until a minimal server stub with the
+   same `Plugin.define` id was added. Beam re-check
+   (2026-12-16): build and resolve claims confirmed by
+   independent re-run; the GUI-only inference is plausible but
+   not fully excluded (activation lag/location scoping/id
+   mismatch could also produce the error) — a controlled
+   GUI-only retest after a full activation window is routed
+   before treating it as a platform rule. `plugin.list`
+   returned `[]` throughout despite loading.
 4. **Not yet probed:** actual desktop-app rendering (pill above
    the composer, popover rows, cleanup on disable) and the
    in-window RPC sub-probe. The Temp project is left prepared
