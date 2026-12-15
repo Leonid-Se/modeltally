@@ -45,6 +45,25 @@ export function pickExistingDbPath(
   return undefined;
 }
 
+/**
+ * ModelTally state directory (XDG mirror, plugin design §5/§6.3):
+ * `MODELTALLY_STATE_DIR` overrides the directory itself;
+ * `$XDG_STATE_HOME/modeltally` next; default `~/.local/state/modeltally`.
+ * Empty env values fall back to the default.
+ */
+export function resolveStateDir(input: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly homeDir: string;
+}): string {
+  const envStateDirRaw = input.env["MODELTALLY_STATE_DIR"];
+  const envStateDir = envStateDirRaw !== undefined && envStateDirRaw !== "" ? envStateDirRaw : undefined;
+  if (envStateDir !== undefined) return envStateDir;
+  const xdgStateHome = input.env["XDG_STATE_HOME"];
+  return xdgStateHome !== undefined && xdgStateHome !== ""
+    ? join(xdgStateHome, "modeltally")
+    : join(input.homeDir, ".local", "state", "modeltally");
+}
+
 export interface ResolverInputs {
   readonly explicitDbPath?: string;
   readonly explicitSidecarPath?: string;

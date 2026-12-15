@@ -1,0 +1,974 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+
+import { createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import threads from "node:worker_threads";
+import { createSidecar } from "../../src/adapters/sidecar/sidecar.js";
+import { createUlid } from "../../src/domain/identity.js";
+
+interface FakeToolDef {
+  readonly name: string;
+  readonly execute: (input: unknown, context: unknown) => Promise<{ content: string }>;
+}
+
+interface CapturedHook {
+  readonly name: string;
+  readonly cb: (event: Record<string, unknown>) => Promise<void>;
+  readonly opts?: Record<string, unknown>;
+}
+
+interface FakePluginDef {
+  readonly id: string;
+  setup(ctx: unknown): Promise<(() => void) | undefined>;
+}
+
+async function loadPlugin(): Promise<FakePluginDef> {
+  const mod = (await import("../../packages/opencode-plugin/src/index.js")) as {
+    default: unknown;
+  };
+  return mod.default as FakePluginDef;
+}
+
+function usagePayload(weeklyPercent: number): string {
+  const resets = new Date(Date.now() + 3_600_000).toISOString();
+  return JSON.stringify({
+    usage: {
+      rolling: { percent: 10, status: "ok", resetsAt: resets },
+      weekly: { percent: weeklyPercent, status: "ok", resetsAt: resets },
+      monthly: { percent: 20, status: "ok", resetsAt: resets },
+    },
+  });
+}
+
+interface FixtureState {
+  readonly dir: string;
+  readonly stateDir: string;
+  readonly hooks: CapturedHook[];
+  readonly entries: Map<string, string>;
+  readonly removed: string[];
+  readonly tools: Map<string, FakeToolDef>;
+  percent: number;
+  failStatus?: number;
+  hangEntry?: boolean;
+  fetchDelay?: Promise<void>;
+  putDelay?: Promise<void>;
+  removeDelay?: Promise<void>;
+  fetchCalls: number;
+  pluginCleanup?: () => void | Promise<void>;
+  cleanup: () => void;
+  restoreEnv: () => void;
+}
+
+async function setupFixture(
+  options: unknown,
+  appVersion = "2.5.1",
+  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean },
+): Promise<FixtureState> {
+  const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
+  const stateDir = preset?.stateDir ?? join(dir, "state");
+  const hooks: CapturedHook[] = [];
+  const entries = new Map<string, string>();
+  const removed: string[] = [];
+  const tools = new Map<string, FakeToolDef>();
+  const state: FixtureState = {
+    dir,
+    stateDir,
+    hooks,
+    entries,
+    removed,
+    tools,
+    percent: 10,
+    fetchCalls: 0,
+    cleanup: () => {},
+    restoreEnv: () => {},
+  };
+  const prevEnv = process.env["MODELTALLY_GO_API_KEY"];
+  const prevDb = process.env["MODELTALLY_DB"];
+  const prevState = process.env["MODELTALLY_STATE_DIR"];
+  process.env["MODELTALLY_STATE_DIR"] = stateDir;
+  if (preset?.storeKey === true) delete process.env["MODELTALLY_GO_API_KEY"];
+  else process.env["MODELTALLY_GO_API_KEY"] = "fixture-token";
+  // Default: point the plugin at a nonexistent temp sidecar so
+  // status-tool tests never open the live sidecar.
+  process.env["MODELTALLY_DB"] = preset?.dbPath ?? join(dir, "absent-sidecar.db");
+  state.restoreEnv = () => {
+    if (prevEnv === undefined) delete process.env["MODELTALLY_GO_API_KEY"];
+    else process.env["MODELTALLY_GO_API_KEY"] = prevEnv;
+    if (prevDb === undefined) delete process.env["MODELTALLY_DB"];
+    else process.env["MODELTALLY_DB"] = prevDb;
+    if (prevState === undefined) delete process.env["MODELTALLY_STATE_DIR"];
+    else process.env["MODELTALLY_STATE_DIR"] = prevState;
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    state.fetchCalls += 1;
+    await state.fetchDelay;
+    if (state.failStatus !== undefined) {
+      return { ok: false, status: state.failStatus, text: async () => "" } as Response;
+    }
+    return { ok: true, status: 200, text: async () => usagePayload(state.percent) } as Response;
+  }) as typeof fetch;
+  const restoreFetch = () => {
+    globalThis.fetch = originalFetch;
+  };
+  const ctx = {
+    app: { version: appVersion },
+    location: { directory: dir },
+    options,
+    session: {
+      hook: async (name: string, cb: CapturedHook["cb"], opts?: Record<string, unknown>) => {
+        if (preset?.failHook === (opts === undefined ? "cleanup" : "context")) {
+          throw new TypeError("private host error details");
+        }
+        hooks.push({ name, cb, ...(opts !== undefined ? { opts } : {}) });
+        return { dispose: async () => {} };
+      },
+      instructions: {
+        entry: {
+          put: async ({ sessionID, value }: { sessionID: string; key: string; value: string }) => {
+            await state.putDelay;
+            if (state.hangEntry === true) {
+              await new Promise<never>(() => {});
+            }
+            entries.set(sessionID, value);
+          },
+          remove: async ({ sessionID }: { sessionID: string; key: string }) => {
+            await state.removeDelay;
+            entries.delete(sessionID);
+            removed.push(sessionID);
+          },
+          list: async () => [],
+        },
+      },
+    },
+    tool: {
+      transform: async (cb: (editor: { add: (def: FakeToolDef) => void }) => void) => {
+        cb({
+          add: (def) => {
+            tools.set(def.name, def);
+          },
+        });
+        return { dispose: async () => {} };
+      },
+    },
+  };
+  const plugin = await loadPlugin();
+  const pluginCleanup = await plugin.setup(ctx);
+  state.pluginCleanup = pluginCleanup;
+  state.cleanup = () => {
+    restoreFetch();
+    state.restoreEnv();
+    try {
+      pluginCleanup?.();
+    } catch {
+      // best-effort cleanup
+    }
+    // A best-effort journal write can still be releasing its Windows lock.
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  };
+  return state;
+}
+
+function fakeEvent(sessionID = "ses_fixture", providerID = "opencode-go", modelId = "muse-ember-1.1-free") {
+  return {
+    sessionID,
+    model: { providerID, id: modelId },
+    system: [] as Array<{ type: string; text: string }>,
+    messages: [],
+    tools: {},
+    options: {},
+  };
+}
+
+function deferred() {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  return { pending, release };
+}
+
+function seedUsageCache(stateDir: string, opts: { weeklyPercent: number; resetsAtMs: number; ageMs: number }): void {
+  mkdirSync(stateDir, { recursive: true });
+  const fetchedAtMs = Date.now() - opts.ageMs;
+  const entry = {
+    identity: {
+      endpointUrl: "https://opencode.ai/inference/go/v1/usage",
+      keySource: "env:MODELTALLY_GO_API_KEY",
+    },
+    snapshot: {
+      capturedAtMs: fetchedAtMs,
+      windows: [
+        { key: "rolling", status: "ok", percent: 10, resetsAtMs: Date.now() + 3_600_000 },
+        { key: "weekly", status: "ok", percent: opts.weeklyPercent, resetsAtMs: opts.resetsAtMs },
+      ],
+    },
+    fetchedAtMs,
+    expiresAtMs: fetchedAtMs + 10_000,
+  };
+  writeFileSync(join(stateDir, "usage-cache.json"), JSON.stringify(entry), "utf8");
+}
+
+function journalRecords(stateDir: string): Array<Record<string, unknown>> {
+  const path = join(stateDir, "gate-evaluations.jsonl");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .filter((l) => l.trim() !== "")
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+async function waitForJournal(stateDir: string): Promise<Array<Record<string, unknown>>> {
+  for (let i = 0; i < 50; i++) {
+    const records = journalRecords(stateDir);
+    if (records.length > 0) return records;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("the handed-off journal write did not finish");
+}
+
+async function status(fx: FixtureState) {
+  const tool = fx.tools.get("modeltally_status");
+  assert.ok(tool);
+  return JSON.parse((await tool.execute({}, {})).content) as {
+    armed: boolean;
+    mode: string;
+    registrationError?: string;
+    quota: Record<string, unknown>;
+    journalSummary: Record<string, unknown>;
+    recommend: Record<string, unknown>;
+  };
+}
+
+describe("plugin gate wiring (fake ctx)", () => {
+  test("warn status separates block-threshold evidence from its warn action", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      seedUsageCache(fx.stateDir, { weeklyPercent: 97, resetsAtMs: Date.now() + 60_000, ageMs: 1000 });
+      const { quota } = await status(fx);
+      assert.equal(quota["wouldDecision"], "block");
+      assert.equal(quota["decision"], "warn");
+      assert.equal(quota["action"], "warn");
+      assert.equal(quota["staleAgeMs"], 0);
+      assert.equal(fx.fetchCalls, 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("negative-only HTTP 401 is visible in cache-only status", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.failStatus = 401;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      const { quota } = await status(fx);
+      assert.equal(quota["reason"], "quota_unknown");
+      assert.equal(quota["errorKind"], "unauthorized");
+      assert.equal(quota["misconfiguration"], true);
+      assert.equal(fx.fetchCalls, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("observe with no cache or journal reports unknown without creating files", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const parsed = await status(fx);
+      assert.equal(parsed.quota["reason"], "quota_unknown");
+      assert.equal(parsed.quota["wouldDecision"], "allow");
+      assert.equal(parsed.quota["lastHypotheticalDecision"], null);
+      assert.equal(parsed.recommend["sidecarUnavailable"], true);
+      assert.equal(existsSync(fx.stateDir), false);
+      assert.equal(existsSync(join(fx.dir, "absent-sidecar.db")), false);
+      seedUsageCache(fx.stateDir, { weeklyPercent: 97, resetsAtMs: Date.now() + 60_000, ageMs: 1000 });
+      const cached = await status(fx);
+      assert.equal(cached.quota["wouldDecision"], "block");
+      assert.equal(cached.quota["lastHypotheticalDecision"], null);
+      assert.equal(fx.fetchCalls, 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("malformed cached windows refetch, repair the file, and journal the result", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      seedUsageCache(fx.stateDir, { weeklyPercent: 97, resetsAtMs: Date.now() + 60_000, ageMs: 1000 });
+      const path = join(fx.stateDir, "usage-cache.json");
+      const broken = JSON.parse(readFileSync(path, "utf8"));
+      broken.snapshot.windows = [null];
+      writeFileSync(path, JSON.stringify(broken));
+      assert.equal((await status(fx)).quota["reason"], "quota_unknown");
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.fetchCalls, 1);
+      assert.equal(journalRecords(fx.stateDir)[0]?.["reason"], "within_thresholds");
+      assert.equal(JSON.parse(readFileSync(path, "utf8")).snapshot.windows[0].key, "rolling");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("registers scoped gate hook, cleanup hook and status tool", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const contextHooks = fx.hooks.filter((h) => h.name === "context");
+      assert.equal(contextHooks.length, 2);
+      const scoped = contextHooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      assert.ok(fx.tools.has("modeltally_status"));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("mode off registers no gate hooks but keeps the status tool", async () => {
+    const fx = await setupFixture({ mode: "off" });
+    try {
+      assert.equal(fx.hooks.length, 0);
+      assert.ok(fx.tools.has("modeltally_status"));
+      const tool = fx.tools.get("modeltally_status");
+      const out = await tool?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as Record<string, unknown>;
+      assert.equal(parsed["mode"], "off");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("invalid options and host drift load inert (tool reports why)", async () => {
+    const bad = await setupFixture({ mode: "bogus" });
+    try {
+      assert.equal(bad.hooks.length, 0);
+      const out = await bad.tools.get("modeltally_status")?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as Record<string, unknown>;
+      assert.match(String(parsed["inertReason"]), /invalid options/);
+    } finally {
+      bad.cleanup();
+    }
+    const drift = await setupFixture({ mode: "warn" }, "9.9.9");
+    try {
+      assert.equal(drift.hooks.length, 0);
+      const out = await drift.tools.get("modeltally_status")?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as Record<string, unknown>;
+      assert.match(String(parsed["inertReason"]), /unsupported host version/);
+    } finally {
+      drift.cleanup();
+    }
+  });
+
+  test("only undefined options select defaults; malformed containers and options are inert", async (t) => {
+    const log = t.mock.method(console, "error", () => {});
+    for (const options of [null, "warn", [], { stateDir: "unknown" }, { mode: null },
+      { usageTtlSeconds: 30, usageHardStaleSeconds: 30 }, { warnRemainingPercent: 101 }]) {
+      const fx = await setupFixture(options);
+      try {
+        assert.equal((await status(fx)).armed, false);
+        assert.equal(fx.hooks.length, 0);
+      } finally {
+        fx.cleanup();
+      }
+    }
+    assert.ok(log.mock.calls.every(({ arguments: args }) => String(args[0]).includes("invalid_options")));
+    assert.equal(log.mock.callCount(), 7);
+    const defaults = await setupFixture(undefined);
+    try {
+      assert.equal((await status(defaults)).mode, "warn");
+      assert.equal((await status(defaults)).armed, true);
+    } finally {
+      defaults.cleanup();
+    }
+  });
+
+  test("hook registration failures disarm the gate and log only the kind", async (t) => {
+    const log = t.mock.method(console, "error", () => {});
+    for (const failHook of ["context", "cleanup"] as const) {
+      const fx = await setupFixture({ mode: "block" }, "2.5.1", { failHook });
+      try {
+        fx.percent = 99;
+        const parsed = await status(fx);
+        assert.equal(parsed.armed, false);
+        assert.deepEqual(parsed.registrationError, { hook: failHook, kind: "TypeError" });
+        for (const hook of fx.hooks) await hook.cb(fakeEvent());
+        assert.equal(fx.fetchCalls, 0);
+      } finally {
+        fx.cleanup();
+      }
+    }
+    assert.ok(log.mock.calls.every(({ arguments: args }) => /TypeError$/.test(String(args[0]))));
+    assert.equal(log.mock.callCount(), 2);
+  });
+
+  test("observe: low quota is journalled with no session action", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      fx.percent = 97;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      const event = fakeEvent();
+      await scoped.cb(event);
+      assert.equal(fx.entries.size, 0);
+      assert.equal(event.system.length, 0);
+      const records = journalRecords(fx.stateDir);
+      assert.equal(records.length, 1);
+      assert.equal(records[0]?.["decision"], "block");
+      assert.equal(records[0]?.["mode"], "observe");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("warn: entry put + system line, journalled as warn decision", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      const event = fakeEvent();
+      await scoped.cb(event);
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      assert.equal(event.system.length, 1);
+      const records = journalRecords(fx.stateDir);
+      assert.equal(records[0]?.["decision"], "warn");
+      assert.equal(records[0]?.["mode"], "warn");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("warn at the block threshold uses strong wording and allows the call", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 97;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      const event = fakeEvent();
+      await scoped.cb(event);
+      assert.match(fx.entries.get("ses_fixture") ?? "", /block threshold \(5%\).*warn mode allows/);
+      assert.match(event.system[0]?.text ?? "", /block threshold \(5%\)/);
+      assert.equal(journalRecords(fx.stateDir)[0]?.["decision"], "warn");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("unknown in warn mode is initially silent but replaces a prior warn entry", async (t) => {
+    const fx = await setupFixture({ mode: "warn", usageTtlSeconds: 10, usageHardStaleSeconds: 11 });
+    try {
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      fx.failStatus = 401;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entries.size, 0);
+      now += 61_000;
+      delete fx.failStatus;
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      now += 12_000;
+      fx.failStatus = 401;
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /enforcement blind/);
+      assert.deepEqual(fx.removed, []);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("partial quota data replaces a prior warn entry", async (t) => {
+    const fx = await setupFixture({ mode: "warn", usageTtlSeconds: 10 });
+    try {
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      const later = Date.now() + 11_000;
+      t.mock.method(Date, "now", () => later);
+      seedUsageCache(fx.stateDir, { weeklyPercent: 10, ageMs: 1000, resetsAtMs: later - 1 });
+      fx.failStatus = 429;
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /partial data/);
+      assert.deepEqual(fx.removed, []);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("block: throws before dispatch with blocked entry, journalled", async () => {
+    const fx = await setupFixture({ mode: "block" });
+    try {
+      fx.percent = 97;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await assert.rejects(scoped.cb(fakeEvent()), /quota block/);
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota block/);
+      const records = journalRecords(fx.stateDir);
+      assert.equal(records[0]?.["decision"], "block");
+      assert.equal(records[0]?.["mode"], "block");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("recovery removes the entry; provider switch exit removes it too", async (t) => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      const cleanupHook = fx.hooks.find((h) => h.opts === undefined);
+      assert.ok(scoped);
+      assert.ok(cleanupHook);
+      await scoped.cb(fakeEvent());
+      assert.ok(fx.entries.has("ses_fixture"));
+      // Provider switch away: unscoped hook removes the entry.
+      await cleanupHook.cb(fakeEvent("ses_fixture", "anthropic", "claude"));
+      assert.equal(fx.entries.has("ses_fixture"), false);
+      // Warn again, then let the in-memory TTL expire before recovery.
+      await scoped.cb(fakeEvent());
+      assert.ok(fx.entries.has("ses_fixture"));
+      fx.percent = 10;
+      const recoveredAt = Date.now() + 301_000;
+      t.mock.method(Date, "now", () => recoveredAt);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entries.has("ses_fixture"), false);
+      assert.ok(fx.removed.includes("ses_fixture"));
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("unknown quota in block mode is fail-open with a blind entry", async () => {
+    const fx = await setupFixture({ mode: "block" });
+    try {
+      fx.failStatus = 401;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /enforcement blind/);
+      const records = journalRecords(fx.stateDir);
+      assert.equal(records[0]?.["reason"], "quota_unknown");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("status tool reports hypothetical decision, journal summary and recommend", async () => {
+    const sidecarDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-db-"));
+    const sidecarPath = join(sidecarDir, "sidecar.db");
+    const opened = createSidecar(sidecarPath);
+    opened.database.transaction((tx) => {
+      for (let i = 0; i < 2; i++) {
+        opened.store.recordOutcome(tx, {
+          id: createUlid(Date.now(), randomBytes(10)),
+          recordedAtMs: Date.now(),
+          providerId: "opencode-go",
+          modelId: "m1",
+          verdict: "success",
+          source: "manual",
+          signal: "manual_mark",
+          taskClass: "coding",
+          variant: "fast",
+        });
+      }
+      for (const variant of ["fast", "slow"]) {
+        opened.store.recordOutcome(tx, {
+          id: createUlid(Date.now(), randomBytes(10)),
+          recordedAtMs: Date.now(),
+          providerId: "opencode-go",
+          modelId: "m1",
+          variant,
+          verdict: "failure",
+          source: "automatic",
+          signal: "auto_tool_error",
+        });
+      }
+    });
+    opened.database.close();
+    const fx = await setupFixture({ mode: "observe" }, "2.5.1", { dbPath: sidecarPath });
+    try {
+      fx.percent = 97;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      const fetchCallsBeforeStatus = fx.fetchCalls;
+      const paths = [sidecarPath, join(fx.stateDir, "usage-cache.json"), join(fx.stateDir, "gate-evaluations.jsonl")];
+      const fingerprints = () => paths.map((path) => ({
+        hash: createHash("sha256").update(readFileSync(path)).digest("hex"),
+        mtime: statSync(path).mtimeMs,
+      }));
+      const before = fingerprints();
+      const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+      assert.deepEqual(fingerprints(), before);
+      assert.equal(fx.fetchCalls, fetchCallsBeforeStatus, "status tool must not fetch");
+      const parsed = JSON.parse(out?.content ?? "{}") as {
+        quota: Record<string, unknown>;
+        journalSummary: Record<string, unknown>;
+        recommend: Record<string, unknown>;
+      };
+      assert.equal(parsed.quota["decision"], "allow");
+      assert.equal(parsed.quota["wouldDecision"], "block");
+      assert.equal(parsed.quota["lastHypotheticalDecision"], "block");
+      assert.equal(parsed.quota["action"], "observe");
+      assert.equal(parsed.journalSummary["total"], 1);
+      const groups = parsed.recommend["groups"] as Array<Record<string, unknown>>;
+      assert.equal(groups[0]?.["status"], "advise");
+      const aggregate = { providerId: "opencode-go", modelId: "m1", variant: "fast", failures: 1, successes: 0, total: 1 };
+      assert.deepEqual(groups[0]?.["untaggedFailures"], aggregate);
+      const cli = (extra: string[]) => JSON.parse(execFileSync(process.execPath, [
+        join(process.cwd(), "dist", "src", "cli", "main.js"),
+        "recommend", "--sidecar", sidecarPath, "--task-class", "coding", ...extra,
+      ], { encoding: "utf8" }));
+      const filtered = cli([]);
+      assert.equal(filtered.groups.length, 1);
+      assert.deepEqual(filtered.groups[0]?.untaggedFailures, aggregate);
+      assert.equal(filtered.untaggedFailures.length, 2);
+      const manual = cli(["--manual-only"]);
+      assert.deepEqual(manual.untaggedFailures, []);
+      assert.equal(manual.groups[0]?.untaggedFailures, undefined);
+      // bigint rate must be serialised as a string, never throw.
+      assert.equal(typeof groups[0]?.["successRatePercentScaled"], "string");
+      const aged = await setupFixture({ mode: "observe" });
+      try {
+        mkdirSync(aged.stateDir, { recursive: true });
+        writeFileSync(join(aged.stateDir, "gate-evaluations.jsonl"), `{"v":1}\n${readFileSync(paths[2]!, "utf8")}{torn`);
+        const { quota } = await status(aged);
+        assert.equal(quota["lastHypotheticalDecision"], "block");
+        assert.equal(quota["reason"], "quota_unknown");
+      } finally {
+        aged.cleanup();
+      }
+    } finally {
+      fx.cleanup();
+      rmSync(sidecarDir, { recursive: true, force: true });
+    }
+  });
+
+  test("journal write failure never breaks the hook", async () => {
+    const blockerDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-block-"));
+    const blocker = join(blockerDir, "blocker-file");
+    writeFileSync(blocker, "x", "utf8");
+    const fx = await setupFixture({ mode: "warn" }, "2.5.1", { stateDir: join(blocker, "state") });
+    try {
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.ok(fx.entries.has("ses_fixture"));
+      assert.equal(journalRecords(join(blocker, "state")).length, 0);
+      // In-memory cache fallback (file I/O unavailable): the
+      // second evaluation must not refetch.
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.fetchCalls, 1);
+    } finally {
+      fx.cleanup();
+      rmSync(blockerDir, { recursive: true, force: true });
+    }
+  });
+
+  test("hung fetch falls back to stale cache and reports timeout without another budget", async (t) => {
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100, usageTtlSeconds: 10 });
+    try {
+      seedUsageCache(fx.stateDir, { weeklyPercent: 90, resetsAtMs: Date.now() + 3_600_000, ageMs: 60_000 });
+      const fetch = deferred();
+      fx.fetchDelay = fetch.pending; // Ignores AbortSignal.
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      assert.ok(fx.fetchCalls >= 1);
+      assert.equal((await status(fx)).quota["errorKind"], "timeout");
+      delete fx.fetchDelay;
+      fx.percent = 10;
+      const later = Date.now() + 61_000;
+      t.mock.method(Date, "now", () => later);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entries.has("ses_fixture"), false);
+      fetch.release();
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a hung cache read consumes only one hook budget", { timeout: 5000 }, async (t) => {
+    const fx = await setupFixture({ mode: "observe", hookBudgetMs: 100 });
+    const readFile = fs.readFile;
+    const never = new Promise<never>(() => {});
+    try {
+      const reads = t.mock.method(fs, "readFile", (...args: Parameters<typeof fs.readFile>) =>
+        String(args[0]).endsWith("usage-cache.json") ? never : Reflect.apply(readFile, fs, args));
+      syncBuiltinESMExports();
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(hook);
+      const start = performance.now();
+      await hook.cb(fakeEvent());
+      assert.ok(performance.now() - start < 180, "must not wait another full budget");
+      assert.equal(reads.mock.callCount(), 1);
+      assert.equal(fx.fetchCalls, 0);
+      assert.equal((await waitForJournal(fx.stateDir))[0]?.["reason"], "quota_unknown");
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      fx.cleanup();
+    }
+  });
+
+  test("credential-store fallback works through the worker on an isolated source DB", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "modeltally-credential-"));
+    const dbPath = join(dir, "opencode.db");
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE credential (integration_id TEXT, active INTEGER, label TEXT, value TEXT)");
+      db.prepare("INSERT INTO credential VALUES ('opencode', 1, 'Personal', ?)").run('{"access":"fixture-only"}');
+    } finally {
+      db.close();
+    }
+    const fx = await setupFixture({ mode: "observe", dbPath }, "2.5.1", { storeKey: true });
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(hook);
+      await hook.cb(fakeEvent());
+      assert.equal(fx.fetchCalls, 1);
+      const cache = readFileSync(join(fx.stateDir, "usage-cache.json"), "utf8");
+      assert.equal(cache.includes("fixture-only"), false);
+      assert.equal(JSON.parse(cache).identity.keySource, "credential-store");
+    } finally {
+      fx.cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a hung credential worker cannot postpone the hook; it is terminated", { timeout: 5000 }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "modeltally-credential-"));
+    const dbPath = join(dir, "opencode.db");
+    writeFileSync(dbPath, "");
+    const Worker = threads.Worker;
+    const stopped = deferred();
+    let workersStarted = 0;
+    class HungCredentialWorker extends Worker {
+      constructor(filename: string | URL, options?: ConstructorParameters<typeof Worker>[1]) {
+        const credential = String(filename).includes("credential-worker");
+        super(
+          credential ? "setInterval(() => {}, 1_000)" : filename,
+          credential ? { eval: true } : options,
+        );
+        if (credential) {
+          workersStarted += 1;
+          this.once("exit", stopped.release);
+        }
+      }
+    }
+    t.mock.method(threads, "Worker", HungCredentialWorker);
+    syncBuiltinESMExports();
+    const fx = await setupFixture({ mode: "observe", dbPath, hookBudgetMs: 100 }, "2.5.1", { storeKey: true });
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(hook);
+      await hook.cb(fakeEvent());
+      assert.equal(workersStarted, 1);
+      assert.equal(fx.fetchCalls, 0);
+      await stopped.pending;
+      assert.equal((await waitForJournal(fx.stateDir))[0]?.["reason"], "quota_unknown");
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      fx.cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a journal writer blocked by another writer never holds a deliberate block past the hook budget", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "block", hookBudgetMs: 150 });
+    mkdirSync(fx.stateDir, { recursive: true });
+    const lock = new DatabaseSync(join(fx.stateDir, "gate-evaluations.jsonl.lock.sqlite"));
+    lock.exec("BEGIN IMMEDIATE");
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(hook);
+      seedUsageCache(fx.stateDir, { weeklyPercent: 97, resetsAtMs: Date.now() + 60_000, ageMs: 1000 });
+      await assert.rejects(hook.cb(fakeEvent()), /quota block/);
+      assert.equal(existsSync(join(fx.stateDir, "gate-evaluations.jsonl")), false);
+    } finally {
+      lock.close();
+      // The completed hook handed the write off to the worker. Let it
+      // release its lock before deleting the test directory on Windows.
+      try {
+        assert.equal((await waitForJournal(fx.stateDir))[0]?.["decision"], "block");
+      } finally {
+        fx.cleanup();
+      }
+    }
+  });
+
+  test("concurrent Go calls share one fetch and fresh memory avoids another disk read", async (t) => {
+    const fx = await setupFixture({ mode: "observe" });
+    const fetch = deferred();
+    try {
+      fx.fetchDelay = fetch.pending;
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(hook);
+      const calls = [hook.cb(fakeEvent("a")), hook.cb(fakeEvent("b"))];
+      fetch.release();
+      await Promise.all(calls);
+      assert.equal(fx.fetchCalls, 1);
+      assert.equal(journalRecords(fx.stateDir).length, 2);
+      const readFile = t.mock.method(fs, "readFile");
+      syncBuiltinESMExports();
+      await hook.cb(fakeEvent("c"));
+      assert.equal(readFile.mock.callCount(), 0);
+      assert.equal(fx.fetchCalls, 1);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      fx.cleanup();
+    }
+  });
+
+  test("a late warn put is reconciled after provider-switch removal", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100 });
+    const latePut = deferred();
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      const cleanup = fx.hooks.find((h) => h.opts === undefined);
+      assert.ok(hook && cleanup);
+      fx.putDelay = latePut.pending;
+      fx.percent = 90;
+      await hook.cb(fakeEvent());
+      await cleanup.cb(fakeEvent("ses_fixture", "anthropic", "claude"));
+      assert.equal(fx.entries.has("ses_fixture"), false);
+      latePut.release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(fx.entries.has("ses_fixture"), false);
+    } finally {
+      latePut.release();
+      fx.cleanup();
+    }
+  });
+
+  test("a late remove cannot erase a newer warn put", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100 });
+    const lateRemove = deferred();
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      const cleanup = fx.hooks.find((h) => h.opts === undefined);
+      assert.ok(hook && cleanup);
+      fx.percent = 90;
+      await hook.cb(fakeEvent());
+      fx.removeDelay = lateRemove.pending;
+      await cleanup.cb(fakeEvent("ses_fixture", "anthropic", "claude"));
+      await hook.cb(fakeEvent());
+      lateRemove.release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+    } finally {
+      lateRemove.release();
+      fx.cleanup();
+    }
+  });
+
+  test("hung entry API cannot prevent a deliberate block", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "block", hookBudgetMs: 100 });
+    try {
+      fx.percent = 97;
+      fx.hangEntry = true;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await assert.rejects(scoped.cb(fakeEvent()), /quota block/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("out-of-range reset in cache fails open without throwing", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      seedUsageCache(fx.stateDir, { weeklyPercent: 90, resetsAtMs: 9_000_000_000_000_000, ageMs: 1000 });
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      const text = fx.entries.get("ses_fixture") ?? "";
+      assert.match(text, /quota warning/);
+      assert.equal(text.includes("275760"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("setup cleanup completion is awaitable and removes marked entries", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.ok(fx.entries.has("ses_fixture"));
+      await fx.pluginCleanup?.();
+      assert.equal(fx.entries.has("ses_fixture"), false);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("invalid goUrl option loads inert", async () => {
+    const fx = await setupFixture({ mode: "warn", goUrl: "http://example.com/usage" });
+    try {
+      assert.equal(fx.hooks.length, 0);
+      const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as Record<string, unknown>;
+      assert.match(String(parsed["inertReason"]), /goUrl/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("gate hook never writes the sidecar (hash and mtime unchanged)", async () => {
+    const sidecarDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-side-"));
+    const sidecarPath = join(sidecarDir, "sidecar.db");
+    const opened = createSidecar(sidecarPath);
+    opened.database.close();
+    const fx = await setupFixture({ mode: "warn" }, "2.5.1", { dbPath: sidecarPath });
+    try {
+      const hashBefore = createHash("sha256").update(readFileSync(sidecarPath)).digest("hex");
+      const mtimeBefore = statSync(sidecarPath).mtimeMs;
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(createHash("sha256").update(readFileSync(sidecarPath)).digest("hex"), hashBefore);
+      assert.equal(statSync(sidecarPath).mtimeMs, mtimeBefore);
+    } finally {
+      fx.cleanup();
+      rmSync(sidecarDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("core purity invariant", () => {
+  test("src/core and src/domain contain no @opencode/plugin imports", () => {
+    const roots = [join(process.cwd(), "src", "core"), join(process.cwd(), "src", "domain")];
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const p = join(dir, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (name.endsWith(".ts")) {
+          if (readFileSync(p, "utf8").includes("@opencode/plugin")) offenders.push(p);
+        }
+      }
+    };
+    for (const root of roots) walk(root);
+    assert.deepEqual(offenders, []);
+  });
+});

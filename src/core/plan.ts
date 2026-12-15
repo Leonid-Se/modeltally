@@ -10,7 +10,8 @@ import {
   type WindowInterval,
   type WindowSpec,
 } from "../domain/plans.js";
-import type { ProviderUsageSnapshot } from "./reconcile.js";
+import type { FlooredPercent, ProviderUsageSnapshot } from "./reconcile.js";
+import { flooredPercentOf } from "./reconcile.js";
 import type { Coverage } from "./reconcile.js";
 
 export interface UsagePoint {
@@ -72,7 +73,13 @@ export function windowPace(input: {
 export type Residual =
   | {
       readonly kind: "observed";
+      /** Upper edge of the remaining bound (100% − floored percent);
+       * retained for compatibility — read `floored` for the interval. */
       readonly remainingPercentScaled: bigint;
+      /** The window this residual describes (labelled, never implied). */
+      readonly windowKey: string;
+      /** Floored provider percent with interval + remaining bound. */
+      readonly floored: FlooredPercent;
       readonly resetsAtMs?: number;
       readonly coverage: Coverage;
       readonly observedAtMs: number;
@@ -96,11 +103,12 @@ export function residualFromProvider(input: {
   if (win === undefined) {
     return { kind: "unknown", coverage: input.coverage };
   }
-  const usedScaled = BigInt(Math.round(win.percent * 1_000_000));
-  const remaining = FULL_PERCENT_SCALED - usedScaled;
+  const floored = flooredPercentOf(win.percent);
   return {
     kind: "observed",
-    remainingPercentScaled: remaining < 0n ? 0n : remaining,
+    remainingPercentScaled: floored.remainingBoundScaled,
+    windowKey: win.key,
+    floored,
     ...(win.resetsAtMs !== undefined ? { resetsAtMs: win.resetsAtMs } : {}),
     coverage: input.coverage,
     observedAtMs: input.provider.capturedAtMs,

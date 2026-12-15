@@ -1,6 +1,6 @@
 # Plugin / enforce — spike + design (session 4)
 
-Status: **SPIKE DONE, DESIGN ONLY — implementation has NOT started.**
+Status: implementation in [draft PR #2](https://github.com/denII-sudo/modeltally/pull/2); the §4.4 activation stop-point remains open.
 Written against HEAD `c65b9c7`. Spike ran 2026-12-15 in a throwaway
 worktree under `Temp/opencode/`; no spike code lands in `main`.
 Fresh-reviewer gate (Terra, §10): **NEEDS FIXES** — all nine
@@ -12,9 +12,7 @@ the install-time default mode is warn-only; block remains an
 explicit opt-in (`mode: "block"` in plugin options), not the
 default. Rationale in §8. By owner request (2026-12-15) a third
 mode **`observe`** was added: full gate evaluation with no session
-actions (§4.1); the default above is unchanged. Implementation
-follows in a separate session strictly per this document,
-including the §4.4 pre-activation prerequisites.
+actions (§4.1); the default above is unchanged.
 
 Terminology follows `AGENTS.md`: storage layout is the single current
 one; `pricegen-*`/`normgen-*` are calculation generation stamps, not
@@ -23,8 +21,7 @@ writes nothing to the sidecar at all (§6).
 
 ## TL;DR recommendation
 
-1. **Server-part plugin only**, in `packages/opencode-plugin/`
-   (created by the implementation session, not now). It is the only
+1. **Server-part plugin only**, in `packages/opencode-plugin/`. It is the only
    new consumer of the OpenCode Plugin API; the core keeps zero
    Plugin-API imports (architectural invariant, unchanged).
 2. **The plugin calls core use-cases, never writes the sidecar.**
@@ -337,7 +334,7 @@ Live enforce-mechanism results (each a minimal archived run):
   unknown evaluations, without which calibration is meaningless.
   Recorded, per evaluated primary call (§6.1 shape): evaluation
   time, provider/model attempted, `mode`, gate decision
-  (hypothetical in observe, actual in warn/block) + reason
+  (hypothetical in observe, planned session action in warn/block) + reason
   code, thresholds in force, and per window only its key, window
   state (§4.2), and remaining bound when usable; plus `partialBlind`
   and stale age when served stale. That frozen decision input is
@@ -379,6 +376,8 @@ plugin, passed as plain config to the pure core decision):
   (the parser accepts them) use the same bound arithmetic on the
   given number; tests pin the boundary just above each threshold
   (e.g. percent 94.9 ⇒ bound 5.1 ⇒ no block at threshold 5).
+  At the 1e-6 scale, round used down (remaining bound up) and
+  thresholds down so rounding never triggers an early warn or block.
   Core represents this once, as `RemainingBound`/`FlooredPercent`
   (§6.1), shared by reconcile, residual computation and the gate —
   the same number must never be an exact observed remainder in one
@@ -440,8 +439,8 @@ independent server-side; the cache is global (§5).
 | Known remaining > warn threshold | allow, silent | allow, silent |
 | warn ≥ remaining > block | entry + system line, allow | entry + system line, allow |
 | remaining ≤ block, data fresh or stale-within-hard-limit | entry (strong wording), allow | **throw before dispatch** |
-| No token / fetch error / no cache | allow, silent (status tool shows `unknown`) | allow + "enforcement blind" entry (model-visible; user visibility per §4.4) |
-| Cache older than hard staleness, or cited window already reset | allow (`unknown` per §4.2 table) | allow + blind entry |
+| No token / fetch error / no cache, no usable window | allow; silent without a prior warning, otherwise replace it with a blind entry | allow + "enforcement blind" entry (model-visible; user visibility per §4.4) |
+| Cache older than hard staleness, or cited window already reset, no usable window | allow; silent without a prior warning, otherwise replace it with a blind entry | allow + blind entry |
 | Some required window blind, no known-low trigger (table row 3) | allow + `partial_blind` entry | allow + `partial_blind` entry — never silent-complete |
 | Sidecar missing/locked (status tool only; gate path reads none) | n/a | n/a |
 | Plugin-internal exception (not the deliberate block throw) | catch, log, allow | catch, log, allow — accidental throws must never masquerade as blocks |
@@ -508,7 +507,7 @@ in writing by the owner at the §8 stop-point.
   — implementation must extend it without breaking CLI callers/tests.
 - **Structured errors** (gate MED): `GoUsageError` gains a
   machine-readable `kind` (`unauthorized|forbidden|rate_limited|
-  http_<status>|network|invalid_payload|invalid_url`) alongside the
+   http_<status>|network|timeout|invalid_payload|invalid_url|invalid_key`) alongside the
   existing message (CLI behaviour/tests unchanged). Negative caching
   (§5.2 rule 6) and status reporting key on `kind`, never on parsing
   message text. Logging uses `kind` + sanitised fields only — never
@@ -582,8 +581,9 @@ Freshness/death rules (core-enforced, unit-tested):
    equal fetch time from the same clock reading.
 5. **Validation on load**: cached payload re-validated (windows
    present, percents finite in [0,100], identity shape valid)
-   before use; malformed cache ⇒ discard (and overwrite on next
-   successful fetch).
+   before use; discard a malformed file entry. A separately validated
+   memory entry remains usable under the same identity and freshness
+   rules. Refetch when neither supplies usable data.
 6. **Negative caching**: failures cache only the structured error
    `kind` (§5.1) for a short interval (proposal 60 s, identity-
    bound per rule 0) to avoid a fetch storm per model call; an
@@ -592,18 +592,20 @@ Freshness/death rules (core-enforced, unit-tested):
 7. **Ordering / reconciliation** (gate MED): saves are monotonic —
    an entry overwrites only if its `fetchedAtMs` ≥ the stored
    entry's (a slow older fetch completing late must not clobber a
-   newer observation). In-memory vs file are reconciled the same
-   way on TTL expiry (newer `fetchedAtMs` wins; identity mismatch
-   discards both ways).
-8. **End-to-end deadline + best-effort I/O** (gate MED): the plugin
-   wraps fetch + cache load/save in a deadline race (proposal
-   3 s) — an `AbortSignal` alone is not a budget if a fetch/body
-   read ignores it. On timeout the hook proceeds per §4.3 with
-   whatever valid cache/unknown state exists; a late fetch may
-   still populate the cache subject to rule 7. Cache load/save
-   failures are caught **separately** and are best-effort: they
-   must never discard an otherwise valid fresh fetch result, and
-   are logged with `kind`-only sanitised fields (§5.1).
+   newer observation); for negative-only entries use `lastError.atMs`.
+   Compare only matching identities. A plugin-owned SQLite lock file
+   serializes the file read, comparison and rename across processes.
+   At TTL expiry, reconcile the separately validated disk and memory entries
+   without replacing newer memory with older disk state.
+8. **End-to-end deadline + best-effort I/O** (gate MED): one
+   plugin hook deadline (default 3 s) covers key resolution, cache,
+   fetch/body read, journal and entry operations. On expiry use
+   already available matching cache state or `quota_unknown` (§4.3);
+   no second disk read or deadline. A timed-out fetch cannot replace
+   the cache later. Credential-store reads and state writes run off the
+   hook thread; a pending journal/entry operation may finish after the
+   hook returns. Late entry mutations are reconciled to the latest
+   requested entry state. Cache and journal I/O failures remain best-effort.
 9. **Offline**: with no network, rules 1–3 degrade snapshot →
    stale-labelled → `unknown`; gating follows §4.3. No fabricated
    zeros anywhere (parser already refuses missing windows).
@@ -617,7 +619,7 @@ locations and restarts, whereas the file pattern is proven on this
 machine by auto-compact and is inspectable/deletable by the owner.
 The port keeps a future swap cheap.
 
-## 6. Core changes the implementation session must make (design only now)
+## 6. Core changes
 
 Order is binding (deep-audit P0): the §6.1–§6.3 core types and
 extractions land first, with their §9 tests, before
@@ -658,16 +660,15 @@ recommend logic or gate decisions inline.
   `remainingPercentScaled` report fields stay (documented as the
   bound's upper edge) while bound/interval fields are added, so
   no consumer silently breaks.
-- `evaluateUsageGate({snapshot|undefined, nowMs, mode, thresholds,
-  policy, staleAgeMs?})` — **pure**: resolves per-window states (§4.2) and
+- `evaluateUsageGate({snapshot?, nowMs, thresholds,
+   policy, ttlMs, staleAgeMs?})` — **pure**: resolves per-window states (§4.2) and
   returns `{decision: "allow"|"warn"|"block", tightestWindow?,
   remainingBoundsByWindow, windowStates, partialBlind,
-  reason (stable string code), observedAtMs, stale}`.
+   reason (stable string code), observedAtMs?, staleAgeMs?}`.
   `unknown` data ⇒ decision `allow` with reason `quota_unknown`
   (the plugin layers the §4.3 blind-entry behaviour by mode). The
-  pure decision vocabulary is unchanged by mode; the `observe`
-  mapping (hypothetical decision journalled, session action
-  suppressed) lives in the plugin (§4.1).
+   `gateActionFor` maps the pure decision to a session action. The
+   plugin journals the pure decision in `observe`, with no session action (§4.1).
 - `GateEvaluationRecord` (core type, journal `v: 1`): exactly the
   §4.1 field set plus `mode` (which distinguishes hypothetical
   observe decisions from actual warn/block ones) — nothing more.
@@ -701,8 +702,10 @@ for the unlabelled group. The extracted core function must
 therefore (a) keep untagged automatic failures visible as a
 separate per-(provider, model, variant) aggregate across classes
 (`untaggedFailures`), never silently filtered away, and (b) the
-CLI/status tool must surface them next to any advise group they
-could block. Giving automatic signals a real task class
+CLI/status tool link them to groups by exact `providerId`, `modelId`
+and `variant` in each group's optional `untaggedFailures` field.
+This is evidence, not a change to the group's `advise` calculation.
+Giving automatic signals a real task class
 (classifier/source) remains an owner decision (deep-audit open
 question 3) and is out of scope here; until then the README and
 auto-signals design must not claim per-class blocking.
@@ -787,7 +790,8 @@ packages/opencode-plugin/
                         #   (file cache, fetcher+key, status-tool reads),
                         #   register context hook + status tool, cleanup
   src/file-cache.ts     # UsageCachePort impl (atomic JSON file, §5.2)
-  src/key.ts            # thin wiring to adapters/usage/key.js (no logic dup)
+  src/state-writer.ts   # serialized file writes off the hook thread
+  src/credential-worker.ts # read-only credential fallback off the hook thread
 ```
 
 - **Core imports**: plugin TypeScript imports the repo core by
@@ -809,13 +813,17 @@ packages/opencode-plugin/
   OpenCode at `packages/opencode-plugin` → plugin loads and hooks
   fire; acceptance test, §9). This is implementation step 1, not a
   design fork — but whichever entry ships, the clean-install load
-  test is mandatory.
+  manual smoke remains the acceptance check. Separately, after
+  `npm.cmd run build`, `npm.cmd run verify:plugin-compiled` imports
+  and checks the compiled server entry; it does not exercise the
+  installed TS entry or the OpenCode loader.
 - **Options** (OpenCode config object form), validated before any
   hook registers; invalid ⇒ plugin loads inert (status tool reports
   why), calls fail open. No `providers` option in v1 — gating is
   fixed via the core-registered Go `QuotaSourcePolicy` (§6.1);
   a later provider is a new policy/adapter behind the same gate,
-  not a gate rewrite. Unknown options are rejected.
+  not a gate rewrite. Missing options select defaults; invalid
+  containers and unknown options are rejected.
 
   | Option | Rule |
   |---|---|
@@ -836,7 +844,7 @@ packages/opencode-plugin/
   ```jsonc
   { "plugins": [{
       "package": "C:/path/to/modeltally/packages/opencode-plugin",
-      "options": { "mode": "warn" } }] }
+      "options": { "mode": "observe" } }] }
   ```
 
   Verify with `opencode plugin list` (shows `modeltally` local) and
@@ -848,7 +856,7 @@ packages/opencode-plugin/
 
 ## 8. Stop-point: the owner's one decision
 
-Implementation does **not** start until the owner answers Q1.
+Q1 was resolved below; activation still requires the §4.4 checks.
 The two alternatives, exactly as they would ship:
 
 - **(A) Block** — in block mode, when the known remaining bound on
@@ -976,13 +984,16 @@ Plugin wiring (fake ctx, no server):
    and never blocks the hook; **hung fetcher ⇒ deadline race proceeds
    fail-open** and a late
    completion cannot regress the cache (rule 7).
-9. Status tool returns quota snapshot + recommend groups (or
-   `unknown`/`sidecar unavailable`) and writes nothing; in
+9. Status tool returns a cache-only quota evaluation + recommend
+   groups (or `quota_unknown`/`sidecarUnavailable`) and writes nothing.
+   It exposes the pure `wouldDecision` and the selected mode's
+   `decision`; in
    `observe` mode it additionally returns the journal summary
    (`summarizeGateEvaluations`: would-warn/block counts per model,
    minimum remaining bounds, blind/stale shares) plus the last
-   hypothetical decision, or a fresh evaluation when the journal
-   is empty.
+   hypothetical decision (`lastHypotheticalDecision`, null with no
+   observe records). With an empty journal the current evaluation
+   still uses only the cache, with no network fetch.
 
 Manual smoke (implementation session, Temp worktree only, archived
 sessions): **clean build → configure the plugin by its installed

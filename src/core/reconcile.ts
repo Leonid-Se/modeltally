@@ -27,6 +27,50 @@ export interface ProviderUsageSnapshot {
   readonly capturedAtMs: number;
   readonly windows: readonly ProviderWindowUsage[];
 }
+
+/**
+ * One floored provider percent, represented once (plugin design
+ * §6.1): provider percents are floored integers upstream, so the
+ * true used value lies in `[lower, upperExclusive)` percentage
+ * points. For non-integer percents (the parser accepts them) the
+ * interval degenerates to the point value. `remainingBoundScaled`
+ * is the optimistic remaining bound `100% − percent` — an upper
+ * bound on what remains, never an exact remainder.
+ */
+export interface FlooredPercent {
+  readonly percent: number;
+  readonly lowerScaled: bigint;
+  readonly upperExclusiveScaled: bigint;
+  readonly remainingBoundScaled: bigint;
+}
+
+/** Scaled (1e6) upper bound on remaining percent: `100% − percent`. */
+export type RemainingBound = bigint;
+
+export const FULL_PERCENT_SCALED_VALUE = 100_000_000n;
+
+export function percentFloorScaled(percent: number): bigint {
+  const scale = Number(PERCENT_SCALE);
+  const scaled = Math.round(percent * scale);
+  // Compare before accepting an upward-rounded value; this also keeps
+  // exact scaled inputs whose multiplication lands slightly below an integer.
+  return BigInt(scaled / scale > percent ? scaled - 1 : scaled);
+}
+
+export function flooredPercentOf(percent: number): FlooredPercent {
+  // Round used down, so rounding cannot understate the remaining upper bound.
+  const lowerScaled = percentFloorScaled(percent);
+  const clampedLower =
+    lowerScaled < 0n ? 0n : lowerScaled > FULL_PERCENT_SCALED_VALUE ? FULL_PERCENT_SCALED_VALUE : lowerScaled;
+  return {
+    percent,
+    lowerScaled: clampedLower,
+    upperExclusiveScaled: Number.isInteger(percent)
+      ? clampedLower + PERCENT_SCALE
+      : clampedLower,
+    remainingBoundScaled: FULL_PERCENT_SCALED_VALUE - clampedLower,
+  };
+}
 import {
   quotaSharePercentScaled,
   exactScaledToUsdMicrosRounded,
@@ -307,13 +351,13 @@ export function reconcileWindows(input: {
     const providerScaled = BigInt(Math.round(window.percent * 1_000_000));
     // Go /usage percents are floored integers upstream: the true
     // value lies in [percent, percent+1) percentage points.
-    const intervalFields =
-      Number.isInteger(window.percent)
-        ? {
-            providerPercentLowerScaled: providerScaled,
-            providerPercentUpperExclusiveScaled: providerScaled + PERCENT_SCALE,
-          }
-        : {};
+    const floored = flooredPercentOf(window.percent);
+    const intervalFields = Number.isInteger(window.percent)
+      ? {
+          providerPercentLowerScaled: floored.lowerScaled,
+          providerPercentUpperExclusiveScaled: floored.upperExclusiveScaled,
+        }
+      : {};
     if (!(window.key in input.computedByWindow)) {
       // Not computed: report provider-only, never a fabricated zero.
       rows.push({

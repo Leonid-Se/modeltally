@@ -2,11 +2,18 @@
 // store (credential table, integration_id='opencode', active=1,
 // field `access` in the JSON value, credential labelled "Personal").
 // The token is returned to the caller for immediate use only: never
-// logged, never persisted to the sidecar, never printed.
+// logged, never persisted to the sidecar, never printed. The label
+// of the selected credential is exposed alongside (plugin cache
+// identity, §5.2) — the token value itself is never part of it.
 
 import { DatabaseSync } from "node:sqlite";
 
-export function readOpencodeGoAccessToken(dbPath: string): string | undefined {
+export interface SelectedCredential {
+  readonly token: string;
+  readonly label: string;
+}
+
+export function readOpencodeGoCredential(dbPath: string): SelectedCredential | undefined {
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
@@ -32,10 +39,14 @@ export function readOpencodeGoAccessToken(dbPath: string): string | undefined {
       return undefined;
     }
     const access = (parsed as Record<string, unknown>)?.["access"];
-    return typeof access === "string" && access !== "" ? access : undefined;
+    return typeof access === "string" && access !== "" ? { token: access, label: row.label } : undefined;
   } catch {
     return undefined;
   } finally {
     db.close();
   }
+}
+
+export function readOpencodeGoAccessToken(dbPath: string): string | undefined {
+  return readOpencodeGoCredential(dbPath)?.token;
 }
