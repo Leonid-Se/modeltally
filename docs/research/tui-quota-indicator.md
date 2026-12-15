@@ -309,6 +309,24 @@ owner-visible render half still pending):
    sequence is normal session in the exact project → window
    reload → full restart → unscoped-vs-scoped list comparison
    on the desktop's own server (§6).
+7. **Resolution (2026-12-16, same day): render PASS after
+   global-config registration.** Official docs state the
+   mechanism directly: "OpenCode Desktop loads the GUI parts
+   of the plugins in your global `opencode.json(c)`" — the
+   desktop host enumerates its own server's plugins unscoped
+   and fetches bundles only for listed IDs, so project-config
+   GUI registrations are invisible to it. The probe was added
+   to the owner's global config (backup taken); the pill
+   `MT-PROBE weekly 4%` appeared above the composer in the
+   running desktop window (owner screenshot) with no restart.
+   So: **S-GUI-1 core pass criterion (pill visible above the
+   composer) is met via the global-config path.** Not checked:
+   popover rows click-through and disable cleanup (probe
+   removed from the global config immediately after the
+   screenshot; re-adding is one config entry). The
+   staged sequence in §6 remains the diagnostic ladder for
+   future surfaces; the first step for GUI is now known:
+   register in global config, then reload/new session.
 
 ## 3. Surface inventory per host client
 
