@@ -3,7 +3,8 @@
 // digits (decision D4). Data comes only from the server part's
 // indicator RPC (cache-only there) — this part never fetches
 // /usage, never reads keys or files. Host limits are an opt-in
-// labelled fallback (`indicatorHostFallback`, default off).
+// labelled fallback (`indicatorHostFallback`, default off) and
+// never overwrite a gate answer, whenever it lands.
 
 import { Plugin, ComposerPill } from "@opencode/plugin/gui";
 import { createSignal, onCleanup } from "solid-js";
@@ -31,13 +32,23 @@ export default Plugin.define({
 
     const [state, setState] = createSignal<QuotaIndicatorState | undefined>(undefined);
     const [answered, setAnswered] = createSignal(false);
+    const [nowTick, setNowTick] = createSignal(Date.now());
     let answeredByGate = false;
+    let lastGatePublishedAtMs = -1;
     let inFlight = false;
     let stopped = false;
 
     const applyState = (next: QuotaIndicatorState, byGate: boolean) => {
       if (stopped) return;
-      if (byGate) answeredByGate = true;
+      if (byGate) {
+        // Older RPC answers must not overwrite newer events.
+        if (next.publishedAtMs < lastGatePublishedAtMs) return;
+        lastGatePublishedAtMs = next.publishedAtMs;
+        answeredByGate = true;
+      } else if (answeredByGate) {
+        // A late fallback answer never replaces gate state.
+        return;
+      }
       setState(next);
       setAnswered(true);
     };
@@ -55,9 +66,9 @@ export default Plugin.define({
       } catch {
         if (!answeredByGate && config.indicatorHostFallback && !stopped) {
           try {
-            const limits = (await ctx.client.experimental.usage.limits()) as HostLimitsInfo | null;
+            const out = (await ctx.client.experimental.usage.limits()) as { data?: HostLimitsInfo | null } | null;
             applyState(
-              indicatorFromLimits(limits ?? undefined, {
+              indicatorFromLimits(out?.data ?? undefined, {
                 nowMs: Date.now(),
                 thresholds: {
                   warnRemainingPercent: config.warnRemainingPercent,
@@ -86,11 +97,16 @@ export default Plugin.define({
     }
 
     void refresh();
-    const timer = setInterval(() => void refresh(), config.indicatorPollSeconds * 1000);
-    (timer as { unref?: () => void }).unref?.();
+    const pollTimer = setInterval(() => void refresh(), config.indicatorPollSeconds * 1000);
+    (pollTimer as { unref?: () => void }).unref?.();
+    // Reactive clock: window death (reset/TTL/hard-stale) must be
+    // re-rendered even when every poll keeps failing.
+    const clockTimer = setInterval(() => setNowTick(Date.now()), 1000);
+    (clockTimer as { unref?: () => void }).unref?.();
     onCleanup(() => {
       stopped = true;
-      clearInterval(timer);
+      clearInterval(pollTimer);
+      clearInterval(clockTimer);
       try {
         unsubscribe?.();
       } catch {
@@ -103,18 +119,27 @@ export default Plugin.define({
       show: () => {
         if (!answered()) return undefined; // D3: no source ever answered -> hidden
         const current = state();
-        const view = indicatorView(current, Date.now());
+        const now = nowTick();
+        const view = indicatorView(current, now);
         const tone =
           view.tone === "block" ? "danger" : view.tone === "warn" ? "warning" : view.tone === "ok" ? "success" : undefined;
-        const rows = (current?.windows ?? []).map((w) => ({
-          id: w.key,
-          label: w.key,
-          detail:
-            w.remainingBoundScaled !== undefined
-              ? `≤${formatBoundPercent(BigInt(w.remainingBoundScaled))}` +
-                (w.resetsAtMs !== undefined ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}` : "")
-              : w.state,
-        }));
+        const ageMs = current?.observedAtMs !== undefined ? now - current.observedAtMs : undefined;
+        const rows = (current?.windows ?? []).map((w) => {
+          const dead =
+            (w.resetsAtMs !== undefined && w.resetsAtMs <= now) ||
+            (w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs);
+          return {
+            id: w.key,
+            label: w.key,
+            detail:
+              w.remainingBoundScaled !== undefined && !dead
+                ? `≤${formatBoundPercent(BigInt(w.remainingBoundScaled))}` +
+                  (w.resetsAtMs !== undefined ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}` : "")
+                : dead
+                  ? "expired"
+                  : w.state,
+          };
+        });
         return {
           label: view.textLabel,
           title: view.textLabel,

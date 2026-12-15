@@ -194,10 +194,25 @@ export function isQuotaIndicatorState(value: unknown): value is QuotaIndicatorSt
   if (typeof hardStaleMs !== "number" || !Number.isFinite(hardStaleMs) || hardStaleMs < ttlMs) return false;
   if (!validTime(publishedAtMs)) return false;
   if (!Array.isArray(windows)) return false;
+  // Closed shapes: unknown fields are malformed for v1, never guessed at.
+  const stateKeys = new Set(Object.keys(value));
+  const allowedStateKeys = new Set([
+    "v", "source", "mode", "inert", "decision", "action", "reason", "partialBlind",
+    "windows", "tightestWindow", "thresholds", "observedAtMs", "staleAgeMs", "ttlMs",
+    "hardStaleMs", "publishedAtMs",
+  ]);
+  if (![...stateKeys].every((k) => allowedStateKeys.has(k))) return false;
   return windows.every((w: unknown) => {
     if (!isRecord(w) || !isNonEmptyString(w.key)) return false;
+    const allowedWindowKeys = new Set(["key", "state", "remainingBoundScaled", "resetsAtMs"]);
+    if (!Object.keys(w).every((k) => allowedWindowKeys.has(k))) return false;
     if (!WINDOW_STATES.includes(w.state as GateWindowState)) return false;
     if (w.resetsAtMs !== undefined && !validTime(w.resetsAtMs)) return false;
+    // State/reset relationship is part of the gate's semantics:
+    // usable windows carry a reset instant, fresh_no_reset windows
+    // by definition do not.
+    if (w.state === "usable" && w.resetsAtMs === undefined) return false;
+    if (w.state === "fresh_no_reset" && w.resetsAtMs !== undefined) return false;
     const bound = w.remainingBoundScaled;
     if (w.state === "usable" || w.state === "fresh_no_reset") {
       return typeof bound === "string" && /^(0|[1-9]\d{0,8})$/.test(bound) && Number(bound) <= 100_000_000;
@@ -253,14 +268,22 @@ export function indicatorView(state: QuotaIndicatorState | undefined, nowMs: num
   if (state.mode === "off") return unknownView("quota off");
   if (!validTime(nowMs) || state.publishedAtMs > nowMs + CLOCK_SKEW_MS) return unknownView("quota ?");
   if (state.observedAtMs === undefined) return unknownView("quota ?");
-  const ageMs = nowMs - state.observedAtMs;
-  if (ageMs < 0 || ageMs > state.hardStaleMs) return unknownView("quota ?");
+  const rawAgeMs = nowMs - state.observedAtMs;
+  if (rawAgeMs < -CLOCK_SKEW_MS || rawAgeMs > state.hardStaleMs) return unknownView("quota ?");
+  const ageMs = Math.max(0, rawAgeMs);
 
   const survivors: Array<{ key: string; bound: bigint }> = [];
+  let diedAtRender = false;
   for (const w of state.windows) {
     if (w.state !== "usable" && w.state !== "fresh_no_reset") continue;
-    if (w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) continue;
-    if (w.state === "fresh_no_reset" && ageMs >= state.ttlMs) continue;
+    if (w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) {
+      diedAtRender = true;
+      continue;
+    }
+    if (w.state === "fresh_no_reset" && ageMs >= state.ttlMs) {
+      diedAtRender = true;
+      continue;
+    }
     if (w.remainingBoundScaled === undefined) continue;
     survivors.push({ key: w.key, bound: BigInt(w.remainingBoundScaled) });
   }
@@ -274,7 +297,7 @@ export function indicatorView(state: QuotaIndicatorState | undefined, nowMs: num
   // `absent` is an optional window the snapshot did not carry —
   // not partial blindness. `blind` is only assigned to required
   // windows by the gate, so it (and the frozen flag) counts.
-  const partial = state.partialBlind || state.windows.some((w) => w.state === "blind");
+  const partial = state.partialBlind || diedAtRender || state.windows.some((w) => w.state === "blind");
   const kind = stale ? "stale" : partial ? "partial" : "known";
   const isHostLimits = state.source === "host-limits";
   const tone: IndicatorView["tone"] = isHostLimits

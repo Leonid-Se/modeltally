@@ -712,6 +712,19 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("indicator RPC reports registration_failed when hook registration failed", async () => {
+    const fx = await setupFixture({ mode: "observe" }, "2.5.1", { failHook: "context" });
+    try {
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      const state = (await handler({})) as { inert?: string; reason?: string };
+      assert.equal(state.inert, "registration_failed");
+      assert.equal(state.reason, "registration_failed");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("unknown in warn mode is initially silent but replaces a prior warn entry", async (t) => {
     const fx = await setupFixture({ mode: "warn", usageTtlSeconds: 10, usageHardStaleSeconds: 11 });
     try {

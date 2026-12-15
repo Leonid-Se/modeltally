@@ -424,6 +424,12 @@ export default Plugin.define({
       if (config.mode === "off") {
         return unavailableIndicator(undefined, "off", thresholds, ttlMs, hardStaleMs, nowMs);
       }
+      if (disposed) {
+        return unavailableIndicator("disposed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
+      }
+      if (registrationError !== undefined) {
+        return unavailableIndicator("registration_failed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
+      }
       try {
         const { identity } = await resolveKey(nowMs);
         const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);

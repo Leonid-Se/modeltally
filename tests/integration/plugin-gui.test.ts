@@ -42,6 +42,10 @@ async function loadGuiSetup(
   options: Record<string, unknown>,
   appVersion = "2.5.1",
   initial: QuotaIndicatorState = indicatorState("4000000"),
+  behavior: {
+    readonly getIndicator?: () => Promise<unknown>;
+    readonly limits?: () => Promise<unknown>;
+  } = {},
 ) {
   const bundlePath = fileURLToPath(new URL("../../../packages/opencode-plugin/dist/gui-experimental.cjs", import.meta.url));
   // The bundle requires "@opencode/plugin/gui" the way the desktop
@@ -78,7 +82,7 @@ async function loadGuiSetup(
     },
     client: {
       rpc: () => ({
-        getIndicator: async () => initial,
+        getIndicator: behavior.getIndicator ?? (async () => initial),
         events: {
           on: (_name: string, handler: (e: { data: unknown }) => void) => {
             changedHandler = handler;
@@ -86,7 +90,7 @@ async function loadGuiSetup(
           },
         },
       }),
-      experimental: { usage: { limits: async () => null } },
+      experimental: { usage: { limits: behavior.limits ?? (async () => ({ data: null })) } },
     },
   };
   mod.default.setup(ctx);
@@ -112,6 +116,78 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     const updated = pill.show({});
     assert.equal(updated?.label, "weekly ≤50%");
     assert.equal(updated?.tone, "success");
+  });
+
+  test("host-limits fallback unwraps the {data} envelope and labels itself", async () => {
+    const { pills } = await loadGuiSetup(
+      { indicatorPollSeconds: 10, indicatorHostFallback: true },
+      "2.5.1",
+      indicatorState("4000000"),
+      {
+        getIndicator: async () => {
+          throw new Error("rpc unavailable");
+        },
+        limits: async () => ({
+          location: {},
+          data: { go: { weekly: { percent: 96, limited: false, resetsAt: Date.now() + 3_600_000 } } },
+        }),
+      },
+    );
+    assert.equal(pills.length, 1);
+    assert.equal(pills[0]?.show({})?.label, "host weekly ≤4.0%");
+  });
+
+  test("a late host-limits answer never overwrites a gate event", async () => {
+    let resolveLimits!: (v: unknown) => void;
+    const limitsPromise = new Promise<unknown>((resolve) => {
+      resolveLimits = resolve;
+    });
+    const { pills, emit } = await loadGuiSetup(
+      { indicatorPollSeconds: 10, indicatorHostFallback: true },
+      "2.5.1",
+      indicatorState("4000000"),
+      {
+        getIndicator: async () => {
+          throw new Error("rpc unavailable");
+        },
+        limits: () => limitsPromise,
+      },
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    emit(indicatorState("4000000"));
+    assert.equal(pills[0]?.show({})?.label, "weekly ≤4.0%");
+    resolveLimits({ data: { go: { weekly: { percent: 10, limited: false, resetsAt: Date.now() + 3_600_000 } } } });
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    assert.equal(pills[0]?.show({})?.label, "weekly ≤4.0%");
+  });
+
+  test("window death re-renders on the reactive clock tick without a successful poll", async (t) => {
+    const intervals: Array<{ cb: () => void; ms: number }> = [];
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = ((cb: () => void, ms: number) => {
+      intervals.push({ cb, ms });
+      return realSetInterval(cb, ms);
+    }) as typeof setInterval;
+    try {
+      const now = Date.now();
+      const dying: QuotaIndicatorState = {
+        ...indicatorState("4000000"),
+        windows: [
+          { key: "rolling", state: "usable", remainingBoundScaled: "4000000", resetsAtMs: now + 1_500 },
+          { key: "weekly", state: "usable", remainingBoundScaled: "50000000", resetsAtMs: now + 3_600_000 },
+        ],
+        tightestWindow: "rolling",
+      };
+      const { pills } = await loadGuiSetup({ indicatorPollSeconds: 10 }, "2.5.1", dying, {
+        getIndicator: async () => dying,
+      });
+      assert.equal(pills[0]?.show({})?.label, "rolling ≤4.0%");
+      t.mock.method(Date, "now", () => now + 2_000);
+      for (const entry of intervals) if (entry.ms === 1000) entry.cb();
+      assert.equal(pills[0]?.show({})?.label, "weekly ≤50% · partial");
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
   });
 
   test("style off and host drift contribute nothing", async () => {

@@ -131,6 +131,13 @@ describe("indicatorView death rules", () => {
     assert.match(view.textLabel, /^weekly ≤40%/);
   });
 
+  test("observation slightly ahead of the render clock (within skew) still renders", () => {
+    const s = { ...base(), observedAtMs: NOW + 30 };
+    assert.equal(indicatorView(s, NOW).kind, "known");
+    const beyond = { ...base(), observedAtMs: NOW + 120_000 };
+    assert.equal(indicatorView(beyond, NOW).kind, "unknown");
+  });
+
   test("clock-backwards publication renders unknown", () => {
     const s = { ...base(), publishedAtMs: NOW + 3_600_000 };
     assert.equal(indicatorView(s, NOW).kind, "unknown");
@@ -238,6 +245,35 @@ describe("isQuotaIndicatorState", () => {
     assert.equal(isQuotaIndicatorState({ ...valid(), hardStaleMs: 1 }), false);
     assert.equal(isQuotaIndicatorState(null), false);
     assert.equal(isQuotaIndicatorState("state"), false);
+  });
+
+  test("expired required window at render makes the view partial, not known", () => {
+    const s = {
+      ...stateFrom([
+        { key: "rolling", percent: 99, resetsAtMs: NOW + 1_000 },
+        { key: "weekly", percent: 50, resetsAtMs: NOW + 3_600_000 },
+      ]),
+    };
+    const view = indicatorView(s, NOW + 2_000);
+    assert.equal(view.kind, "partial");
+    assert.equal(view.tightestKey, "weekly");
+  });
+
+  test("rejects usable without reset, fresh_no_reset with reset, and extra fields", () => {
+    const s = stateFrom([
+      { key: "rolling", percent: 10, resetsAtMs: NOW + 60_000 },
+      { key: "weekly", percent: 60, resetsAtMs: NOW + 3_600_000 },
+    ]);
+    const noReset: QuotaIndicatorState = {
+      ...s,
+      windows: s.windows.map((w) => {
+        if (w.key !== "weekly") return w;
+        return { key: w.key, state: w.state, ...(w.remainingBoundScaled !== undefined ? { remainingBoundScaled: w.remainingBoundScaled } : {}) };
+      }),
+    };
+    assert.equal(isQuotaIndicatorState(noReset), false);
+    const extra = { ...s, surprise: true } as unknown;
+    assert.equal(isQuotaIndicatorState(extra), false);
   });
 
   test("rejects a bound on a blind window and a missing bound on a usable window", () => {
