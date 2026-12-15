@@ -320,10 +320,14 @@ owner-visible render half still pending):
    `MT-PROBE weekly 4%` appeared above the composer in the
    running desktop window (owner screenshot) with no restart.
    So: **S-GUI-1 core pass criterion (pill visible above the
-   composer) is met via the global-config path.** Not checked:
-   popover rows click-through and disable cleanup (probe
-   removed from the global config immediately after the
-   screenshot; re-adding is one config entry). The
+   composer) is met via the global-config path.** Popover
+   click-through also verified by the owner (screenshot:
+   heading + `static probe row` row with `S-GUI-1` detail
+   rendered above the pill) after the probe was temporarily
+   re-registered; disable-cleanup via the Settings switch was
+   not separately tested (probe entry removed from the global
+   config again afterwards; the relist-on-`plugin.updated`
+   mechanism is host-proven). The
    staged sequence in §6 remains the diagnostic ladder for
    future surfaces; the first step for GUI is now known:
    register in global config, then reload/new session.
