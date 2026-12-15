@@ -736,6 +736,16 @@ export class SqliteSidecar implements SidecarStorePort {
       if (kind !== "subscription" && kind !== "free_period") {
         throw new Error(`sidecar: plan_version ${String(version.id)} has invalid kind ${JSON.stringify(kind)}`);
       }
+      if (version.monthlyPriceUsdMicros < 0n) {
+        throw new Error(
+          `sidecar: plan_version ${String(version.id)} monthly price must not be negative`,
+        );
+      }
+      if (kind === "free_period" && version.monthlyPriceUsdMicros !== 0n) {
+        throw new Error(
+          `sidecar: plan_version ${String(version.id)} free_period must have zero monthly price`,
+        );
+      }
       if (
         version.effectiveToMs !== undefined &&
         version.effectiveToMs <= version.effectiveFromMs
@@ -800,8 +810,8 @@ export class SqliteSidecar implements SidecarStorePort {
           const parsed = JSON.parse(String(v["denominators_json"])) as Record<string, string>;
           denominators = {};
           for (const [modelId, micros] of Object.entries(parsed)) {
-            if (!/^-?\d+$/.test(String(micros))) {
-              throw new Error(`sidecar: plan_version ${String(v["id"])} denominator for ${modelId} is not an integer`);
+            if (!/^\d+$/.test(String(micros))) {
+              throw new Error(`sidecar: plan_version ${String(v["id"])} denominator for ${modelId} is not a non-negative integer`);
             }
             denominators[modelId] = BigInt(String(micros));
           }
@@ -941,30 +951,50 @@ export class SqliteSidecar implements SidecarStorePort {
     );
   }
 
-  upsertUserMessage(
+  reconcileUserMessages(
     tx: StorageTransaction,
-    row: UserMessageFactInput,
-  ): boolean {
-    const res = tx.execute(
-      `INSERT INTO src_user_message(
-         device_id, message_id, session_id, seq, time_created, time_updated,
-         text_hash, word_count, char_len, rework_marker, stop_continuation,
-         created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(device_id, message_id) DO UPDATE SET
-         session_id = excluded.session_id, seq = excluded.seq,
-         time_created = excluded.time_created, time_updated = excluded.time_updated,
-         text_hash = excluded.text_hash, word_count = excluded.word_count,
-         char_len = excluded.char_len, rework_marker = excluded.rework_marker,
-         stop_continuation = excluded.stop_continuation, updated_at = excluded.updated_at`,
-      [
-        row.deviceId, row.messageId, row.sessionId, row.seq,
-        row.timeCreatedMs, row.timeUpdatedMs, row.textHash, row.wordCount,
-        row.charLen, row.reworkMarker ? 1 : 0, row.stopContinuation ? 1 : 0,
-        Date.now(), Date.now(),
-      ],
-    );
-    return Number(res.changes) > 0;
+    deviceId: DeviceId,
+    rows: readonly UserMessageFactInput[],
+  ): { upserted: number; deleted: number } {
+    const keep = new Set(rows.map((r) => r.messageId));
+    const existing = this.all(
+      tx,
+      "SELECT message_id FROM src_user_message WHERE device_id = ?",
+      [deviceId],
+    ).map((r) => String(r["message_id"]));
+    const stale = existing.filter((id) => !keep.has(id));
+    let deleted = 0;
+    const CHUNK = 500;
+    for (let i = 0; i < stale.length; i += CHUNK) {
+      const slice = stale.slice(i, i + CHUNK);
+      const res = tx.execute(
+        `DELETE FROM src_user_message WHERE device_id = ? AND message_id IN (${slice.map(() => "?").join(", ")})`,
+        [deviceId, ...slice],
+      );
+      deleted += Number(res.changes);
+    }
+    for (const row of rows) {
+      tx.execute(
+        `INSERT INTO src_user_message(
+           device_id, message_id, session_id, seq, time_created, time_updated,
+           text_hash, word_count, char_len, rework_marker, stop_continuation,
+           created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id, message_id) DO UPDATE SET
+           session_id = excluded.session_id, seq = excluded.seq,
+           time_created = excluded.time_created, time_updated = excluded.time_updated,
+           text_hash = excluded.text_hash, word_count = excluded.word_count,
+           char_len = excluded.char_len, rework_marker = excluded.rework_marker,
+           stop_continuation = excluded.stop_continuation, updated_at = excluded.updated_at`,
+        [
+          row.deviceId, row.messageId, row.sessionId, row.seq,
+          row.timeCreatedMs, row.timeUpdatedMs, row.textHash, row.wordCount,
+          row.charLen, row.reworkMarker ? 1 : 0, row.stopContinuation ? 1 : 0,
+          Date.now(), Date.now(),
+        ],
+      );
+    }
+    return { upserted: rows.length, deleted };
   }
 
   deleteAutomaticOutcomes(
@@ -1348,6 +1378,14 @@ export class SqliteSidecar implements SidecarStorePort {
             throw new Error(`import: plan_version.kind must be subscription|free_period, got ${JSON.stringify(v)}`);
           }
         }
+        if (table === "plan_version" && col === "monthly_price_usd_micros" && v !== null && v !== undefined) {
+          if (!/^\d+$/.test(String(v))) {
+            throw new Error("import: plan_version.monthly_price_usd_micros must be a non-negative integer string");
+          }
+          if (row["kind"] === "free_period" && String(v) !== "0") {
+            throw new Error("import: free_period plan_version must have zero monthly price");
+          }
+        }
         if (table === "plan_version" && col === "effective_to" && v !== null && v !== undefined) {
           const from = row["effective_from"];
           if (from !== null && from !== undefined && Number(v) <= Number(from)) {
@@ -1365,8 +1403,8 @@ export class SqliteSidecar implements SidecarStorePort {
             throw new Error("import: plan_version.denominators_json must be an object");
           }
           for (const micros of Object.values(parsed as Record<string, unknown>)) {
-            if (!/^-?\d+$/.test(String(micros))) {
-              throw new Error("import: plan_version denominators must be integer strings");
+            if (!/^\d+$/.test(String(micros))) {
+              throw new Error("import: plan_version denominators must be non-negative integer strings");
             }
           }
         }
@@ -1377,6 +1415,14 @@ export class SqliteSidecar implements SidecarStorePort {
           }
           const n = BigInt(s);
           if (col === "count" && n < 0n) throw new Error(`import: ${table}.count must not be negative`);
+          if (
+            (col === "usd_micros" ||
+              col === "usd_micros_per_million" ||
+              col === "exact_scaled_usd") &&
+            n < 0n
+          ) {
+            throw new Error(`import: ${table}.${col} must not be negative`);
+          }
           if (col === "factor_scaled" && n <= 0n) throw new Error(`import: ${table}.factor_scaled must be positive`);
           if (col === "percent_scaled" && (n < 0n || n > 100_000_000n)) {
             throw new Error(`import: ${table}.percent_scaled out of range`);

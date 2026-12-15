@@ -362,6 +362,8 @@ export interface PlanEraRow {
   readonly devicesIncluded: readonly string[];
   /** List-price USD equivalent of the era's facts, rounded only here at presentation. */
   readonly listUsdMicrosRounded: bigint;
+  /** Portion of the above from retroactive/fallback estimates (labelled estimate, not actual spend). */
+  readonly estimatedListUsdMicrosRounded?: bigint;
   /** Share under the era's own denominator resolution; absent when no fact carries one. */
   readonly quotaSharePercentScaled?: bigint;
   readonly quotaFactsExcluded: number;
@@ -455,11 +457,18 @@ export function comparePlanEras(input: {
     const kind: EntitlementKind | "unknown" =
       g.version !== undefined ? planVersionKind(g.version) : "unknown";
     let exactTotal = 0n;
+    let exactEstimated = 0n;
     let shareTotal = 0n;
     let shareFacts = 0;
     let excluded = 0;
     for (const fact of g.facts) {
       exactTotal += fact.exactScaledUsd;
+      if (
+        fact.pricingBasis === "retroactive_estimate" ||
+        fact.pricingBasis === "fallback_assumption"
+      ) {
+        exactEstimated += fact.exactScaledUsd;
+      }
       const share = factQuotaShareScaled(fact, input.snapshots, input.tierKey, plans);
       if (share === undefined) excluded++;
       else {
@@ -528,6 +537,9 @@ export function comparePlanEras(input: {
         (d) => d !== "",
       ).sort(),
       listUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactTotal),
+      ...(exactEstimated !== 0n
+        ? { estimatedListUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactEstimated) }
+        : {}),
       ...(shareFacts > 0 ? { quotaSharePercentScaled: shareTotal } : {}),
       quotaFactsExcluded: excluded,
       ...(counterfactual !== undefined ? { counterfactual } : {}),
@@ -572,8 +584,16 @@ export interface ModelEraRow {
   readonly firstFactMs: number;
   readonly lastFactMs: number;
   readonly tokens: readonly { kind: string; unit: string; count: bigint }[];
-  /** Actual list-USD spend of the era (0 while the model is free). */
-  readonly actualListUsdMicrosRounded: bigint;
+  /**
+   * List-USD spend from at-time priced facts only (0 while the
+   * model is free). Absent when the era has no at-time facts.
+   */
+  readonly actualListUsdMicrosRounded?: bigint;
+  /**
+   * List-USD of retroactive/fallback-estimated facts, reported
+   * separately so an estimate is never presented as actual spend.
+   */
+  readonly estimatedListUsdMicrosRounded?: bigint;
   /**
    * Free era only: what the same tokens would have cost at the
    * latest paid snapshot's base rates (no time/date multipliers) —
@@ -688,10 +708,20 @@ export function compareModelEras(input: {
   const rows: ModelEraRow[] = [];
   for (const g of groups.values()) {
     const tokenTotals = new Map<string, { kind: string; unit: string; count: bigint }>();
-    let exactTotal = 0n;
+    let exactActual = 0n;
+    let exactEstimated = 0n;
+    let actualFacts = 0;
     let zeroUsageFacts = 0;
     for (const fact of g.facts) {
-      exactTotal += fact.exactScaledUsd;
+      if (
+        fact.pricingBasis === "retroactive_estimate" ||
+        fact.pricingBasis === "fallback_assumption"
+      ) {
+        exactEstimated += fact.exactScaledUsd;
+      } else {
+        exactActual += fact.exactScaledUsd;
+        actualFacts++;
+      }
       if (fact.tokens.length === 0) zeroUsageFacts++;
       for (const t of fact.tokens) {
         const tk = `${t.kind}\u0000${t.unit}`;
@@ -755,7 +785,12 @@ export function compareModelEras(input: {
       tokens: [...tokenTotals.values()].sort(
         (a, b) => a.kind.localeCompare(b.kind) || a.unit.localeCompare(b.unit),
       ),
-      actualListUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactTotal),
+      ...(actualFacts > 0
+        ? { actualListUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactActual) }
+        : {}),
+      ...(exactEstimated !== 0n
+        ? { estimatedListUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactEstimated) }
+        : {}),
       ...(counterfactualUsdMicrosRounded !== undefined
         ? { counterfactualUsdMicrosRounded }
         : {}),

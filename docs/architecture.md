@@ -181,7 +181,10 @@ snapshot terms, not of the owner's subscription. Structures:
   and time spans.
 - **Counterfactual spend**: free-era tokens priced at the latest
   paid snapshot's base rates (no time/date multipliers), labelled
-  as an estimate. It never becomes stored spend.
+  as an estimate. It never becomes stored spend. Actual spend in
+  era rows counts at-time/priced facts only; retroactive and
+  fallback estimates are reported in a separate estimated portion,
+  never as actual spend of the era they are classified into.
 - Coverage honesty: only priced facts enter model eras. Usage that
   priced `unknown` during a free era (e.g. a token kind the free
   snapshot did not publish) stays in the unpriced counts.

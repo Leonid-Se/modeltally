@@ -59,6 +59,7 @@ import type {
   SourceMessageRow,
   SourceSessionRow,
   UserMessageFact,
+  UserMessageFactInput,
 } from "../core/ports.js";
 
 interface Args {
@@ -190,14 +191,19 @@ const USER_CURSOR_SOURCE_META_KEY = "user_cursor_source";
 
 /**
  * Ingest user-message signal features (HMAC hash + length/marker
- * flags only — raw user text never enters the sidecar). Forward
- * rowid cursor plus a 300-row tail recheck for prompt edits.
+ * flags only — raw user text never enters the sidecar) as a FULL
+ * reconciliation against the source: upsert every valid user row,
+ * delete stored facts whose message was deleted or emptied in the
+ * source (their signals retract on recompute). User rows are few
+ * thousand; the full pass is cheap and removes cursor/identity
+ * fragility. Guard: an empty source user set while facts exist is
+ * treated as a wrong-source accident — deletions are skipped.
  */
 function ingestUserMessages(
   opened: OpenedSidecar,
   sourceDbPath: string,
   deviceId: DeviceId,
-): { ingested: number } {
+): { ingested: number; deleted: number; warning?: string } {
   const secret = opened.database.transaction((tx) => {
     const existing = opened.store.getMetaValue(tx, SIGNAL_SECRET_META_KEY);
     if (existing !== undefined) return existing;
@@ -207,20 +213,13 @@ function ingestUserMessages(
   });
   const reader = new OpencodeDbReader(sourceDbPath);
   let ingested = 0;
+  let deleted = 0;
+  let warning: string | undefined;
   reader.withSnapshot((snap) => {
-    // The cursor is only valid for the source identity it was built
-    // against; a replaced/VACUUMed source (or a different --db) must
-    // restart from 0 instead of silently skipping user messages.
     const fp = snap.fingerprint();
     const identity = `${fp.schemaHash}|${fp.fileInode}`;
-    const metaState = opened.database.transaction((tx) => ({
-      cursor: Number(opened.store.getMetaValue(tx, USER_CURSOR_META_KEY) ?? "0") || 0,
-      source: opened.store.getMetaValue(tx, USER_CURSOR_SOURCE_META_KEY),
-    }));
-    let cursor = metaState.source === identity ? metaState.cursor : 0;
-    if (snap.maxRowid() < cursor) cursor = 0;
     const rows: SourceMessageRow[] = [];
-    let after = cursor;
+    let after = 0;
     for (;;) {
       const batch = snap.readUserMessages(after, 500);
       if (batch.length === 0) break;
@@ -228,40 +227,50 @@ function ingestUserMessages(
       after = batch[batch.length - 1]?.rowid ?? after;
       if (batch.length < 500) break;
     }
-    const tail = snap.readLastUserMessages(300);
     const byId = new Map<string, SourceMessageRow>();
-    for (const r of [...rows, ...tail]) byId.set(r.id, r);
-    opened.database.transaction((tx) => {
-      for (const r of byId.values()) {
-        let text = "";
-        try {
-          const data = JSON.parse(r.dataJson) as { text?: unknown };
-          if (typeof data.text === "string") text = data.text;
-        } catch {
-          continue;
-        }
-        if (text === "") continue;
-        const f = userTextFeatures(text);
-        opened.store.upsertUserMessage(tx, {
-          deviceId,
-          messageId: r.id,
-          sessionId: r.sessionId,
-          seq: r.seq,
-          timeCreatedMs: r.timeCreatedMs,
-          timeUpdatedMs: r.timeUpdatedMs,
-          textHash: hmacUserText(secret, f.normalized),
-          wordCount: f.wordCount,
-          charLen: f.charLen,
-          reworkMarker: f.reworkMarker,
-          stopContinuation: f.stopContinuation,
-        });
-        ingested++;
+    for (const r of rows) byId.set(r.id, r);
+    const inputs: UserMessageFactInput[] = [];
+    for (const r of byId.values()) {
+      let text = "";
+      try {
+        const data = JSON.parse(r.dataJson) as { text?: unknown };
+        if (typeof data.text === "string") text = data.text;
+      } catch {
+        continue;
       }
+      if (text === "") continue;
+      const f = userTextFeatures(text);
+      inputs.push({
+        deviceId,
+        messageId: r.id,
+        sessionId: r.sessionId,
+        seq: r.seq,
+        timeCreatedMs: r.timeCreatedMs,
+        timeUpdatedMs: r.timeUpdatedMs,
+        textHash: hmacUserText(secret, f.normalized),
+        wordCount: f.wordCount,
+        charLen: f.charLen,
+        reworkMarker: f.reworkMarker,
+        stopContinuation: f.stopContinuation,
+      });
+    }
+    opened.database.transaction((tx) => {
+      const existingCount = opened.store.listUserMessages(tx, deviceId).length;
+      if (rows.length === 0 && existingCount > 0) {
+        warning =
+          `source returned no user messages but ${existingCount} stored user facts exist; skipping deletion reconciliation (wrong --db?)`;
+        opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
+        opened.store.setMetaValue(tx, USER_CURSOR_SOURCE_META_KEY, identity);
+        return;
+      }
+      const res = opened.store.reconcileUserMessages(tx, deviceId, inputs);
+      ingested = res.upserted;
+      deleted = res.deleted;
       opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
       opened.store.setMetaValue(tx, USER_CURSOR_SOURCE_META_KEY, identity);
     });
   });
-  return { ingested };
+  return warning === undefined ? { ingested, deleted } : { ingested, deleted, warning };
 }
 
 /**
@@ -361,11 +370,16 @@ function runSignalsCompute(
   );
   let users: UserMessageFact[];
   let ingested = 0;
+  let userFactsDeleted = 0;
+  let userWarning: string | undefined;
   if (dryRun) {
     users = collectUserFactsDryRun(opened, sourceDbPath, deviceId);
     ingested = users.length;
   } else {
-    ingested = ingestUserMessages(opened, sourceDbPath, deviceId).ingested;
+    const res = ingestUserMessages(opened, sourceDbPath, deviceId);
+    ingested = res.ingested;
+    userFactsDeleted = res.deleted;
+    userWarning = res.warning;
     users = opened.database.transaction((tx) =>
       opened.store.listUserMessages(tx, deviceId),
     );
@@ -386,8 +400,12 @@ function runSignalsCompute(
       inserted: 0,
       bySignal: {},
       turnsScanned: turnStepTotals.length,
-      warning:
+      warning: [
+        userWarning,
         "no assistant revisions ingested yet; run ingest (or sync) first — signals need assistant messages to attribute to",
+      ]
+        .filter((w): w is string => w !== undefined)
+        .join("; "),
     };
   }
   let inserted = 0;
@@ -448,6 +466,8 @@ function runSignalsCompute(
     inserted,
     bySignal,
     turnsScanned: turnStepTotals.length,
+    ...(userFactsDeleted > 0 ? { userFactsDeleted } : {}),
+    ...(userWarning !== undefined ? { warning: userWarning } : {}),
   };
 }
 
@@ -725,6 +745,9 @@ async function main(): Promise<void> {
         monthlyPriceUsdMicros = parseSubscriptionPriceUsd(priceUsd);
       } catch {
         fail("plan set: --monthly-price-usd must be a decimal dollar amount (max 6 fractional digits)");
+      }
+      if (kindRaw === "free_period" && monthlyPriceUsdMicros !== 0n) {
+        fail("plan set: --kind free_period requires a zero monthly price (omit --monthly-price-usd or pass 0)");
       }
       // Upsert: one plan per provider/tier; each set appends a version.
       const existing = opened.database
@@ -1158,7 +1181,7 @@ async function main(): Promise<void> {
         },
         eras,
         modelEras,
-        note: "eras: owner's entitlement episodes (free trial vs paid subscription) with own-denominator quota shares and labelled counterfactual shares; modelEras: the model's own free launch era vs paid era by catalog snapshot, token totals are the consumption metric and counterfactualUsdMicrosRounded prices free-era tokens at the latest paid snapshot's base rates (estimate, never stored spend); list-USD figures are list-price equivalents, not subscription price",
+        note: "eras: owner's entitlement episodes (free trial vs paid subscription) with own-denominator quota shares and labelled counterfactual shares; modelEras: the model's own free launch era vs paid era by catalog snapshot, token totals are the consumption metric and counterfactualUsdMicrosRounded prices free-era tokens at the latest paid snapshot's base rates (estimate, never stored spend); estimatedListUsdMicrosRounded portions are retroactive/fallback estimates, never actual spend; list-USD figures are list-price equivalents, not subscription price",
       });
       return;
     }

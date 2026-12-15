@@ -627,6 +627,9 @@ describe("model launch eras: free model vs paid model", () => {
     const free = rows.find((r) => r.era === "free");
     const unknown = rows.find((r) => r.era === "unknown");
     assert.equal(free?.facts, 1);
+    // Retroactive $1 is an estimate, never actual spend of the free era.
+    assert.equal(free?.actualListUsdMicrosRounded, undefined);
+    assert.equal(free?.estimatedListUsdMicrosRounded, 1_000_000n);
     assert.equal(free?.counterfactualUsdMicrosRounded, 1_000_000n);
     assert.equal(unknown?.facts, 1);
     assert.equal(rows.find((r) => r.era === "paid"), undefined);

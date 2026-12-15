@@ -259,8 +259,17 @@ export interface SidecarStorePort
   /** Generic meta key/value (device-local secrets and cursors live here). */
   getMetaValue(tx: StorageTransaction, key: string): string | undefined;
   setMetaValue(tx: StorageTransaction, key: string, value: string): void;
-  /** Upsert the latest signal features for one user message. */
-  upsertUserMessage(tx: StorageTransaction, row: UserMessageFactInput): boolean;
+  /**
+   * Full reconciliation of signal features for one device: upsert
+   * the given rows, delete stored facts whose message is no longer
+   * a valid user message in the source (deleted or emptied prompts
+   * must retract their signals on the next compute).
+   */
+  reconcileUserMessages(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    rows: readonly UserMessageFactInput[],
+  ): { readonly upserted: number; readonly deleted: number };
   /**
    * Delete automatic outcomes for the given messages (recompute
    * retraction: signals are derived facts, regenerated each run).

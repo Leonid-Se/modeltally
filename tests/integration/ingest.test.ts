@@ -1317,6 +1317,55 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           })),
         /effective_to must be after effective_from/,
       );
+      // Negative money values must never enter storage (Luna F3).
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.importTables(tx, {
+            price_snapshot: [{ id: "snap-neg", source_kind: "go", source_url: "x", fetched_at: 0, last_seen_at: 0, content_hash: "hn" }],
+            price_rate: [{ snapshot_id: "snap-neg", provider_id: "opencode-go", model_id: "m", kind: "input", unit: "tokens", usd_micros_per_million: -1000000, tier_min_context: 0 }],
+          })),
+        /must not be negative/,
+      );
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.importTables(tx, {
+            plan: [{ id: "plan-neg", provider_id: "opencode-go", tier_key: "go-neg" }],
+            plan_version: [{
+              plan_id: "plan-neg", id: "pv-neg", version: 1,
+              monthly_price_usd_micros: "-20000000", effective_from: 0, tier_key: "go-neg",
+              windows_json: "[]", kind: "subscription", effective_to: null,
+              denominators_json: null,
+            }],
+          })),
+        /non-negative integer string/,
+      );
+      // free_period with a nonzero price is rejected everywhere (Luna F4).
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.savePlan(tx, {
+            id: createUlid(FETCHED_AT, new Uint8Array(10).fill(43)),
+            providerId: "opencode-go", tierKey: "go-free",
+            versions: [{
+              id: createUlid(FETCHED_AT, new Uint8Array(10).fill(44)),
+              version: 1, monthlyPriceUsdMicros: 20_000_000n as never,
+              effectiveFromMs: 0, kind: "free_period" as const, tierKey: "go-free", windows: [],
+            }],
+          } as never)),
+        /free_period must have zero monthly price/,
+      );
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.importTables(tx, {
+            plan: [{ id: "plan-fp", provider_id: "opencode-go", tier_key: "go-fp" }],
+            plan_version: [{
+              plan_id: "plan-fp", id: "pv-fp", version: 1,
+              monthly_price_usd_micros: "20000000", effective_from: 0, tier_key: "go-fp",
+              windows_json: "[]", kind: "free_period", effective_to: null,
+              denominators_json: null,
+            }],
+          })),
+        /free_period plan_version must have zero monthly price/,
+      );
     } finally {
       sidecar.database.close();
     }
@@ -1453,6 +1502,40 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.deepEqual(
       bySignal.map((r) => [r.signal, Number(r.c)]),
       [["auto_repeat_request", 1]],
+    );
+    // Deleting the triggering prompt from the source retracts the
+    // repeat signal on the next compute (full user-fact reconciliation).
+    const srcDel = new DatabaseSync(sourcePath);
+    srcDel.prepare("DELETE FROM session_message WHERE id = 'u2'").run();
+    srcDel.close();
+    const afterDelete = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      signals: { drafts: number; userFactsDeleted?: number };
+    };
+    assert.equal(afterDelete.signals.userFactsDeleted, 1);
+    assert.equal(afterDelete.signals.drafts, 0);
+    const rawGone = new DatabaseSync(sidecarPath, { readOnly: true });
+    const autoLeft = rawGone.prepare(
+      "SELECT COUNT(*) c FROM model_outcome WHERE source = 'automatic'",
+    ).get() as { c: number };
+    const usersLeft = rawGone.prepare("SELECT COUNT(*) c FROM src_user_message").get() as { c: number };
+    rawGone.close();
+    assert.equal(Number(autoLeft.c), 0);
+    assert.equal(Number(usersLeft.c), 1);
+  });
+
+  test("plan set rejects a nonzero price for free_period via CLI", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [cliPath, "plan", "set", "--kind", "free_period", "--monthly-price-usd", "20",
+           "--anchor", new Date(FETCHED_AT).toISOString(), "--sidecar", sidecarPath],
+          { encoding: "utf8" },
+        ),
+      /free_period requires a zero monthly price/,
     );
   });
 
