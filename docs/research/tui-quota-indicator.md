@@ -281,6 +281,16 @@ owner-visible render half still pending):
    `Temp/opencode/sgui1-probe-20261216/project` in the desktop
    app (its `opencode.jsonc` registers the probe package) and
    look above the composer for `MT-PROBE weekly 4%`.
+5. **Web client checked (2026-12-16, S-GUI-2 partial):** the
+   same serve's web UI was driven in a browser (paired by
+   password, new session in the Temp project): no pill above
+   the composer, `MT-PROBE` absent from the DOM, and no
+   `plugin.gui` fetch in the page's resource list — the web
+   client does not load config-plugin GUI bundles (consistent
+   with `gui/declarations.d.ts`: a config plugin runs only in
+   the desktop app). Web therefore cannot be the probe vehicle
+   for S-GUI-1 rendering; the Electron desktop path remains
+   the only render gate (§6).
 
 ## 3. Surface inventory per host client
 
