@@ -12,6 +12,7 @@ coverage/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+/.local/
 
 # Local session data and exports
 opencode.db
