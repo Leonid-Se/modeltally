@@ -178,9 +178,37 @@ function mondayAnchorMs(atMs: number): number {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diff);
 }
 
+const USAGE = `modeltally — usage accounting for OpenCode (phase 0)
+
+Commands:
+  doctor [--db PATH] [--sidecar PATH] [--verbose]
+  sync [--dry-run] [--full-audit] [--usage-file F]
+  ingest [--dry-run] [--full-audit] [--chunk N] [--tail N]
+  catalog fetch --source go|zen|modelsdev | catalog list
+  price [--retroactive] [--fallback]
+  plan set --tier go --monthly-price-usd N --anchor <monthly resetsAt ISO>
+  reconcile|report [--tier T] [--usage-file F] [--coverage-complete] [--verbose]
+  journal record --provider P --model M [--variant V] [--task-class C] [--reaction R] [--reason X] [--message-id ID] [--session-id ID]
+  journal list [--limit N]
+  outcome mark --provider P --model M --verdict success|failure [--variant V] [--task-class C] [--reason X]
+  recommend [--task-class C]
+  export --out F | import --file F
+  backup --out F.db
+  delete-all --confirm
+  version
+
+Key resolution for /usage: MODELTTALLY_GO_API_KEY env (or config
+usage.apiKeyEnv), else the local OpenCode credential store.
+Config: --config <file> or MODELTTALLY_CONFIG env (see
+config/modeltally.example.jsonc).`;
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const command = args.positionals[0] ?? "doctor";
+  if (hasFlag(args, "help") || command === "help") {
+    process.stdout.write(`${USAGE}\n`);
+    return;
+  }
   if (command === "--version" || command === "version" || hasFlag(args, "version")) {
     try {
       const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "package.json");

@@ -1735,6 +1735,16 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
           migrateV1toV2(db);
         }
         db.exec(SCHEMA);
+        // Additive repair: journal linkage columns on databases whose
+        // decision_journal predates them (v1 shapes and early v2).
+        if (hasTable(db, "decision_journal")) {
+          const journalCols = tableCols(db, "decision_journal").map((c) => c.name);
+          for (const col of ["device_id", "message_id", "session_id"]) {
+            if (!journalCols.includes(col)) {
+              db.exec(`ALTER TABLE decision_journal ADD COLUMN ${col} TEXT`);
+            }
+          }
+        }
         // Backfill structured residual windows from stored payloads.
         if (hasTable(db, "residual_observation") && hasTable(db, "residual_window")) {
           db.exec(`

@@ -841,6 +841,45 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(zen?.status, "shadow");
   });
 
+  test("journal linkage columns are added to a pre-linkage v2 sidecar on open", () => {
+    const root = tmpRoot();
+    const path = join(root, "old-journal.db");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '2');
+      CREATE TABLE decision_journal (
+        id TEXT PRIMARY KEY, shown_at INTEGER NOT NULL, provider_id TEXT, model_id TEXT,
+        variant TEXT, task_class TEXT, recommendation_json TEXT NOT NULL,
+        reaction TEXT, source TEXT NOT NULL, reason TEXT
+      );
+      INSERT INTO decision_journal VALUES ('evt-old', 1000, 'opencode-go', 'glm-5.3', NULL, NULL, '{}', NULL, 'manual', NULL);
+    `);
+    old.close();
+    const opened = openSidecar(path, { create: true });
+    try {
+      const inserted = opened.database.transaction((tx) =>
+        opened.store.insertDecisionEvent(tx, {
+          id: createUlid(Date.now(), new Uint8Array(10).fill(9)),
+          shownAtMs: Date.now(),
+          deviceId: DEVICE,
+          messageId: "msg-1",
+          sessionId: "sess-1",
+          providerId: "opencode-go",
+          modelId: "glm-5.3",
+          recommendationJson: "{}",
+          source: "manual",
+        }),
+      );
+      assert.equal(inserted, true);
+      const events = opened.database.transaction((tx) => opened.store.listDecisionEvents(tx, 10));
+      assert.equal(events.length, 2);
+      assert.equal(events[0]?.messageId, "msg-1");
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("schema gate rejects a database without the pinned V2 columns", () => {
     const root = tmpRoot();
     const sourcePath = join(root, "broken.db");
