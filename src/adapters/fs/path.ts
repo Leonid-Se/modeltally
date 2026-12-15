@@ -87,7 +87,8 @@ export function resolvePaths(input: ResolverInputs): ResolvedPaths {
   // or ~/.local/share. MODELTALLY_DATA_DIR overrides the modeltally
   // directory itself. The repo-local ./.data/modeltally.db is never a
   // silent default.
-  const envDataDir = input.env["MODELTALLY_DATA_DIR"];
+  const envDataDirRaw = input.env["MODELTALLY_DATA_DIR"];
+  const envDataDir = envDataDirRaw !== undefined && envDataDirRaw !== "" ? envDataDirRaw : undefined;
   const xdgDataHome = input.env["XDG_DATA_HOME"];
   const defaultDataDir =
     envDataDir ??

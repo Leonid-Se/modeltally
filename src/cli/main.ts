@@ -15,7 +15,7 @@ import { resolvePaths } from "../adapters/fs/path.js";
 import { OpencodeDbReader } from "../adapters/opencode-db/reader.js";
 import { openSidecar, type OpenedSidecar } from "../adapters/sidecar/sidecar.js";
 import { fetchCatalogSnapshot } from "../adapters/catalog/fetch.js";
-import { fetchGoUsage } from "../adapters/usage/go-usage.js";
+import { DEFAULT_GO_USAGE_URL, fetchGoUsage } from "../adapters/usage/go-usage.js";
 import { readOpencodeGoAccessToken } from "../adapters/usage/credential-token.js";
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
@@ -583,6 +583,7 @@ async function main(): Promise<void> {
         unpricedRevisions: opened.store.countUnpricedRevisions(tx),
         revokedRevisions: opened.store.countRevokedRevisions(tx),
         lastFullResyncAt: opened.store.getIngestState(tx, deviceId)?.lastFullResyncAt ?? null,
+        generations: opened.store.generationBreakdown(tx),
         integrity: opened.store.integrityReport(tx),
       }));
       print({
@@ -934,14 +935,24 @@ async function main(): Promise<void> {
       } else {
         // Key resolution: explicit env first, then the owner's local
         // OpenCode credential store. The token is never printed.
-        const apiKeyEnv = config.usage?.apiKeyEnv ?? "MODELTALLY_GO_API_KEY";
+        const configuredKeyEnv = config.usage?.apiKeyEnv ?? "MODELTALLY_GO_API_KEY";
+        // The double-T spelling is never read, even if named explicitly.
+        const apiKeyEnv =
+          configuredKeyEnv === "MODELTTALLY_GO_API_KEY"
+            ? "MODELTALLY_GO_API_KEY"
+            : configuredKeyEnv;
         const envKey = process.env[apiKeyEnv];
         let apiKey: string | undefined =
           envKey !== undefined && envKey !== "" ? envKey : undefined;
         // The credential-store token is scoped to the default official
-        // endpoint: a custom goUrl requires an explicitly configured
-        // key env, never the auto-read store token.
-        if (apiKey === undefined && config.usage?.goUrl === undefined && sourceDbPath !== undefined) {
+        // endpoint (unset goUrl or the literal default URL): a custom
+        // goUrl requires an explicitly configured key env, never the
+        // auto-read store token.
+        if (
+          apiKey === undefined &&
+          (config.usage?.goUrl === undefined || config.usage.goUrl === DEFAULT_GO_USAGE_URL) &&
+          sourceDbPath !== undefined
+        ) {
           apiKey = readOpencodeGoAccessToken(sourceDbPath);
         }
         if (apiKey !== undefined && apiKey !== "") {
@@ -1039,12 +1050,20 @@ async function main(): Promise<void> {
       }
       const tightest = tightestWindow(paces);
 
+      // Zero priced facts with unpriced revisions available is NOT zero
+      // consumption: suppress the estimated residual (it would read as
+      // ~full remaining allowance) and warn prominently instead.
+      const noPricedFactsAvailable =
+        data.facts.length === 0 && data.unpricedRevisions > 0;
+      const estimatedResidual = noPricedFactsAvailable
+        ? []
+        : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
       const residual = provider !== undefined
         ? [
             residualFromProvider({ provider, windowKey: "monthly", coverage }),
-            residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now }),
+            ...estimatedResidual,
           ]
-        : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
+        : estimatedResidual;
       if (provider !== undefined && !hasFlag(args, "dry-run")) {
         opened.database.transaction((tx) =>
           opened.store.saveResidualObservation(tx, {
@@ -1137,6 +1156,9 @@ async function main(): Promise<void> {
         coverage,
         tightestWindowKey: tightest?.spec.key ?? null,
         windows: windowRows,
+        ...(noPricedFactsAvailable
+          ? { warning: "no priced facts available: computed consumption and estimated residual are unavailable (revisions exist but are unpriced)" }
+          : {}),
         computedMonthlyPercentScaled: monthlyTotal,
         topModelShares: topShares,
         listUsdByProvider,
@@ -1182,10 +1204,15 @@ async function main(): Promise<void> {
         ),
       );
       const tokensOf = new Map<string, Array<{ kind: string; unit: string; count: bigint }>>();
+      const tokensOfAnyNorm = new Map<string, Array<{ kind: string; unit: string; count: bigint }>>();
       for (const row of tokensByRevision) {
-        const list = tokensOf.get(row.revisionId) ?? [];
+        const key = `${row.revisionId}|${row.normVersion}`;
+        const list = tokensOf.get(key) ?? [];
         list.push({ kind: row.kind, unit: row.unit, count: row.count });
-        tokensOf.set(row.revisionId, list);
+        tokensOf.set(key, list);
+        if (!tokensOfAnyNorm.has(row.revisionId)) {
+          tokensOfAnyNorm.set(row.revisionId, list);
+        }
       }
       const eras = comparePlanEras({
         facts: data.facts,
@@ -1197,7 +1224,10 @@ async function main(): Promise<void> {
       const modelEras = compareModelEras({
         facts: data.facts.map((f) => ({
           ...f,
-          tokens: tokensOf.get(f.revisionId) ?? [],
+          tokens:
+            (f.normVersion !== undefined
+              ? tokensOf.get(`${f.revisionId}|${f.normVersion}`)
+              : undefined) ?? tokensOfAnyNorm.get(f.revisionId) ?? [],
         })),
         snapshots: data.snapshots,
         ...(providerFilter !== undefined ? { providerId: providerFilter } : {}),

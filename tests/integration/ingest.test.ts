@@ -705,13 +705,13 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     old.close();
     assert.throws(
       () => openSidecar(path, { create: false }),
-      /unsupported layout old-layout; rebuild the sidecar from source/,
+      /unsupported layout old-layout; export data first, then rebuild the sidecar from source/,
     );
     // No migrations: create=true rejects old schemas too, file untouched.
     const before = createHash("sha256").update(readFileSync(path)).digest("hex");
     assert.throws(
       () => openSidecar(path, { create: true }),
-      /unsupported layout old-layout; rebuild the sidecar from source/,
+      /unsupported layout old-layout; export data first, then rebuild the sidecar from source/,
     );
     assert.equal(createHash("sha256").update(readFileSync(path)).digest("hex"), before);
   });
@@ -770,6 +770,67 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     // opening must not delete them. Current-generation views filter
     // by stamp; the old rows simply remain stored alongside.
     assert.deepEqual({ ...counts }, { tokens: 2, tokensCurrent: 1, norms: 2, costs: 2, attempts: 2 });
+  });
+
+  test("priced facts display under their first-priced generation; retroactive-only prefers latest", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const ids = new Map<string, string>();
+      sidecar.database.transaction((tx) => {
+        for (const [messageId, ts] of [["era-old", FETCHED_AT], ["era-retro", FETCHED_AT + 1000], ["era-only-old", FETCHED_AT + 2000]] as const) {
+          sidecar.store.insertRevision(tx, {
+            deviceId: DEVICE, messageId, srcRowid: 1, sessionId: "s-era",
+            sourceType: "assistant", seq: 0, timeCreatedMs: ts, timeUpdatedMs: ts,
+            providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: "{}", rawHash: `h-${messageId}`,
+            normVersion: NORM_GENERATION, normStatus: "ok", tokenCounts: [],
+          });
+        }
+        for (const r of tx.query("SELECT revision_id, message_id FROM src_message_revision", [], (x) => ({
+          id: String(x["revision_id"]), m: String(x["message_id"]),
+        }))) ids.set(r.m, r.id);
+        const cost = (mid: string, algo: string, norm: string, exact: string, basis: string, at: number) =>
+          tx.execute(
+            "INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at) VALUES (?, ?, ?, 'snap', ?, ?, ?)",
+            [ids.get(mid) as string, norm, algo, exact, basis, at],
+          );
+        cost("era-old", "pricing-v1", "go-tokens-v1", "100", "at_time", FETCHED_AT + 10_000);
+        cost("era-old", PRICE_GENERATION, NORM_GENERATION, "200", "at_time", FETCHED_AT + 20_000);
+        cost("era-retro", "pricing-v1", "go-tokens-v1", "100", "retroactive_estimate", FETCHED_AT + 10_000);
+        cost("era-retro", PRICE_GENERATION, NORM_GENERATION, "200", "retroactive_estimate", FETCHED_AT + 20_000);
+        cost("era-only-old", "pricing-v1", "go-tokens-v1", "300", "at_time", FETCHED_AT + 10_000);
+      });
+      const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      const byMsg = new Map(facts.map((f) => [f.messageId, f]));
+      assert.equal(byMsg.get("era-old")?.exactScaledUsd, 100n);
+      assert.equal(byMsg.get("era-old")?.algoVersion, "pricing-v1");
+      assert.equal(byMsg.get("era-old")?.normVersion, "go-tokens-v1");
+      assert.equal(byMsg.get("era-retro")?.exactScaledUsd, 200n);
+      assert.equal(byMsg.get("era-retro")?.algoVersion, PRICE_GENERATION);
+      assert.equal(byMsg.get("era-only-old")?.exactScaledUsd, 300n);
+      const breakdown = sidecar.database.transaction((tx) => sidecar.store.generationBreakdown(tx));
+      assert.deepEqual(
+        breakdown.map((g) => [g.algoVersion, g.rows]),
+        [["pricegen-policy2", 2], ["pricing-v1", 3]],
+      );
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("pre-layout sidecar without layout stamp is rejected, never adopted", () => {
+    const root = tmpRoot();
+    const path = join(root, "pre-layout.db");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '2');
+      CREATE TABLE msg_cost (revision_id TEXT NOT NULL);
+    `);
+    old.close();
+    const before = createHash("sha256").update(readFileSync(path)).digest("hex");
+    assert.throws(() => openSidecar(path, { create: true }), /unsupported layout <missing>; export data first/);
+    assert.equal(createHash("sha256").update(readFileSync(path)).digest("hex"), before);
   });
 
   test("fullResync option forces an audit pass without duplicating revisions", () => {
@@ -1657,6 +1718,73 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(createHash("sha256").update(readFileSync(sidecarPath)).digest("hex"), before);
+  });
+
+  test("import refuses a conflicting generation row instead of silently ignoring it", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      let revisionId = "";
+      let revisionRow: Record<string, unknown> = {};
+      sidecar.database.transaction((tx) => {
+        sidecar.store.insertRevision(tx, {
+          deviceId: DEVICE, messageId: "imp-1", srcRowid: 1, sessionId: "s",
+          sourceType: "assistant", seq: 0, timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
+          providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: "{}", rawHash: "imp-hash",
+          normVersion: NORM_GENERATION, normStatus: "ok", tokenCounts: [],
+        });
+        const rows = tx.query("SELECT * FROM src_message_revision", [], (r) => ({ ...r }));
+        revisionRow = rows[0] ?? {};
+        revisionId = String(revisionRow["revision_id"] ?? "");
+        tx.execute(
+          "INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at) VALUES (?, ?, ?, 'snap', '100', 'at_time', ?)",
+          [revisionId, NORM_GENERATION, PRICE_GENERATION, FETCHED_AT],
+        );
+      });
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.importTables(tx, {
+            price_snapshot: [{ id: "snap", source_kind: "go", source_url: "x", fetched_at: FETCHED_AT, last_seen_at: FETCHED_AT, content_hash: "h-snap" }],
+            src_message_revision: [revisionRow],
+            msg_cost: [{
+              revision_id: revisionId, norm_version: NORM_GENERATION, algo_version: PRICE_GENERATION,
+              snapshot_id: "snap", plan_version_id: null, exact_scaled_usd: "999",
+              lines_json: null, pricing_basis: "at_time", priced_at: FETCHED_AT,
+            }],
+          })),
+        /conflicting msg_cost row/,
+      );
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("report with no priced facts warns instead of presenting zero consumption", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-zero", FETCHED_AT);
+    insertMessage(db, {
+      id: "z1", sessionId: "sess-zero", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 1000, tokens: { input: 1000 },
+    });
+    db.close();
+    const sidecarPath = join(root, "sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
+    const report = run(["report", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      warning?: string;
+      residual: unknown[];
+    };
+    assert.match(report.warning ?? "", /no priced facts available/);
+    assert.deepEqual(report.residual, []);
   });
 
   test("plan set rejects a nonzero price for free_period via CLI", () => {

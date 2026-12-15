@@ -295,9 +295,22 @@ export interface SidecarStorePort
     revisionIds: readonly string[],
   ): Array<{
     readonly revisionId: string;
+    readonly normVersion: string;
     readonly kind: string;
     readonly unit: string;
     readonly count: bigint;
+  }>;
+  /** Stored generation breakdown of msg_cost (algo/norm stamps with
+   * row/revision counts and priced_at range), for doctor/compare. */
+  generationBreakdown(
+    tx: StorageTransaction,
+  ): Array<{
+    readonly algoVersion: string;
+    readonly normVersion: string;
+    readonly rows: number;
+    readonly revisions: number;
+    readonly firstPricedAtMs: number;
+    readonly lastPricedAtMs: number;
   }>;
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
@@ -321,6 +334,9 @@ export interface PricedFact {
   readonly exactScaledUsd: bigint;
   readonly snapshotId?: EntityId;
   readonly pricingBasis: string;
+  /** Generation stamps of the row this fact displays under. */
+  readonly algoVersion?: string;
+  readonly normVersion?: string;
   /** Plan version attributed at pricing time (provenance for tier selection). */
   readonly planVersionId?: EntityId;
 }

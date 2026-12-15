@@ -114,6 +114,13 @@ describe("default sidecar path (standard user data dir)", () => {
     );
   });
 
+  test("empty MODELTALLY_DATA_DIR falls back to the standard default", () => {
+    assert.equal(
+      norm(resolvePaths({ ...base, env: { MODELTALLY_DATA_DIR: "" } }).sidecarDbPath),
+      "C:/home/.local/share/modeltally/modeltally.db",
+    );
+  });
+
   test("MODELTALLY_DB wins over the default; double-T spellings are ignored", () => {
     assert.equal(
       resolvePaths({ ...base, env: { MODELTALLY_DB: "C:/canon.db" } }).sidecarDbPath,

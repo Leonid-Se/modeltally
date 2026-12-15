@@ -882,70 +882,130 @@ export class SqliteSidecar implements SidecarStorePort {
   }
 
   listPricedFacts(tx: StorageTransaction): PricedFact[] {
-    // Current algo/norm only, best pricing basis per revision
-    // (at_time > retroactive_estimate > fallback_assumption):
-    // older algorithm rows and superseded estimates never double-count.
+    // Era-aware display: every stored generation row stays forever.
+    // Per revision we pick the representative of the generation that
+    // first priced it at the best available basis quality
+    // (at_time > retroactive_estimate > other), except when the best
+    // available quality is retroactive-only, where the latest
+    // generation wins (bootstrap estimates are superseded by better
+    // estimates). Stamps travel with the fact so generations can be
+    // compared explicitly instead of silently replacing history.
     const rows = this.all(
       tx,
-      `SELECT revision_id, device_id, message_id, provider_id, model_id, time_created,
-              exact_scaled_usd, snapshot_id, pricing_basis, plan_version_id
-       FROM (
-         SELECT r.revision_id, r.device_id, r.message_id, r.provider_id, r.model_id, r.time_created,
-                c.exact_scaled_usd, c.snapshot_id, c.pricing_basis, c.plan_version_id,
-                ROW_NUMBER() OVER (
-                  PARTITION BY c.revision_id
-                  ORDER BY c.priced_at DESC, c.rowid DESC) AS rn
-         FROM msg_cost c JOIN src_message_revision r ON r.revision_id = c.revision_id
-         WHERE c.algo_version = ? AND c.norm_version = ?
-           -- NOTE: revoked (deleted-in-source) revisions intentionally
-           -- REMAIN in quota facts: the provider already billed them;
-           -- revocation marks active-content divergence, not spend.
-           AND NOT EXISTS (
-             -- Fork guard: pre-fork copies inside a forked session are
-             -- history duplicates, not new spend (upstream stats agree).
-             SELECT 1 FROM src_session s
-             WHERE s.device_id = r.device_id AND s.id = r.session_id
-               AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created)
-           AND NOT EXISTS (
-             -- Latest revision per (device, message) only: a message
-             -- ingested mid-stream may have several priced revisions,
-             -- and counting all of them would double-count its usage.
-             SELECT 1 FROM src_message_revision newer
-             WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
-               AND newer.rowid > r.rowid)
-           AND (
-             c.pricing_basis = 'at_time'
-             OR (c.pricing_basis = 'retroactive_estimate' AND NOT EXISTS (
-               SELECT 1 FROM msg_cost b
-               WHERE b.revision_id = c.revision_id AND b.norm_version = c.norm_version
-                 AND b.algo_version = c.algo_version
-                 AND b.pricing_basis = 'at_time'))
-             OR (c.pricing_basis NOT IN ('at_time', 'retroactive_estimate') AND NOT EXISTS (
-               SELECT 1 FROM msg_cost b
-               WHERE b.revision_id = c.revision_id AND b.norm_version = c.norm_version
-                 AND b.algo_version = c.algo_version
-                 AND b.pricing_basis IN ('at_time', 'retroactive_estimate')))
-           )
-       )
-       WHERE rn = 1
-       ORDER BY time_created ASC`,
-      [PRICE_GENERATION, NORM_GENERATION],
+      `SELECT r.revision_id, r.device_id, r.message_id, r.provider_id, r.model_id, r.time_created,
+              c.rowid AS cost_rowid, c.exact_scaled_usd, c.snapshot_id, c.pricing_basis,
+              c.plan_version_id, c.algo_version, c.norm_version, c.priced_at
+       FROM msg_cost c JOIN src_message_revision r ON r.revision_id = c.revision_id
+       WHERE 1 = 1
+         -- NOTE: revoked (deleted-in-source) revisions intentionally
+         -- REMAIN in quota facts: the provider already billed them;
+         -- revocation marks active-content divergence, not spend.
+         AND NOT EXISTS (
+           -- Fork guard: pre-fork copies inside a forked session are
+           -- history duplicates, not new spend (upstream stats agree).
+           SELECT 1 FROM src_session s
+           WHERE s.device_id = r.device_id AND s.id = r.session_id
+             AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created)
+         AND NOT EXISTS (
+           -- Latest revision per (device, message) only: a message
+           -- ingested mid-stream may have several priced revisions,
+           -- and counting all of them would double-count its usage.
+           SELECT 1 FROM src_message_revision newer
+           WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
+             AND newer.rowid > r.rowid)
+       ORDER BY r.time_created ASC, c.priced_at ASC, c.rowid ASC`,
+      [],
     );
-    return rows.map((r) => ({
-      revisionId: String(r["revision_id"]) as EntityId,
-      deviceId: asDeviceId(String(r["device_id"])),
-      messageId: String(r["message_id"]),
-      ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),
-      ...(r["model_id"] != null ? { modelId: String(r["model_id"]) } : {}),
-      timestampMs: Number(r["time_created"]),
-      exactScaledUsd: BigInt(String(r["exact_scaled_usd"] ?? "0")),
-      ...(r["snapshot_id"] != null && r["snapshot_id"] !== ""
-        ? { snapshotId: String(r["snapshot_id"]) as EntityId }
-        : {}),
-      pricingBasis: String(r["pricing_basis"] ?? "at_time"),
-      ...(r["plan_version_id"] != null && r["plan_version_id"] !== ""
-        ? { planVersionId: String(r["plan_version_id"]) as EntityId }
-        : {}),
+    type CostRow = (typeof rows)[number];
+    const basisRank = (basis: string): number =>
+      basis === "at_time" ? 0 : basis === "retroactive_estimate" ? 1 : 2;
+    const byRevision = new Map<string, CostRow[]>();
+    for (const row of rows) {
+      const key = String(row["revision_id"]);
+      const group = byRevision.get(key) ?? [];
+      group.push(row);
+      byRevision.set(key, group);
+    }
+    const facts: PricedFact[] = [];
+    for (const group of byRevision.values()) {
+      const generations = new Map<string, { firstPricedAt: number; rows: CostRow[] }>();
+      for (const row of group) {
+        const genKey = `${String(row["algo_version"])}|${String(row["norm_version"])}`;
+        const gen = generations.get(genKey) ?? { firstPricedAt: Number.MAX_SAFE_INTEGER, rows: [] };
+        gen.firstPricedAt = Math.min(gen.firstPricedAt, Number(row["priced_at"] ?? 0));
+        gen.rows.push(row);
+        generations.set(genKey, gen);
+      }
+      const representatives = [...generations.values()].map((gen) => {
+        const sorted = [...gen.rows].sort(
+          (a, b) =>
+            basisRank(String(a["pricing_basis"])) - basisRank(String(b["pricing_basis"])) ||
+            Number(b["priced_at"] ?? 0) - Number(a["priced_at"] ?? 0) ||
+            Number(b["cost_rowid"] ?? 0) - Number(a["cost_rowid"] ?? 0),
+        );
+        return { firstPricedAt: gen.firstPricedAt, row: sorted[0] as CostRow };
+      });
+      const bestRank = Math.min(
+        ...representatives.map((rep) => basisRank(String(rep.row["pricing_basis"]))),
+      );
+      const candidates = representatives.filter(
+        (rep) => basisRank(String(rep.row["pricing_basis"])) === bestRank,
+      );
+      candidates.sort((a, b) =>
+        bestRank === 1
+          ? b.firstPricedAt - a.firstPricedAt ||
+            Number(b.row["priced_at"] ?? 0) - Number(a.row["priced_at"] ?? 0)
+          : a.firstPricedAt - b.firstPricedAt ||
+            Number(b.row["priced_at"] ?? 0) - Number(a.row["priced_at"] ?? 0),
+      );
+      const r = candidates[0]?.row as CostRow;
+      facts.push({
+        revisionId: String(r["revision_id"]) as EntityId,
+        deviceId: asDeviceId(String(r["device_id"])),
+        messageId: String(r["message_id"]),
+        ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),
+        ...(r["model_id"] != null ? { modelId: String(r["model_id"]) } : {}),
+        timestampMs: Number(r["time_created"]),
+        exactScaledUsd: BigInt(String(r["exact_scaled_usd"] ?? "0")),
+        ...(r["snapshot_id"] != null && r["snapshot_id"] !== ""
+          ? { snapshotId: String(r["snapshot_id"]) as EntityId }
+          : {}),
+        pricingBasis: String(r["pricing_basis"] ?? "at_time"),
+        algoVersion: String(r["algo_version"] ?? ""),
+        normVersion: String(r["norm_version"] ?? ""),
+        ...(r["plan_version_id"] != null && r["plan_version_id"] !== ""
+          ? { planVersionId: String(r["plan_version_id"]) as EntityId }
+          : {}),
+      });
+    }
+    return facts;
+  }
+
+  generationBreakdown(
+    tx: StorageTransaction,
+  ): Array<{
+    algoVersion: string;
+    normVersion: string;
+    rows: number;
+    revisions: number;
+    firstPricedAtMs: number;
+    lastPricedAtMs: number;
+  }> {
+    return this.all(
+      tx,
+      `SELECT algo_version, norm_version, COUNT(*) AS rows,
+              COUNT(DISTINCT revision_id) AS revisions,
+              MIN(priced_at) AS first_priced_at, MAX(priced_at) AS last_priced_at
+       FROM msg_cost GROUP BY algo_version, norm_version
+       ORDER BY algo_version, norm_version`,
+      [],
+    ).map((r) => ({
+      algoVersion: String(r["algo_version"]),
+      normVersion: String(r["norm_version"]),
+      rows: Number(r["rows"] ?? 0),
+      revisions: Number(r["revisions"] ?? 0),
+      firstPricedAtMs: Number(r["first_priced_at"] ?? 0),
+      lastPricedAtMs: Number(r["last_priced_at"] ?? 0),
     }));
   }
 
@@ -1108,12 +1168,13 @@ export class SqliteSidecar implements SidecarStorePort {
     revisionIds: readonly string[],
   ): Array<{
     readonly revisionId: string;
+    readonly normVersion: string;
     readonly kind: string;
     readonly unit: string;
     readonly count: bigint;
   }> {
     const out: Array<{
-      revisionId: string; kind: string; unit: string; count: bigint;
+      revisionId: string; normVersion: string; kind: string; unit: string; count: bigint;
     }> = [];
     const CHUNK = 500;
     for (let i = 0; i < revisionIds.length; i += CHUNK) {
@@ -1122,13 +1183,14 @@ export class SqliteSidecar implements SidecarStorePort {
       const placeholders = chunk.map(() => "?").join(", ");
       const rows = this.all(
         tx,
-        `SELECT revision_id, kind, unit, count FROM token_count
-         WHERE norm_version = ? AND revision_id IN (${placeholders})`,
-        [NORM_GENERATION, ...chunk],
+        `SELECT revision_id, norm_version, kind, unit, count FROM token_count
+         WHERE revision_id IN (${placeholders})`,
+        [...chunk],
       );
       for (const r of rows) {
         out.push({
           revisionId: String(r["revision_id"]),
+          normVersion: String(r["norm_version"]),
           kind: String(r["kind"]),
           unit: String(r["unit"]),
           count: BigInt(String(r["count"] ?? "0")),
@@ -1364,6 +1426,7 @@ export class SqliteSidecar implements SidecarStorePort {
           String(r["name"]),
         ),
       );
+    const GENERATION_TABLES = new Set(["revision_norm", "token_count", "msg_cost", "pricing_attempt"]);
     const insertRow = (
       table: string,
       row: Record<string, unknown>,
@@ -1444,7 +1507,35 @@ export class SqliteSidecar implements SidecarStorePort {
         `INSERT OR IGNORE INTO ${table}(${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
         cols.map((c) => toSqlValue(row[c])),
       );
-      return Number(res.changes);
+      const changes = Number(res.changes);
+      // Generation rows are immutable history: a same-key row with
+      // different content is a conflict, never a silent skip.
+      if (changes === 0 && GENERATION_TABLES.has(table)) {
+        const pkCols = tx
+          .query(`PRAGMA table_info(${JSON.stringify(table)})`, [], (r) => ({
+            name: String(r["name"]),
+            pk: Number(r["pk"] ?? 0),
+          }))
+          .filter((c) => c.pk > 0)
+          .map((c) => c.name);
+        if (pkCols.length > 0) {
+          const existing = tx.queryOne(
+            `SELECT * FROM "${table}" WHERE ${pkCols.map((c) => `"${c}" = ?`).join(" AND ")}`,
+            pkCols.map((c) => toSqlValue(row[c])),
+            (r) => r,
+          );
+          if (existing !== undefined) {
+            for (const col of cols) {
+              if (String(existing[col] ?? "") !== String(toSqlValue(row[col]) ?? "")) {
+                throw new Error(
+                  `import: conflicting ${table} row for key ${pkCols.map((c) => `${c}=${String(row[c])}`).join(", ")}`,
+                );
+              }
+            }
+          }
+        }
+      }
+      return changes;
     };
     const insertAll = (
       table: string,
@@ -1838,12 +1929,35 @@ function hasTable(db: DatabaseSync, table: string): boolean {
 }
 
 
-function readSchemaVersion(db: DatabaseSync): string | undefined {
+function readLayout(db: DatabaseSync): string | undefined {
   if (!hasTable(db, "meta")) return undefined;
   const row = db
     .prepare("SELECT value FROM meta WHERE key = 'layout'")
     .get() as { value: string } | undefined;
   return row?.value;
+}
+
+/** True when the file already holds a sidecar-like database without a
+ * layout stamp (pre-layout DBs): such files must be rejected, never
+ * silently adopted as current by inserting the stamp. */
+function hasExistingSidecarContent(db: DatabaseSync): boolean {
+  const tables = db
+    .prepare(
+      "SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table' AND name NOT IN ('meta', 'sqlite_sequence')",
+    )
+    .get() as { c: number } | undefined;
+  if (Number(tables?.c ?? 0) > 0) return true;
+  if (!hasTable(db, "meta")) return false;
+  const legacy = db
+    .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+    .get() as { value: string } | undefined;
+  return legacy !== undefined;
+}
+
+function unsupportedLayoutError(layout: string): Error {
+  return new Error(
+    `sidecar: unsupported layout ${layout}; export data first, then rebuild the sidecar from source (manual outcomes, plans and snapshots are not in the source)`,
+  );
 }
 
 /**
@@ -1879,11 +1993,17 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
     // schema is supported. Older sidecars are rebuilt from the source
     // (all sidecar content is derived except snapshots/plans/outcomes,
     // which live in the current schema going forward).
-    const existingVersion = readSchemaVersion(db);
+    let existingVersion = readLayout(db);
+    if (existingVersion === undefined && hasExistingSidecarContent(db)) {
+      // A concurrent first-opener may have committed the layout
+      // between the two reads; re-read before declaring it missing.
+      existingVersion = readLayout(db);
+      if (existingVersion === undefined) {
+        throw unsupportedLayoutError("<missing>");
+      }
+    }
     if (existingVersion !== undefined && existingVersion !== SIDECAR_LAYOUT) {
-      throw new Error(
-        `sidecar: unsupported layout ${existingVersion}; rebuild the sidecar from source`,
-      );
+      throw unsupportedLayoutError(existingVersion);
     }
     if (!options.create && existingVersion === undefined) {
       throw new Error("sidecar: schema not initialized (open with create first)");
@@ -1896,11 +2016,9 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
         // Re-read the version INSIDE the write transaction: a
         // concurrent initializer may have inserted the schema version
         // while we waited for the lock.
-        const freshVersion = readSchemaVersion(db) ?? existingVersion;
+        const freshVersion = readLayout(db) ?? existingVersion;
         if (freshVersion !== undefined && freshVersion !== SIDECAR_LAYOUT) {
-          throw new Error(
-            `sidecar: unsupported layout ${freshVersion}; rebuild the sidecar from source`,
-          );
+          throw unsupportedLayoutError(freshVersion);
         }
         db.exec(SCHEMA);
         // Derived pricing/norm rows are immutable historical facts,
