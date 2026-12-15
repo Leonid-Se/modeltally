@@ -83,7 +83,7 @@ export function resolvePaths(input: ResolverInputs): ResolvedPaths {
   const envSidecar = [input.env["MODELTALLY_DB"], input.env["MODELTTALLY_DB"]].find(
     (v) => v !== undefined && v !== "",
   ); // legacy double-T spelling, remove at v1.0
-  const explicitSidecar = input.explicitSidecarPath ?? envSidecar;
+  const explicitSidecar = input.explicitSidecarPath || envSidecar;
   // Production default (same layout on every OS, mirroring OpenCode):
   // <dataHome>/modeltally/modeltally.db where dataHome is XDG_DATA_HOME
   // or ~/.local/share. MODELTALLY_DATA_DIR (legacy MODELTTALLY_DATA_DIR)

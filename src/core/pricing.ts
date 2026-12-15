@@ -222,7 +222,10 @@ export function priceMessage(input: {
   let snapshot: CatalogSnapshot | undefined;
   let model: ReturnType<typeof resolveCatalogModel>;
   const catalogProviderId = input.options.catalogProviderId ?? input.providerId;
-  const groups = fallbackMode ? [ownGroup, otherGroup] : [ownGroup];
+  const otherSources = [...new Set(otherGroup.map((s) => s.sourceKind))];
+  const groups = fallbackMode
+    ? [ownGroup, ...otherSources.map((source) => otherGroup.filter((s) => s.sourceKind === source))]
+    : [ownGroup];
   for (const group of groups) {
     const newest = group[0];
     if (newest === undefined) continue;

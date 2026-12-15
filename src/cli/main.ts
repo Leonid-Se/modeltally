@@ -25,6 +25,7 @@ import {
   CATALOG_PROVIDER_ALIASES,
 } from "../core/policy.js";
 import { loadConfig, type ModeltallyConfig } from "./config.js";
+import { legacySidecarWarning } from "./legacy-warning.js";
 import {
   compareModelEras,
   comparePlanEras,
@@ -183,7 +184,7 @@ function openCli(args: Args): {
   const subName = args.positionals[1] ?? "";
   const dryRunReadOnly =
     hasFlag(args, "dry-run") &&
-    (commandName === "ingest" || (commandName === "signals" && subName === "compute"));
+    (commandName === "ingest" || commandName === "sync" || (commandName === "signals" && subName === "compute"));
   let opened: OpenedSidecar;
   let deviceId: DeviceId;
   if (dryRunReadOnly) {
@@ -588,10 +589,12 @@ async function main(): Promise<void> {
         lastFullResyncAt: opened.store.getIngestState(tx, deviceId)?.lastFullResyncAt ?? null,
         integrity: opened.store.integrityReport(tx),
       }));
+      const warning = legacySidecarWarning(process.cwd(), sidecarDbPath);
       print({
         sourceDbPath: sourceDbPath ?? null,
         fingerprint,
         sidecarDbPath,
+        ...(warning !== undefined ? { warning } : {}),
         deviceId,
         counts,
       });

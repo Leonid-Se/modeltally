@@ -340,7 +340,10 @@ describe("pricing engine", () => {
       counts: counts({ input: 100 }),
       timestampMs: FETCHED_AT + 20_000,
       providerId: "opencode-go", modelId: "glm-5.3",
-      snapshots: [snap, newer, mdSnap],
+      snapshots: [snap, newer, mdSnap, {
+        ...newer, id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FEX"),
+        sourceKind: "zen", fetchedAtMs: FETCHED_AT + 15_000, models: [],
+      }],
       options: { reasoningUsesOutputRate: true, sourceMode: "fallback_latest" },
     });
     assert.equal(viaFallback.status, "priced");

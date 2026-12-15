@@ -91,7 +91,7 @@ export function assertSafeGoUsageUrl(url: string): void {
   } catch {
     throw new GoUsageError("go usage: invalid url");
   }
-  const loopback = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
+  const loopback = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname.replace(/^\[|\]$/g, ""));
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
     throw new GoUsageError(
       `go usage: url must use https (got ${parsed.protocol}//${parsed.hostname})`,

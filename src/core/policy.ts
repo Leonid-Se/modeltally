@@ -25,7 +25,7 @@ export interface ProviderPricingPolicy {
  * change to reasoning/tier/peak/source-pinning semantics MUST bump
  * this so old cost rows are not silently reused under new rules.
  */
-export const POLICY_VERSION = "policy1";
+export const POLICY_VERSION = "policy2";
 
 export const DEFAULT_POLICY: ProviderPricingPolicy = {
   providerId: "*",

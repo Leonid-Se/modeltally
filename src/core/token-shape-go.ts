@@ -9,7 +9,7 @@ import {
   type TokenKind,
 } from "../domain/tokens.js";
 
-export const GO_TOKEN_NORM_VERSION = "go-tokens-v1";
+export const GO_TOKEN_NORM_VERSION = "go-tokens-v2";
 
 export class TokenNormError extends Error {
   constructor(message: string) {
@@ -71,7 +71,7 @@ function cacheOf(tokens: unknown): unknown {
  * the output price for Go.
  */
 export function normalizeGoTokens(rawTokens: unknown): readonly TokenCount[] {
-  if (rawTokens === null || typeof rawTokens !== "object") {
+  if (rawTokens === null || typeof rawTokens !== "object" || Array.isArray(rawTokens)) {
     throw new TokenNormError("go tokens: tokens is not an object");
   }
   const out: TokenCount[] = [];

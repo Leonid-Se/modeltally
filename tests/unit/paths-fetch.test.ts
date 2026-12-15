@@ -42,6 +42,10 @@ describe("Go usage fetch", () => {
       apiKey: "test-key", url: "http://127.0.0.1:4096/usage", capturedAtMs: 1000, fetchFn,
     });
     assert.equal(loopback.windows.length, 3);
+    const ipv6 = await fetchGoUsage({
+      apiKey: "test-key", url: "http://[::1]:8000/usage", capturedAtMs: 1000, fetchFn,
+    });
+    assert.equal(ipv6.windows.length, 3);
   });
 
   test("sends User-Agent and surfaces 429 distinctly", async () => {
@@ -123,6 +127,12 @@ describe("default sidecar path (standard user data dir)", () => {
       resolvePaths({ ...base, env: { MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath,
       "C:/legacy.db",
     );
+  });
+
+  test("empty explicit sidecar falls back to env then default", () => {
+    assert.equal(resolvePaths({ ...base, explicitSidecarPath: "", env: { MODELTALLY_DB: "C:/canon.db" } }).sidecarDbPath, "C:/canon.db");
+    assert.equal(resolvePaths({ ...base, explicitSidecarPath: "", env: { MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath, "C:/legacy.db");
+    assert.match(norm(resolvePaths({ ...base, explicitSidecarPath: "", env: {} }).sidecarDbPath), /modeltally\/modeltally.db$/);
   });
 });
 

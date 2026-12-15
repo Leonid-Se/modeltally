@@ -281,18 +281,25 @@ export class SqliteSidecar implements SidecarStorePort {
         revision.rawHash, Date.now(),
       ],
     );
-    if (Number(res.changes) === 0) return false;
-    tx.execute(
-      "INSERT OR IGNORE INTO revision_norm(revision_id, norm_version, norm_status, created_at) VALUES (?, ?, ?, ?)",
-      [revisionId, revision.normVersion, revision.normStatus, Date.now()],
+    const inserted = Number(res.changes) !== 0;
+    const existing = inserted ? undefined : this.one(
+      tx,
+      "SELECT revision_id FROM src_message_revision WHERE device_id = ? AND message_id = ? AND raw_hash = ?",
+      [revision.deviceId, revision.messageId, revision.rawHash],
     );
-    for (const tc of revision.tokenCounts) {
+    const normRevisionId = inserted ? revisionId : String(existing?.["revision_id"] ?? "");
+    if (normRevisionId === "") throw new Error("sidecar: existing revision not found");
+    const norm = tx.execute(
+      "INSERT OR IGNORE INTO revision_norm(revision_id, norm_version, norm_status, created_at) VALUES (?, ?, ?, ?)",
+      [normRevisionId, revision.normVersion, revision.normStatus, Date.now()],
+    );
+    for (const tc of Number(norm.changes) === 0 ? [] : revision.tokenCounts) {
       tx.execute(
         "INSERT OR IGNORE INTO token_count(revision_id, norm_version, kind, unit, count) VALUES (?, ?, ?, ?, ?)",
-        [revisionId, revision.normVersion, tc.kind, tc.unit, tc.count],
+        [normRevisionId, revision.normVersion, tc.kind, tc.unit, tc.count],
       );
     }
-    return true;
+    return inserted;
   }
 
   latestRawHash(tx: StorageTransaction, deviceId: DeviceId, messageId: string): string | undefined {
@@ -403,7 +410,7 @@ export class SqliteSidecar implements SidecarStorePort {
         ...(row["provider_id"] != null ? { providerId: String(row["provider_id"]) } : {}),
         ...(row["model_id"] != null ? { modelId: String(row["model_id"]) } : {}),
         timeCreatedMs: Number(row["time_created"]),
-        normStatus: String(row["norm_status"]) === "error" ? "error" : "ok",
+        normStatus: String(row["norm_status"]) === "ok" ? "ok" : "error",
         tokenCounts: tcs.map((t) => ({
           kind: String(t["kind"]),
           unit: String(t["unit"]),

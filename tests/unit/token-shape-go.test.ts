@@ -36,5 +36,6 @@ describe("Go token shape normalization", () => {
     assert.throws(() => normalizeGoTokens({ cache: { read: -3 } }), TokenNormError);
     assert.throws(() => normalizeGoTokens(null), TokenNormError);
     assert.throws(() => normalizeGoTokens(42), TokenNormError);
+    assert.throws(() => normalizeGoTokens([]), TokenNormError);
   });
 });

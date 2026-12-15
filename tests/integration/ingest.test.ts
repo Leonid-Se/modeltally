@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -20,6 +20,7 @@ import { runPricing } from "../../src/core/pricing-run.js";
 import { snapshotInEffectAt } from "../../src/core/catalog.js";
 import { PRICE_ALGO_VERSION } from "../../src/core/pricing.js";
 import { GO_TOKEN_NORM_VERSION } from "../../src/core/token-shape-go.js";
+import { legacySidecarWarning } from "../../src/cli/legacy-warning.js";
 import {
   createSourceDb,
   insertMessage,
@@ -131,6 +132,55 @@ describe("malformed source JSON becomes a norm error, never a zero price", () =>
 });
 
 describe("absent tokens semantics", () => {
+  test("old raw revisions gain current normalization on re-ingest", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-old", FETCHED_AT);
+    const raw = JSON.stringify({ model: { providerID: "opencode-go", id: "glm-5.3" } });
+    const rowid = insertRawMessage(db, { id: "old", sessionId: "sess-old", type: "assistant", timeMs: FETCHED_AT, data: raw });
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      sidecar.database.transaction((tx) => sidecar.store.insertRevision(tx, {
+        deviceId: DEVICE, messageId: "old", srcRowid: rowid, sessionId: "sess-old",
+        sourceType: "assistant", seq: 1, timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
+        providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: raw,
+        rawHash: createHash("sha256").update(raw).digest("hex"),
+        normVersion: "go-tokens-v1", normStatus: "ok", tokenCounts: [],
+      }));
+      const before = runPricing({ database: sidecar.database, store: sidecar.store, snapshots: [] });
+      assert.equal(before.unknown, 1);
+      const result = runIngest({ reader: new OpencodeDbReader(sourcePath), database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(result.revisionsInserted, 0);
+      const revisions = sidecar.database.transaction((tx) => sidecar.store.listRevisionsForPricing(tx, "", 10));
+      assert.equal(revisions.length, 1);
+      assert.equal(revisions[0]?.normStatus, "error");
+      const priced = runPricing({ database: sidecar.database, store: sidecar.store, snapshots: [] });
+      assert.equal(priced.priced, 0);
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.countCostRows(tx, "priced")), 0);
+    } finally { sidecar.database.close(); }
+  });
+
+  test("empty object and array are unknown, explicit zero counts remain valid", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-shapes", FETCHED_AT);
+    for (const [id, tokens] of [["array", []], ["empty", {}], ["zero", { input: 0 }]] as const) {
+      insertRawMessage(db, { id, sessionId: "sess-shapes", type: "assistant", timeMs: FETCHED_AT,
+        data: JSON.stringify({ tokens }) });
+    }
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const result = runIngest({ reader: new OpencodeDbReader(sourcePath), database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      assert.equal(result.normErrors, 2);
+      const resultPrice = runPricing({ database: sidecar.database, store: sidecar.store, snapshots: [] });
+      assert.equal(resultPrice.unknown, 2);
+      assert.equal(resultPrice.priced, 1);
+    } finally { sidecar.database.close(); }
+  });
   test("non-error assistant without tokens is a norm error; error turns and compaction stay no-usage", () => {
     const root = tmpRoot();
     const sourcePath = join(root, "opencode.db");
@@ -751,6 +801,40 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       sidecar.database.close();
       db.close();
     }
+  });
+
+  test("interrupted explicit full audit retries even when identity is unchanged", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-audit", FETCHED_AT);
+    for (const id of ["keep1", "keep2", "deleted"]) {
+      insertMessage(db, { id, sessionId: "sess-audit", providerId: "opencode-go",
+        modelId: "glm-5.3", timeCreatedMs: FETCHED_AT, tokens: { input: 10 } });
+    }
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const base = { reader: new OpencodeDbReader(sourcePath), database: sidecar.database, store: sidecar.store, deviceId: DEVICE };
+    try {
+      runIngest(base);
+      db.prepare("DELETE FROM session_message WHERE id = ?").run("deleted");
+      let calls = 0;
+      const crashing = new Proxy(sidecar.store, {
+        get(target, prop) {
+          if (prop === "insertRevision") return (...args: Parameters<typeof target.insertRevision>) => {
+            if (++calls > 1) throw new Error("audit crash");
+            return target.insertRevision(...args);
+          };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      assert.throws(() => runIngest({ ...base, store: crashing, options: { fullResync: true, chunkSize: 1 } }), /audit crash/);
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.getIngestState(tx, DEVICE)?.lastFullResyncAt), -1);
+      const resumed = runIngest(base);
+      assert.equal(resumed.fingerprintChanged, true);
+      assert.equal(resumed.revokedRevisions, 1);
+      assert.notEqual(sidecar.database.transaction((tx) => sidecar.store.getIngestState(tx, DEVICE)?.lastFullResyncAt), -1);
+    } finally { sidecar.database.close(); db.close(); }
   });
 
   test("clock moving backwards on an updated row is still caught within overlap", () => {
@@ -1654,6 +1738,9 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const r2 = runCli(["ingest", "--dry-run", "--db", sourcePath, "--sidecar", missing]);
     assert.notEqual(r2.status, 0);
     assert.equal(existsSync(missing), false);
+    const sync = runCli(["sync", "--dry-run", "--db", sourcePath, "--sidecar", missing]);
+    assert.notEqual(sync.status, 0);
+    assert.equal(existsSync(missing), false);
 
     const outdatedPath = join(root, "outdated.db");
     const old = new DatabaseSync(outdatedPath);
@@ -1667,6 +1754,57 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.notEqual(r3.status, 0);
     assert.match(`${r3.stdout}${r3.stderr}`, /needs migration/);
     assert.equal(createHash("sha256").update(readFileSync(outdatedPath)).digest("hex"), hashBefore);
+  });
+
+  test("legacy sidecar warning reports count or unreadable database", () => {
+    const root = tmpRoot();
+    mkdirSync(join(root, ".data"));
+    const legacy = join(root, ".data", "modeltally.db");
+    const db = new DatabaseSync(legacy);
+    db.exec("CREATE TABLE src_message_revision(id INTEGER); INSERT INTO src_message_revision VALUES (1), (2)");
+    db.close();
+    assert.match(legacySidecarWarning(root, join(root, "new.db")) ?? "", /contains 2 revisions/);
+    assert.equal(legacySidecarWarning(root, legacy), undefined);
+    const brokenRoot = tmpRoot();
+    mkdirSync(join(brokenRoot, ".data"));
+    writeFileSync(join(brokenRoot, ".data", "modeltally.db"), "not sqlite");
+    assert.match(legacySidecarWarning(brokenRoot, join(brokenRoot, "new.db")) ?? "", /could not be inspected/);
+  });
+
+  test("doctor warns about legacy sidecar in its cwd", () => {
+    const root = tmpRoot();
+    mkdirSync(join(root, ".data"));
+    const legacy = join(root, ".data", "modeltally.db");
+    const old = new DatabaseSync(legacy);
+    old.exec("CREATE TABLE src_message_revision(id INTEGER); INSERT INTO src_message_revision VALUES (1)");
+    old.close();
+    const cli = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const result = spawnSync(process.execPath, [cli, "doctor", "--sidecar", join(root, "current.db"), "--db", join(root, "missing.db")],
+      { cwd: root, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const output = JSON.parse(result.stdout) as { warning?: string };
+    assert.ok(output.warning?.includes(legacy));
+    assert.match(output.warning ?? "", /1 revisions/);
+  });
+
+  test("sync dry-run on an initialized sidecar leaves database unchanged", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const source = createSourceDb(sourcePath);
+    source.close();
+    const sidecarPath = join(root, "sidecar.db");
+    const sidecar = openSidecar(sidecarPath, { create: true });
+    sidecar.database.transaction((tx) => sidecar.store.setDeviceId(tx, DEVICE));
+    sidecar.database.close();
+    const before = createHash("sha256").update(readFileSync(sidecarPath)).digest("hex");
+    const usagePath = join(root, "usage.json");
+    writeFileSync(usagePath, JSON.stringify({ capturedAtMs: FETCHED_AT, windows: [] }));
+    const cli = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const result = spawnSync(process.execPath,
+      [cli, "sync", "--dry-run", "--sidecar", sidecarPath, "--db", sourcePath, "--usage-file", usagePath],
+      { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(createHash("sha256").update(readFileSync(sidecarPath)).digest("hex"), before);
   });
 
   test("plan set rejects a nonzero price for free_period via CLI", () => {

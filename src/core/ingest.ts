@@ -96,7 +96,8 @@ function parseRow(row: SourceMessageRow): ParsedRow {
   // Error turns legitimately carry no usage, and compaction rows
   // routinely lack tokens in the source — both stay ok/no-usage.
   if (
-    (rawTokens === undefined || rawTokens === null) &&
+    (rawTokens === undefined || rawTokens === null ||
+      (typeof rawTokens === "object" && !Array.isArray(rawTokens) && Object.keys(rawTokens).length === 0)) &&
     row.type === "assistant" &&
     data["error"] == null &&
     normStatus === "ok"
@@ -201,6 +202,10 @@ export function runIngest(input: {
       fingerprintChanged =
         identity === undefined ? true : sourceIdentityChanged(identity, fingerprint);
       if (fingerprintChanged) watermark = 0;
+      if (state.lastFullResyncAt === -1) {
+        fingerprintChanged = true;
+        watermark = 0;
+      }
     }
     if (fingerprintChanged) {
       cursor = 0; // identity changed: full resync (raws dedupe by hash)
@@ -229,6 +234,17 @@ export function runIngest(input: {
     // identity is persisted only by the post-audit transaction below.
     const preservedIdentityJson =
       fingerprintChanged && state !== undefined ? state.identityJson : undefined;
+    if (fingerprintChanged && !dryRun) {
+      input.database.transaction((tx) =>
+        input.store.setIngestState(tx, input.deviceId, {
+          cursorRowid: 0,
+          updatedWatermarkMs: 0,
+          identityJson: preservedIdentityJson ?? identityJsonOf(fingerprint),
+          changeJson: changeJsonOf(fingerprint),
+          lastFullResyncAt: -1,
+        }),
+      );
+    }
 
     let messagesRead = 0;
     let revisionsInserted = 0;
