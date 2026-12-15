@@ -23,25 +23,51 @@ const JOURNAL_ROTATE_BYTES = 4_000_000;
 const JOURNAL_READ_CAP = 20_000;
 
 export class FileUsageCache implements UsageCachePort {
+  private memory: UsageCacheEntry | undefined;
+
   constructor(private readonly path: string) {}
 
   async load(): Promise<UsageCacheEntry | undefined> {
-    if (!existsSync(this.path)) return undefined;
-    const parsed = JSON.parse(readFileSync(this.path, "utf8")) as UsageCacheEntry;
-    if (
-      parsed === null ||
-      typeof parsed !== "object" ||
-      parsed.identity === null ||
-      typeof parsed.identity !== "object" ||
-      typeof parsed.identity.endpointUrl !== "string" ||
-      typeof parsed.identity.keySource !== "string"
-    ) {
-      return undefined;
+    try {
+      if (!existsSync(this.path)) return this.memory;
+      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as UsageCacheEntry;
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        parsed.identity === null ||
+        typeof parsed.identity !== "object" ||
+        typeof parsed.identity.endpointUrl !== "string" ||
+        typeof parsed.identity.keySource !== "string"
+      ) {
+        return this.memory;
+      }
+      this.memory = parsed;
+      return parsed;
+    } catch {
+      // File unavailable (broken state dir etc.): in-memory copy
+      // keeps gating working within this plugin instance.
+      return this.memory;
     }
-    return parsed;
   }
 
   async save(entry: UsageCacheEntry): Promise<void> {
+    // Storage-level monotonic guard (cross-process races the core
+    // re-read cannot fully close): never overwrite a newer stored
+    // observation with an older one.
+    try {
+      if (existsSync(this.path)) {
+        const current = JSON.parse(readFileSync(this.path, "utf8")) as UsageCacheEntry;
+        const currentFetched = current?.fetchedAtMs ?? current?.snapshot?.capturedAtMs;
+        const candidateFetched = entry.fetchedAtMs ?? entry.lastError?.atMs ?? 0;
+        if (currentFetched !== undefined && currentFetched > candidateFetched) {
+          this.memory = current;
+          return;
+        }
+      }
+    } catch {
+      // Unreadable current file: fall through to the write attempt.
+    }
+    this.memory = entry;
     mkdirSync(dirname(this.path), { recursive: true });
     const tmp = `${this.path}.tmp-${process.pid}`;
     writeFileSync(tmp, JSON.stringify(entry), "utf8");
@@ -58,7 +84,10 @@ export class FileUsageCache implements UsageCachePort {
 export class GateJournal {
   private size: number;
 
-  constructor(private readonly path: string) {
+  constructor(
+    private readonly path: string,
+    private readonly rotateBytes: number = JOURNAL_ROTATE_BYTES,
+  ) {
     try {
       this.size = existsSync(path) ? statSync(path).size : 0;
     } catch {
@@ -72,7 +101,7 @@ export class GateJournal {
       const line = JSON.stringify(record) + "\n";
       appendFileSync(this.path, line, "utf8");
       this.size += Buffer.byteLength(line, "utf8");
-      if (this.size > JOURNAL_ROTATE_BYTES) {
+      if (this.size > this.rotateBytes) {
         try {
           renameSync(this.path, `${this.path}.1`);
           this.size = 0;

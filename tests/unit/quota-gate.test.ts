@@ -144,7 +144,8 @@ describe("evaluateUsageGate decision table", () => {
     assert.equal(stale.windowStates["rolling"], "blind");
     assert.equal(stale.partialBlind, true);
     assert.equal(stale.decision, "allow");
-    assert.equal(stale.reason, "partial_blind");
+    // Both required windows blind => no usable evidence at all.
+    assert.equal(stale.reason, "quota_unknown");
   });
 
   test("invalid percent in snapshot is blind for required windows", () => {
@@ -165,6 +166,14 @@ describe("evaluateUsageGate decision table", () => {
     assert.equal(ev.decision, "allow");
     assert.equal(ev.reason, "quota_unknown");
     assert.equal(ev.partialBlind, false);
+  });
+
+  test("all windows blind/unknown is quota_unknown, still flagged partialBlind", () => {
+    const ev = evaluate(snap([win("rolling", 101)]));
+    assert.equal(ev.decision, "allow");
+    assert.equal(ev.reason, "quota_unknown");
+    assert.equal(ev.partialBlind, true);
+    assert.deepEqual(ev.remainingBoundsByWindow, {});
   });
 
   test("stale snapshot with valid resets stays usable and carries stale age", () => {
@@ -378,6 +387,121 @@ describe("getGateSnapshot", () => {
     assert.equal(out.snapshot?.windows[0]?.percent, 88);
     assert.equal(cache.saves.length, 0);
   });
+
+  test("concurrent late older fetch cannot overwrite a newer stored observation", async () => {
+    let stored: UsageCacheEntry | undefined;
+    const cache: UsageCachePort = {
+      async load() { return stored; },
+      async save(e) { stored = e; },
+    };
+    let release: ((v: ProviderUsageSnapshot) => void) | undefined;
+    const slowPromise = new Promise<ProviderUsageSnapshot>((res) => { release = res; });
+    const slowFetcher: UsageFetcherPort = { fetch: () => slowPromise };
+    const slowCall = getGateSnapshot({ ...baseInput, cache, fetcher: slowFetcher, nowMs: NOW });
+    const fast = await getGateSnapshot({
+      ...baseInput, cache, nowMs: NOW + 5000,
+      fetcher: { fetch: async () => snap([win("rolling", 10), win("weekly", 10)]) },
+    });
+    assert.equal(fast.snapshot?.windows[0]?.percent, 10);
+    release?.(snap([win("rolling", 90), win("weekly", 10)]));
+    await slowCall;
+    assert.equal(stored?.snapshot?.windows[0]?.percent, 10);
+  });
+
+  test("window reset during TTL forces refetch instead of serving fresh", async () => {
+    const cache = new FakeCache({
+      identity,
+      snapshot: snap([win("rolling", 50, NOW - 500), win("weekly", 10)]),
+      fetchedAtMs: NOW - 1000,
+      expiresAtMs: NOW + 299_000,
+    });
+    const { fetcher, state } = fakeFetcher(snap([win("rolling", 1), win("weekly", 10)]));
+    const out = await getGateSnapshot({ ...baseInput, cache, fetcher, nowMs: NOW });
+    assert.equal(state.calls, 1);
+    assert.equal(out.snapshot?.windows[0]?.percent, 1);
+  });
+
+  test("future expiresAtMs cannot bypass hard staleness", async () => {
+    const cache = new FakeCache({
+      identity,
+      snapshot: snap([win("rolling", 10), win("weekly", 20)]),
+      fetchedAtMs: NOW - 7_200_000,
+      expiresAtMs: NOW + 3_600_000,
+    });
+    const { fetcher, state } = fakeFetcher(snap([win("rolling", 2), win("weekly", 20)]));
+    const out = await getGateSnapshot({ ...baseInput, cache, fetcher, nowMs: NOW });
+    assert.equal(state.calls, 1);
+    assert.equal(out.snapshot?.windows[0]?.percent, 2);
+  });
+
+  test("empty-window cached snapshot is discarded and refetched", async () => {
+    const cache = new FakeCache({
+      identity,
+      snapshot: { capturedAtMs: NOW, windows: [] },
+      fetchedAtMs: NOW - 1000,
+      expiresAtMs: NOW + TTL,
+    });
+    const { fetcher, state } = fakeFetcher(snap([win("rolling", 3), win("weekly", 20)]));
+    const out = await getGateSnapshot({ ...baseInput, cache, fetcher, nowMs: NOW });
+    assert.equal(state.calls, 1);
+    assert.equal(out.snapshot?.windows[0]?.percent, 3);
+  });
+
+  test("deadline timeout falls back to stale snapshot with timeout kind", async () => {
+    const cache = new FakeCache({
+      identity,
+      snapshot: snap([win("rolling", 10), win("weekly", 20)]),
+      fetchedAtMs: NOW - TTL - 5000,
+      expiresAtMs: NOW - 5000,
+    });
+    const hanging: UsageFetcherPort = {
+      fetch: ({ signal }) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        }),
+    };
+    const out = await getGateSnapshot({ ...baseInput, cache, fetcher: hanging, nowMs: NOW, deadlineMs: 50 });
+    assert.equal(out.snapshot?.windows[0]?.percent, 10);
+    assert.equal(out.errorKind, "timeout");
+    assert.ok((out.staleAgeMs ?? 0) > TTL);
+  });
+
+  test("identity matrix: endpoint, label and negative-entry mismatches refetch", async () => {
+    const freshSnap = snap([win("rolling", 7), win("weekly", 20)]);
+    const endpointCache = new FakeCache({
+      identity: { ...identity, endpointUrl: "https://other.example/usage" },
+      snapshot: snap([win("rolling", 99), win("weekly", 20)]),
+      fetchedAtMs: NOW - 1000,
+      expiresAtMs: NOW + TTL,
+    });
+    const a = fakeFetcher(freshSnap);
+    const outA = await getGateSnapshot({ ...baseInput, cache: endpointCache, fetcher: a.fetcher, nowMs: NOW });
+    assert.equal(a.state.calls, 1);
+    assert.equal(outA.snapshot?.windows[0]?.percent, 7);
+
+    const labelCache = new FakeCache({
+      identity: { ...identity, credentialLabel: "Work" },
+      snapshot: snap([win("rolling", 99), win("weekly", 20)]),
+      fetchedAtMs: NOW - 1000,
+      expiresAtMs: NOW + TTL,
+    });
+    const b = fakeFetcher(freshSnap);
+    await getGateSnapshot({ ...baseInput, cache: labelCache, fetcher: b.fetcher, nowMs: NOW });
+    assert.equal(b.state.calls, 1);
+
+    const negativeCache = new FakeCache({
+      identity: { ...identity, endpointUrl: "https://other.example/usage" },
+      lastError: { kind: "unauthorized", atMs: NOW - 1000 },
+    });
+    const c = fakeFetcher(freshSnap);
+    const outC = await getGateSnapshot({ ...baseInput, cache: negativeCache, fetcher: c.fetcher, nowMs: NOW });
+    assert.equal(c.state.calls, 1);
+    assert.equal(outC.snapshot?.windows[0]?.percent, 7);
+  });
 });
 
 describe("gate evaluation journal", () => {
@@ -406,6 +530,19 @@ describe("gate evaluation journal", () => {
     assert.equal(serialized.includes("session"), false);
     assert.equal(serialized.includes("resetsAt"), false);
     assert.equal(serialized.includes("percent\""), false);
+  });
+
+  test("journal records the mode's actual decision (warn downgrades hypothetical block)", () => {
+    const base = {
+      evaluation: ev,
+      providerId: "opencode-go",
+      modelId: "muse-ember-1.1-free",
+      atMs: NOW,
+      thresholds,
+    };
+    assert.equal(gateEvaluationRecord({ ...base, mode: "observe" }).decision, "block");
+    assert.equal(gateEvaluationRecord({ ...base, mode: "warn" }).decision, "warn");
+    assert.equal(gateEvaluationRecord({ ...base, mode: "block" }).decision, "block");
   });
 
   test("summarizer counts modes, minima, blind and stale shares", () => {

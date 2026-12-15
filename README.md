@@ -132,7 +132,14 @@ Modes: `warn` (default; keyed session entry + model-facing note),
 `block` (opt-in; aborts the call before dispatch at the block
 threshold), `observe` (no session actions; evaluations are
 journalled for calibration), `off`. Unknown quota data always
-fails open. Plugin state lives in the XDG state dir
+fails open.
+
+**Activation stop-point:** user visibility of warn/block entries
+(CLI/TUI) is not yet verified on this host — see §4.4 of the
+design. Start in `observe`; enable `warn`/`block` only after
+verifying visibility on your client or explicitly accepting
+model-only visibility. A smoke run in observe mode does not
+satisfy this. Plugin state lives in the XDG state dir
 (`~/.local/state/modeltally/`): `usage-cache.json` and the
 `gate-evaluations.jsonl` journal — deletable, never sidecar data.
 The plugin writes nothing to the sidecar; its `modeltally_status`

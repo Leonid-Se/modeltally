@@ -9,6 +9,7 @@
 // evaluation-journal record per primary model call.
 
 import { Plugin } from "@opencode/plugin";
+import { assertSafeGoUsageUrl } from "../../../src/adapters/usage/go-usage.js";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ import {
   gateActionFor,
   gateEvaluationRecord,
   getGateSnapshot,
+  snapshotFromCacheEntry,
   summarizeGateEvaluations,
   type GateEvaluation,
   type GateMode,
@@ -145,31 +147,50 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
   };
 }
 
-function boundText(ev: GateEvaluation): string {
+function safeIso(ts: number): string {
+  try {
+    return new Date(ts).toISOString();
+  } catch {
+    return String(ts);
+  }
+}
+
+function validityText(ev: GateEvaluation, hardStaleMs: number): string {
+  return ev.observedAtMs !== undefined
+    ? ` Observed ${safeIso(ev.observedAtMs)}; entry valid until ${safeIso(ev.observedAtMs + hardStaleMs)}.`
+    : "";
+}
+
+function boundText(ev: GateEvaluation, hardStaleMs: number): string {
   const key = ev.tightestWindow ?? "?";
   const bound = key !== "?" ? ev.remainingBoundsByWindow[key] : undefined;
   const pct = bound !== undefined ? (Number(bound) / 1_000_000).toFixed(1).replace(/\.0$/, "") : "?";
   const resets = key !== "?" ? ev.resetsAtByWindow[key] : undefined;
-  const resetsText = resets !== undefined ? `, resets ${new Date(resets).toISOString()}` : "";
+  const resetsText = resets !== undefined ? `, resets ${safeIso(resets)}` : "";
   const staleText =
     ev.staleAgeMs !== undefined && ev.staleAgeMs > 0
       ? `, quota data ${Math.round(ev.staleAgeMs / 1000)}s old`
       : "";
-  return `${key} remaining ≤${pct}% (provider-floored upper bound)${resetsText}${staleText}`;
+  const partialText = ev.partialBlind
+    ? " (partial quota data: some required windows are unknown)"
+    : "";
+  return `${key} remaining ≤${pct}% (provider-floored upper bound)${resetsText}${staleText}${partialText}.${validityText(ev, hardStaleMs)}`;
 }
 
-function warnText(ev: GateEvaluation): string {
-  return `ModelTally quota warning: ${boundText(ev)}. Consider wrapping up or switching model soon.`;
+function warnText(ev: GateEvaluation, hardStaleMs: number): string {
+  return `ModelTally quota warning: ${boundText(ev, hardStaleMs)} Consider wrapping up or switching model soon.`;
 }
 
-function blockText(ev: GateEvaluation): string {
-  return `ModelTally quota block: ${boundText(ev)}. Model calls to opencode-go are blocked before dispatch until quota recovers. Switch to a model outside opencode-go, wait for the reset, or disable ModelTally ("-modeltally" in plugins config).`;
+function blockText(ev: GateEvaluation, hardStaleMs: number): string {
+  return `ModelTally quota block: ${boundText(ev, hardStaleMs)} Model calls to opencode-go are blocked before dispatch until quota recovers. Switch to a model outside opencode-go, wait for the reset, or disable ModelTally ("-modeltally" in plugins config).`;
 }
 
-function blindText(ev: GateEvaluation): string {
-  return ev.reason === "partial_blind"
-    ? "ModelTally quota: partial data — some required window state is unknown; enforcement uses incomplete quota data."
-    : "ModelTally quota: enforcement blind — quota data unavailable (fail-open: calls allowed).";
+function blindText(ev: GateEvaluation, hardStaleMs: number): string {
+  const base =
+    ev.reason === "partial_blind"
+      ? "ModelTally quota: partial data — some required window state is unknown; enforcement uses incomplete quota data."
+      : "ModelTally quota: enforcement blind — quota data unavailable (fail-open: calls allowed).";
+  return `${base}${validityText(ev, hardStaleMs)}`;
 }
 
 export default Plugin.define({
@@ -179,12 +200,19 @@ export default Plugin.define({
     const validated = validateOptions(optionsUnknown);
     const config: ResolvedConfig | undefined = "error" in validated ? undefined : validated;
     const hostVersion = ctx.app.version;
-    const inertReason =
+    let inertReason: string | undefined =
       hostVersion !== SUPPORTED_HOST_VERSION
         ? `unsupported host version ${hostVersion} (tested ${SUPPORTED_HOST_VERSION})`
         : config === undefined
           ? `invalid options: ${"error" in validated ? validated.error : "unknown"}`
           : undefined;
+    if (inertReason === undefined && config?.goUrl !== undefined) {
+      try {
+        assertSafeGoUsageUrl(config.goUrl);
+      } catch {
+        inertReason = "invalid goUrl option (must be https, or http on loopback)";
+      }
+    }
 
     const homeDir = homedir();
     const stateDir =
@@ -246,6 +274,7 @@ export default Plugin.define({
         ttlMs: config?.ttlMs ?? 300_000,
         hardStaleMs: config?.hardStaleMs ?? 3_600_000,
         negativeCacheMs: NEGATIVE_CACHE_MS,
+        deadlineMs: config?.hookBudgetMs ?? 3000,
       }).finally(() => {
         if (inFlight === p) inFlight = undefined;
       });
@@ -273,7 +302,23 @@ export default Plugin.define({
       try {
         result = await withDeadline(getSnapshotOnce(nowMs), config?.hookBudgetMs ?? 3000);
       } catch {
+        // Deadline lost: drop the hung flight so the next call
+        // retries instead of joining it forever, and fall back to
+        // any usable stale cache snapshot (identity-bound).
+        inFlight = undefined;
         result = { errorKind: "timeout" };
+        try {
+          const entry = await withDeadline(cache.load(), config?.hookBudgetMs ?? 3000);
+          const stale = snapshotFromCacheEntry(
+            entry,
+            resolveKey(nowMs).identity,
+            nowMs,
+            config?.hardStaleMs ?? 3_600_000,
+          );
+          if (stale !== undefined) result = { ...stale, errorKind: "timeout" };
+        } catch {
+          // Keep the timeout-only result.
+        }
       }
       const evaluation = evaluateUsageGate({
         ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
@@ -302,20 +347,33 @@ export default Plugin.define({
       return evaluation;
     }
 
-    async function putEntry(sessionID: string, value: string): Promise<void> {
+    // Entry operations are deadline-bounded: a hung entry API must
+    // never delay (or prevent) the gate outcome, block included.
+    async function boundedEntry(p: Promise<unknown>): Promise<void> {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("entry_deadline")), config?.hookBudgetMs ?? 3000);
+      });
+      p.catch(() => {});
       try {
-        await ctx.session.instructions.entry.put({ sessionID, key: ENTRY_KEY, value });
+        await Promise.race([p, timeout]);
       } catch {
-        // Entry failures never change the gate outcome.
+        // Entry failures/timeouts never change the gate outcome.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
     }
 
+    async function putEntry(sessionID: string, value: string): Promise<void> {
+      await boundedEntry(
+        Promise.resolve().then(() => ctx.session.instructions.entry.put({ sessionID, key: ENTRY_KEY, value })),
+      );
+    }
+
     async function removeEntry(sessionID: string): Promise<void> {
-      try {
-        await ctx.session.instructions.entry.remove({ sessionID, key: ENTRY_KEY });
-      } catch {
-        // Best-effort cleanup.
-      }
+      await boundedEntry(
+        Promise.resolve().then(() => ctx.session.instructions.entry.remove({ sessionID, key: ENTRY_KEY })),
+      );
     }
 
     const registrations: Array<{ dispose?: () => Promise<void> | void }> = [];
@@ -326,36 +384,47 @@ export default Plugin.define({
           await ctx.session.hook(
             "context",
             async (event) => {
-              const evaluation = await evaluateNow(event);
-              if (config.mode === "observe") return;
-              const action = gateActionFor(config.mode, evaluation);
-              if (action === "block") {
-                await putEntry(event.sessionID, blockText(evaluation));
-                markedSessions.add(event.sessionID);
-                throw new Error(blockText(evaluation));
-              }
-              if (action === "warn") {
-                await putEntry(event.sessionID, warnText(evaluation));
-                markedSessions.add(event.sessionID);
-                event.system.push({
-                  type: "text",
-                  text: `ModelTally quota warning: ${evaluation.tightestWindow ?? "?"} is at or below the warn threshold. See the modeltally-quota context entry.`,
-                });
-                return;
-              }
-              if (evaluation.reason === "partial_blind") {
-                await putEntry(event.sessionID, blindText(evaluation));
-                markedSessions.add(event.sessionID);
-                return;
-              }
-              if (evaluation.reason === "quota_unknown" && config.mode === "block") {
-                await putEntry(event.sessionID, blindText(evaluation));
-                markedSessions.add(event.sessionID);
-                return;
-              }
-              if (markedSessions.has(event.sessionID)) {
-                await removeEntry(event.sessionID);
-                markedSessions.delete(event.sessionID);
+              try {
+                const evaluation = await evaluateNow(event);
+                if (config.mode === "observe") return;
+                const action = gateActionFor(config.mode, evaluation);
+                if (action === "block") {
+                  await putEntry(event.sessionID, blockText(evaluation, config.hardStaleMs));
+                  markedSessions.add(event.sessionID);
+                  const blockError = new Error(blockText(evaluation, config.hardStaleMs)) as Error & {
+                    modeltallyBlock?: boolean;
+                  };
+                  blockError.modeltallyBlock = true;
+                  throw blockError;
+                }
+                if (action === "warn") {
+                  await putEntry(event.sessionID, warnText(evaluation, config.hardStaleMs));
+                  markedSessions.add(event.sessionID);
+                  event.system.push({
+                    type: "text",
+                    text: `ModelTally quota warning: ${evaluation.tightestWindow ?? "?"} is at or below the warn threshold. See the modeltally-quota context entry.`,
+                  });
+                  return;
+                }
+                if (evaluation.reason === "partial_blind") {
+                  await putEntry(event.sessionID, blindText(evaluation, config.hardStaleMs));
+                  markedSessions.add(event.sessionID);
+                  return;
+                }
+                if (evaluation.reason === "quota_unknown" && config.mode === "block") {
+                  await putEntry(event.sessionID, blindText(evaluation, config.hardStaleMs));
+                  markedSessions.add(event.sessionID);
+                  return;
+                }
+                if (markedSessions.has(event.sessionID)) {
+                  await removeEntry(event.sessionID);
+                  markedSessions.delete(event.sessionID);
+                }
+              } catch (err) {
+                // Only the deliberate quota block escapes; every
+                // internal failure fails open (the call proceeds).
+                if ((err as { modeltallyBlock?: boolean })?.modeltallyBlock === true) throw err;
+                console.error(`[modeltally] hook failed open: ${err instanceof Error ? err.name : "Error"}`);
               }
             },
             { providerID: GO_QUOTA_POLICY.providerId },
@@ -367,10 +436,14 @@ export default Plugin.define({
       try {
         registrations.push(
           await ctx.session.hook("context", async (event) => {
-            if (!markedSessions.has(event.sessionID)) return;
-            if (event.model !== undefined && event.model.providerID !== GO_QUOTA_POLICY.providerId) {
-              await removeEntry(event.sessionID);
-              markedSessions.delete(event.sessionID);
+            try {
+              if (!markedSessions.has(event.sessionID)) return;
+              if (event.model !== undefined && event.model.providerID !== GO_QUOTA_POLICY.providerId) {
+                await removeEntry(event.sessionID);
+                markedSessions.delete(event.sessionID);
+              }
+            } catch (err) {
+              console.error(`[modeltally] cleanup hook failed open: ${err instanceof Error ? err.name : "Error"}`);
             }
           }),
         );
@@ -427,14 +500,18 @@ export default Plugin.define({
         return { ...base, quota: { decision: null, reason: inertReason ?? "mode_off" } };
       }
       const nowMs = Date.now();
-      let result: GateSnapshotResult;
+      // Status is cache-only: it never fetches and writes nothing
+      // (no cache saves, no journal appends) — quota_unknown when
+      // no usable cached snapshot exists.
+      let result: GateSnapshotResult | undefined;
       try {
-        result = await withDeadline(getSnapshotOnce(nowMs), Math.max(config.hookBudgetMs, 10_000));
+        const entry = await cache.load();
+        result = snapshotFromCacheEntry(entry, resolveKey(nowMs).identity, nowMs, config.hardStaleMs);
       } catch {
-        result = { errorKind: "timeout" };
+        result = undefined;
       }
       const evaluation = evaluateUsageGate({
-        ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+        ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
         nowMs,
         thresholds: {
           warnRemainingPercent: config.warnRemainingPercent,
@@ -442,7 +519,7 @@ export default Plugin.define({
         },
         policy: GO_QUOTA_POLICY,
         ttlMs: config.ttlMs,
-        ...(result.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
+        ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
       });
       return {
         ...base,
@@ -459,7 +536,7 @@ export default Plugin.define({
           unhandledWindows: evaluation.unhandledWindows,
           observedAtMs: evaluation.observedAtMs ?? null,
           staleAgeMs: evaluation.staleAgeMs ?? null,
-          ...(result.errorKind !== undefined ? { errorKind: result.errorKind } : {}),
+          ...(result?.errorKind !== undefined ? { errorKind: result.errorKind } : {}),
         },
       };
     }
@@ -491,17 +568,17 @@ export default Plugin.define({
       console.error(`[modeltally] status tool registration failed: ${err instanceof Error ? err.name : "Error"}`);
     }
 
-    return () => {
-      for (const registration of registrations) {
+    return async () => {
+      const disposals = registrations.map(async (registration) => {
         try {
-          void registration.dispose?.();
+          await registration.dispose?.();
         } catch {
           // Disposal is best-effort.
         }
-      }
-      const pending = [...markedSessions].map((sessionID) => removeEntry(sessionID));
+      });
+      const removals = [...markedSessions].map((sessionID) => removeEntry(sessionID));
       markedSessions.clear();
-      void Promise.allSettled(pending);
+      await Promise.allSettled([...removals, ...disposals]);
     };
   },
 });

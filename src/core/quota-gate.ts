@@ -84,15 +84,40 @@ function identityEquals(a: CacheIdentity, b: CacheIdentity): boolean {
 
 function validSnapshot(s: ProviderUsageSnapshot | undefined): s is ProviderUsageSnapshot {
   if (s === undefined || !Number.isFinite(s.capturedAtMs)) return false;
-  if (!Array.isArray(s.windows)) return false;
+  if (!Array.isArray(s.windows) || s.windows.length === 0) return false;
   return s.windows.every(
     (w) =>
       typeof w.key === "string" &&
       typeof w.percent === "number" &&
       Number.isFinite(w.percent) &&
       w.percent >= 0 &&
-      w.percent <= 100,
+      w.percent <= 100 &&
+      (w.resetsAtMs === undefined ||
+        (Number.isFinite(w.resetsAtMs) && Math.abs(w.resetsAtMs) <= 8_640_000_000_000_000)),
   );
+}
+
+/**
+ * Cache-only snapshot for callers that must not fetch (plugin
+ * status tool): identity-matching, valid, within hard staleness.
+ */
+export function snapshotFromCacheEntry(
+  entry: UsageCacheEntry | undefined,
+  identity: CacheIdentity,
+  nowMs: number,
+  hardStaleMs: number,
+): GateSnapshotResult | undefined {
+  if (entry === undefined || !identityEquals(entry.identity, identity)) return undefined;
+  if (entry.snapshot === undefined || !validSnapshot(entry.snapshot)) return undefined;
+  const fetchedAtMs = entry.fetchedAtMs ?? entry.snapshot.capturedAtMs;
+  if (fetchedAtMs > nowMs + 60_000) return undefined;
+  const ageMs = nowMs - fetchedAtMs;
+  if (ageMs < 0 || ageMs > hardStaleMs) return undefined;
+  return {
+    snapshot: entry.snapshot,
+    staleAgeMs: ageMs,
+    ...(entry.lastError !== undefined ? { errorKind: entry.lastError.kind } : {}),
+  };
 }
 
 function errorKindOf(err: unknown): string {
@@ -110,8 +135,9 @@ function errorKindOf(err: unknown): string {
  * with TTL, hard staleness, negative caching and monotonic saves.
  * Cache I/O is best-effort: a load/save failure never discards a
  * valid fetch and never throws out of this function for cache
- * reasons. Single-flight and the hook deadline race live in the
- * caller (plugin), not here.
+ * reasons. Single-flight lives in the caller (plugin); the fetch
+ * deadline (when given) is enforced here by race + abort, falling
+ * back to a stale snapshot within hard staleness on timeout.
  */
 export async function getGateSnapshot(input: {
   readonly fetcher: UsageFetcherPort;
@@ -122,6 +148,7 @@ export async function getGateSnapshot(input: {
   readonly hardStaleMs: number;
   readonly negativeCacheMs: number;
   readonly signal?: AbortSignal;
+  readonly deadlineMs?: number;
 }): Promise<GateSnapshotResult> {
   const { nowMs, ttlMs, hardStaleMs, negativeCacheMs, identity } = input;
   let entry: UsageCacheEntry | undefined;
@@ -144,8 +171,19 @@ export async function getGateSnapshot(input: {
   const snapshot = entry?.snapshot;
   const ageMs =
     snapshot !== undefined && fetchedAtMs !== undefined ? nowMs - fetchedAtMs : undefined;
-  const expiresAtMs = entry?.expiresAtMs ?? (fetchedAtMs !== undefined ? fetchedAtMs + ttlMs : undefined);
-  if (snapshot !== undefined && expiresAtMs !== undefined && nowMs < expiresAtMs && (ageMs ?? 0) >= 0) {
+  // Freshness is age-based (stored expiresAtMs is advisory only and
+  // never extends past hard staleness), and a snapshot whose window
+  // already reset is never fresh (§5.2 rule 3) — refetch instead.
+  const resetExpired =
+    snapshot?.windows.some((w) => w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) ?? false;
+  if (
+    snapshot !== undefined &&
+    ageMs !== undefined &&
+    ageMs >= 0 &&
+    ageMs < ttlMs &&
+    ageMs <= hardStaleMs &&
+    !resetExpired
+  ) {
     return { snapshot, staleAgeMs: 0 };
   }
   const lastError = entry?.lastError;
@@ -160,11 +198,48 @@ export async function getGateSnapshot(input: {
       ? { snapshot: staleUsable, staleAgeMs: ageMs ?? 0, errorKind: lastError?.kind }
       : { errorKind: lastError?.kind ?? "fetch_failed" };
   }
+  // Monotonic save: re-read at save time so a later-completing
+  // older fetch cannot clobber a newer stored observation (the
+  // file cache re-checks again at write time for cross-process
+  // races). Save failures are best-effort.
+  const saveMonotonic = async (candidate: UsageCacheEntry): Promise<void> => {
+    let current: UsageCacheEntry | undefined;
+    try {
+      current = await input.cache.load();
+    } catch {
+      current = undefined;
+    }
+    const currentFetched =
+      current !== undefined && identityEquals(current.identity, identity)
+        ? (current.fetchedAtMs ?? current.snapshot?.capturedAtMs)
+        : undefined;
+    const candidateFetched = candidate.fetchedAtMs ?? candidate.lastError?.atMs ?? 0;
+    if (currentFetched !== undefined && currentFetched > candidateFetched) return;
+    await input.cache.save(candidate);
+  };
   try {
-    const fresh = await input.fetcher.fetch({
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fetchPromise = input.fetcher.fetch({
       nowMs,
-      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      signal: input.signal ?? controller.signal,
     });
+    let fresh: ProviderUsageSnapshot;
+    try {
+      if (input.deadlineMs !== undefined) {
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(Object.assign(new Error("fetch deadline"), { kind: "timeout" }));
+          }, input.deadlineMs);
+        });
+        fresh = await Promise.race([fetchPromise, timeoutPromise]);
+      } else {
+        fresh = await fetchPromise;
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
     if (!validSnapshot(fresh)) {
       throw Object.assign(new Error("go usage: invalid snapshot"), { kind: "invalid_payload" });
     }
@@ -174,15 +249,10 @@ export async function getGateSnapshot(input: {
       fetchedAtMs: nowMs,
       expiresAtMs: nowMs + ttlMs,
     };
-    // Monotonic save: a later-completing older fetch must not
-    // clobber a newer stored observation.
-    const existingFetched = entry?.fetchedAtMs;
-    if (existingFetched === undefined || existingFetched <= nowMs) {
-      try {
-        await input.cache.save(newEntry);
-      } catch {
-        // Best-effort: the fresh result stands regardless.
-      }
+    try {
+      await saveMonotonic(newEntry);
+    } catch {
+      // Best-effort: the fresh result stands regardless.
     }
     return { snapshot: fresh, staleAgeMs: 0 };
   } catch (err) {
@@ -195,7 +265,7 @@ export async function getGateSnapshot(input: {
         ...(entry?.expiresAtMs !== undefined ? { expiresAtMs: entry.expiresAtMs } : {}),
         lastError: { kind, atMs: nowMs },
       };
-      await input.cache.save(negEntry);
+      await saveMonotonic(negEntry);
     } catch {
       // Best-effort negative caching.
     }
@@ -305,14 +375,18 @@ export function evaluateUsageGate(input: {
     if (bound <= blockScaled) decision = "block";
     else if (bound <= warnScaled && decision === "allow") decision = "warn";
   }
+  // No usable window at all is unknown, not merely partial: there
+  // is no quota evidence to evaluate (§9 all-blind pin).
   const reason =
-    decision === "block"
-      ? "block_threshold"
-      : decision === "warn"
-        ? "warn_threshold"
-        : partialBlind
-          ? "partial_blind"
-          : "within_thresholds";
+    Object.keys(bounds).length === 0
+      ? "quota_unknown"
+      : decision === "block"
+        ? "block_threshold"
+        : decision === "warn"
+          ? "warn_threshold"
+          : partialBlind
+            ? "partial_blind"
+            : "within_thresholds";
   const policyKeys = new Set(policy.windows.map((w) => w.key));
   return {
     decision,
@@ -373,13 +447,26 @@ export function gateEvaluationRecord(input: {
   readonly thresholds: GateThresholds;
 }): GateEvaluationRecord {
   const { evaluation } = input;
+  // The recorded decision is the mode's actual decision: in warn
+  // mode a block-threshold evaluation records "warn" (what the
+  // plugin did); only observe records the hypothetical pure
+  // decision. Replay recomputes from stored bounds regardless.
+  const action = gateActionFor(input.mode, evaluation);
+  const recordedDecision: GateDecision =
+    input.mode === "observe"
+      ? evaluation.decision
+      : action === "block"
+        ? "block"
+        : action === "warn"
+          ? "warn"
+          : "allow";
   return {
     v: 1,
     atMs: input.atMs,
     mode: input.mode,
     providerId: input.providerId,
     modelId: input.modelId,
-    decision: evaluation.decision,
+    decision: recordedDecision,
     reason: evaluation.reason,
     thresholds: { ...input.thresholds },
     windows: Object.entries(evaluation.windowStates).map(([key, state]) => ({
