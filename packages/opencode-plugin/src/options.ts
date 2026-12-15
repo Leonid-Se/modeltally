@@ -1,0 +1,133 @@
+// Shared pure plugin-options validator (tui-quota-indicator §5d):
+// one options object reaches every part (server/TUI/GUI) from the
+// single `{package, options}` config entry. The known-key set is
+// the union of gate keys (server semantics, unchanged) and display
+// keys (indicator style/poll/fallback, read by UI parts only);
+// an unknown key still makes the validating part inert. This
+// module imports no Plugin API so UI bundles can share it.
+
+import type { GateMode } from "../../../src/core/quota-gate.js";
+
+export type IndicatorStyle = "digits" | "ring" | "digits+ring" | "off";
+
+export interface ResolvedConfig {
+  readonly mode: GateMode;
+  readonly warnRemainingPercent: number;
+  readonly blockRemainingPercent: number;
+  readonly ttlMs: number;
+  readonly hardStaleMs: number;
+  readonly hookBudgetMs: number;
+  readonly goUrl?: string;
+  readonly apiKeyEnv?: string;
+  readonly dbPath?: string;
+  readonly indicatorStyle: IndicatorStyle;
+  readonly indicatorPollSeconds: number;
+  readonly indicatorHostFallback: boolean;
+}
+
+const KNOWN_OPTIONS = new Set([
+  "mode",
+  "warnRemainingPercent",
+  "blockRemainingPercent",
+  "usageTtlSeconds",
+  "usageHardStaleSeconds",
+  "hookBudgetMs",
+  "goUrl",
+  "apiKeyEnv",
+  "dbPath",
+  "indicatorStyle",
+  "indicatorPollSeconds",
+  "indicatorHostFallback",
+]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function optNumber(raw: Record<string, unknown>, key: string, fallback: number): number | string {
+  const v = raw[key];
+  if (v === undefined) return fallback;
+  return typeof v === "number" && Number.isFinite(v) ? v : `${key} must be a finite number`;
+}
+
+function optInt(
+  raw: Record<string, unknown>,
+  key: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number | string {
+  const v = optNumber(raw, key, fallback);
+  if (typeof v === "string") return v;
+  if (!Number.isInteger(v) || v < min || v > max) return `${key} must be an integer in [${min}, ${max}]`;
+  return v;
+}
+
+function optString(raw: Record<string, unknown>, key: string): string | undefined | string {
+  const v = raw[key];
+  if (v === undefined) return undefined;
+  return typeof v === "string" && v !== "" ? v : `${key} must be a non-empty string`;
+}
+
+export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonly error: string } {
+  const raw = rawUnknown === undefined ? {} : rawUnknown;
+  if (!isRecord(raw)) return { error: "options must be an object" };
+  for (const key of Object.keys(raw)) {
+    if (!KNOWN_OPTIONS.has(key)) return { error: `unknown option: ${key}` };
+  }
+  const modeRaw = raw["mode"] === undefined ? "warn" : raw["mode"];
+  if (modeRaw !== "warn" && modeRaw !== "block" && modeRaw !== "observe" && modeRaw !== "off") {
+    return { error: "mode must be warn|block|observe|off" };
+  }
+  const warn = optNumber(raw, "warnRemainingPercent", 20);
+  if (typeof warn === "string") return { error: warn };
+  if (!(warn > 0 && warn <= 100)) return { error: "warnRemainingPercent must be in (0, 100]" };
+  const block = optNumber(raw, "blockRemainingPercent", 5);
+  if (typeof block === "string") return { error: block };
+  if (!(block >= 0 && block < warn)) {
+    return { error: "blockRemainingPercent must be >= 0 and < warnRemainingPercent" };
+  }
+  const ttl = optInt(raw, "usageTtlSeconds", 300, 10, 86400);
+  if (typeof ttl === "string") return { error: ttl };
+  const hard = optInt(raw, "usageHardStaleSeconds", 3600, 11, 604800);
+  if (typeof hard === "string") return { error: hard };
+  if (hard <= ttl) return { error: "usageHardStaleSeconds must be > usageTtlSeconds" };
+  const budget = optInt(raw, "hookBudgetMs", 3000, 100, 30000);
+  if (typeof budget === "string") return { error: budget };
+  const goUrl = optString(raw, "goUrl");
+  if (typeof goUrl === "string" && raw["goUrl"] !== undefined && goUrl === "goUrl must be a non-empty string") {
+    return { error: goUrl };
+  }
+  const apiKeyEnv = optString(raw, "apiKeyEnv");
+  if (typeof apiKeyEnv === "string" && raw["apiKeyEnv"] !== undefined && apiKeyEnv === "apiKeyEnv must be a non-empty string") {
+    return { error: apiKeyEnv };
+  }
+  const dbPath = optString(raw, "dbPath");
+  if (typeof dbPath === "string" && raw["dbPath"] !== undefined && dbPath === "dbPath must be a non-empty string") {
+    return { error: dbPath };
+  }
+  const styleRaw = raw["indicatorStyle"] === undefined ? "digits" : raw["indicatorStyle"];
+  if (styleRaw !== "digits" && styleRaw !== "ring" && styleRaw !== "digits+ring" && styleRaw !== "off") {
+    return { error: "indicatorStyle must be digits|ring|digits+ring|off" };
+  }
+  const poll = optInt(raw, "indicatorPollSeconds", 30, 10, 600);
+  if (typeof poll === "string") return { error: poll };
+  const hostFallbackRaw = raw["indicatorHostFallback"] === undefined ? false : raw["indicatorHostFallback"];
+  if (typeof hostFallbackRaw !== "boolean") {
+    return { error: "indicatorHostFallback must be a boolean" };
+  }
+  return {
+    mode: modeRaw,
+    warnRemainingPercent: warn,
+    blockRemainingPercent: block,
+    ttlMs: ttl * 1000,
+    hardStaleMs: hard * 1000,
+    hookBudgetMs: budget,
+    ...(typeof goUrl === "string" && raw["goUrl"] !== undefined ? { goUrl } : {}),
+    ...(typeof apiKeyEnv === "string" && raw["apiKeyEnv"] !== undefined ? { apiKeyEnv } : {}),
+    ...(typeof dbPath === "string" && raw["dbPath"] !== undefined ? { dbPath } : {}),
+    indicatorStyle: styleRaw,
+    indicatorPollSeconds: poll,
+    indicatorHostFallback: hostFallbackRaw,
+  };
+}

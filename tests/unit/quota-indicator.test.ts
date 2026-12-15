@@ -249,11 +249,11 @@ describe("isQuotaIndicatorState", () => {
     assert.equal(isQuotaIndicatorState(withBlindBound), false);
     const missingBound: QuotaIndicatorState = {
       ...s,
-      windows: s.windows.map((w) => {
-        if (w.key !== "weekly") return w;
-        const { remainingBoundScaled: _drop, ...rest } = w;
-        return rest;
-      }),
+      windows: s.windows.map((w) =>
+        w.key === "weekly"
+          ? { key: w.key, state: w.state, ...(w.resetsAtMs !== undefined ? { resetsAtMs: w.resetsAtMs } : {}) }
+          : w,
+      ),
     };
     assert.equal(isQuotaIndicatorState(missingBound), false);
   });

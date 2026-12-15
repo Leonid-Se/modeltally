@@ -3,6 +3,10 @@ node_modules/
 dist/
 build/
 coverage/
+# exception: the plugin's prebuilt GUI bundle is a committed artifact
+!packages/opencode-plugin/dist/
+packages/opencode-plugin/dist/*
+!packages/opencode-plugin/dist/gui-experimental.cjs
 
 # Local databases and derived caches (rebuildable, never committed)
 *.db
