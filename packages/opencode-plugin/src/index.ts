@@ -9,10 +9,10 @@
 // evaluation-journal record per primary model call.
 
 import { Plugin } from "@opencode/plugin";
-import { assertSafeGoUsageUrl } from "../../../src/adapters/usage/go-usage.js";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import {
   GO_QUOTA_POLICY,
   evaluateUsageGate,
@@ -21,13 +21,13 @@ import {
   getGateSnapshot,
   snapshotFromCacheEntry,
   summarizeGateEvaluations,
+  type CacheIdentity,
   type GateEvaluation,
   type GateMode,
   type GateSnapshotResult,
-  type UsageFetcherPort,
 } from "../../../src/core/quota-gate.js";
 import { computeRecommendations } from "../../../src/core/recommend.js";
-import { fetchGoUsage, GoUsageError } from "../../../src/adapters/usage/go-usage.js";
+import { assertSafeGoUsageUrl, DEFAULT_GO_USAGE_URL, fetchGoUsage, GoUsageError } from "../../../src/adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/adapters/usage/key.js";
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
 import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
@@ -48,7 +48,6 @@ interface ResolvedConfig {
   readonly goUrl?: string;
   readonly apiKeyEnv?: string;
   readonly dbPath?: string;
-  readonly stateDir?: string;
 }
 
 const KNOWN_OPTIONS = new Set([
@@ -61,7 +60,6 @@ const KNOWN_OPTIONS = new Set([
   "goUrl",
   "apiKeyEnv",
   "dbPath",
-  "stateDir",
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -94,11 +92,12 @@ function optString(raw: Record<string, unknown>, key: string): string | undefine
 }
 
 export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonly error: string } {
-  const raw = isRecord(rawUnknown) ? rawUnknown : {};
+  const raw = rawUnknown === undefined ? {} : rawUnknown;
+  if (!isRecord(raw)) return { error: "options must be an object" };
   for (const key of Object.keys(raw)) {
     if (!KNOWN_OPTIONS.has(key)) return { error: `unknown option: ${key}` };
   }
-  const modeRaw = raw["mode"] ?? "warn";
+  const modeRaw = raw["mode"] === undefined ? "warn" : raw["mode"];
   if (modeRaw !== "warn" && modeRaw !== "block" && modeRaw !== "observe" && modeRaw !== "off") {
     return { error: "mode must be warn|block|observe|off" };
   }
@@ -129,10 +128,6 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
   if (typeof dbPath === "string" && raw["dbPath"] !== undefined && dbPath === "dbPath must be a non-empty string") {
     return { error: dbPath };
   }
-  const stateDir = optString(raw, "stateDir");
-  if (typeof stateDir === "string" && raw["stateDir"] !== undefined && stateDir === "stateDir must be a non-empty string") {
-    return { error: stateDir };
-  }
   return {
     mode: modeRaw,
     warnRemainingPercent: warn,
@@ -143,7 +138,6 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
     ...(typeof goUrl === "string" && raw["goUrl"] !== undefined ? { goUrl } : {}),
     ...(typeof apiKeyEnv === "string" && raw["apiKeyEnv"] !== undefined ? { apiKeyEnv } : {}),
     ...(typeof dbPath === "string" && raw["dbPath"] !== undefined ? { dbPath } : {}),
-    ...(typeof stateDir === "string" && raw["stateDir"] !== undefined ? { stateDir } : {}),
   };
 }
 
@@ -164,7 +158,7 @@ function validityText(ev: GateEvaluation, hardStaleMs: number): string {
 function boundText(ev: GateEvaluation, hardStaleMs: number): string {
   const key = ev.tightestWindow ?? "?";
   const bound = key !== "?" ? ev.remainingBoundsByWindow[key] : undefined;
-  const pct = bound !== undefined ? (Number(bound) / 1_000_000).toFixed(1).replace(/\.0$/, "") : "?";
+  const pct = bound !== undefined ? Number(bound) / 1_000_000 : "?";
   const resets = key !== "?" ? ev.resetsAtByWindow[key] : undefined;
   const resetsText = resets !== undefined ? `, resets ${safeIso(resets)}` : "";
   const staleText =
@@ -177,8 +171,17 @@ function boundText(ev: GateEvaluation, hardStaleMs: number): string {
   return `${key} remaining ≤${pct}% (provider-floored upper bound)${resetsText}${staleText}${partialText}.${validityText(ev, hardStaleMs)}`;
 }
 
-function warnText(ev: GateEvaluation, hardStaleMs: number): string {
-  return `ModelTally quota warning: ${boundText(ev, hardStaleMs)} Consider wrapping up or switching model soon.`;
+function warnThresholdText(ev: GateEvaluation, config: ResolvedConfig): string {
+  return ev.decision === "block"
+    ? `block threshold (${config.blockRemainingPercent}%)`
+    : `warn threshold (${config.warnRemainingPercent}%)`;
+}
+
+function warnText(ev: GateEvaluation, config: ResolvedConfig): string {
+  const strong = ev.decision === "block"
+    ? `${warnThresholdText(ev, config)} reached; warn mode allows this call. `
+    : "";
+  return `ModelTally quota warning: ${strong}${boundText(ev, config.hardStaleMs)} Consider wrapping up or switching model soon.`;
 }
 
 function blockText(ev: GateEvaluation, hardStaleMs: number): string {
@@ -191,6 +194,42 @@ function blindText(ev: GateEvaluation, hardStaleMs: number): string {
       ? "ModelTally quota: partial data — some required window state is unknown; enforcement uses incomplete quota data."
       : "ModelTally quota: enforcement blind — quota data unavailable (fail-open: calls allowed).";
   return `${base}${validityText(ev, hardStaleMs)}`;
+}
+
+function hookDeadline(ms: number) {
+  const end = performance.now() + ms;
+  const controller = new AbortController();
+  let expire!: () => void;
+  const elapsed = new Promise<undefined>((resolve) => {
+    expire = () => {
+      controller.abort();
+      resolve(undefined);
+    };
+  });
+  const timer = setTimeout(expire, Math.max(0, end - performance.now()));
+  return {
+    signal: controller.signal,
+    wait<T>(operation: Promise<T>): Promise<T | undefined> {
+      if (performance.now() >= end) expire();
+      return Promise.race([elapsed, operation]);
+    },
+    close: () => clearTimeout(timer),
+  };
+}
+
+type HookDeadline = ReturnType<typeof hookDeadline>;
+
+function readKeyOffThread(sourceDbPath: string, signal?: AbortSignal): Promise<GoUsageKeyResolution> {
+  signal?.throwIfAborted();
+  const workerFile = import.meta.url.endsWith(".ts") ? "./credential-worker.ts" : "./credential-worker.js";
+  const worker = new Worker(new URL(workerFile, import.meta.url), { workerData: sourceDbPath, env: {} });
+  const abort = () => { void worker.terminate().catch(() => {}); };
+  signal?.addEventListener("abort", abort, { once: true });
+  return new Promise<GoUsageKeyResolution>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => reject(new Error("credential reader exited")));
+  }).finally(() => signal?.removeEventListener("abort", abort));
 }
 
 export default Plugin.define({
@@ -206,17 +245,19 @@ export default Plugin.define({
         : config === undefined
           ? `invalid options: ${"error" in validated ? validated.error : "unknown"}`
           : undefined;
+    let inertKind = hostVersion !== SUPPORTED_HOST_VERSION ? "unsupported_host_version" : "invalid_options";
     if (inertReason === undefined && config?.goUrl !== undefined) {
       try {
         assertSafeGoUsageUrl(config.goUrl);
       } catch {
         inertReason = "invalid goUrl option (must be https, or http on loopback)";
+        inertKind = "invalid_go_url";
       }
     }
+    if (inertReason !== undefined) console.error(`[modeltally] inert: ${inertKind}`);
 
     const homeDir = homedir();
-    const stateDir =
-      config?.stateDir ?? resolveStateDir({ env: process.env, homeDir });
+    const stateDir = resolveStateDir({ env: process.env, homeDir });
     const resolvedPaths = resolvePaths({
       ...(config?.dbPath !== undefined ? { explicitDbPath: config.dbPath } : {}),
       env: process.env,
@@ -229,52 +270,82 @@ export default Plugin.define({
 
     const cache = new FileUsageCache(join(stateDir, "usage-cache.json"));
     const journal = new GateJournal(join(stateDir, "gate-evaluations.jsonl"));
-    const markedSessions = new Set<string>();
+    type EntryState = { generation: number; value: string | undefined; pending: number; warned: boolean };
+    const entries = new Map<string, EntryState>();
+    let disposed = false;
 
     let keyMemo: { readonly atMs: number; readonly resolution: GoUsageKeyResolution } | undefined;
-    function resolveKey(nowMs: number): GoUsageKeyResolution {
+    async function resolveKey(nowMs: number, signal?: AbortSignal): Promise<GoUsageKeyResolution> {
       if (keyMemo !== undefined && nowMs - keyMemo.atMs >= 0 && nowMs - keyMemo.atMs < KEY_MEMO_MS) {
         return keyMemo.resolution;
       }
-      const resolution = resolveGoUsageApiKey({
+      let resolution = resolveGoUsageApiKey({
         config: {
           ...(config?.goUrl !== undefined ? { goUrl: config.goUrl } : {}),
           ...(config?.apiKeyEnv !== undefined ? { apiKeyEnv: config.apiKeyEnv } : {}),
         },
         env: process.env,
-        ...(sourceDbPath !== undefined ? { sourceDbPath } : {}),
       });
-      keyMemo = { atMs: nowMs, resolution };
+      if (resolution.apiKey === undefined && sourceDbPath !== undefined &&
+          (config?.goUrl === undefined || config.goUrl === DEFAULT_GO_USAGE_URL)) {
+        resolution = await readKeyOffThread(sourceDbPath, signal);
+      }
+      if (!signal?.aborted && (keyMemo === undefined || keyMemo.atMs <= nowMs)) {
+        keyMemo = { atMs: nowMs, resolution };
+      }
       return resolution;
     }
 
-    const fetcher: UsageFetcherPort = {
-      async fetch({ nowMs, signal }) {
-        const { apiKey } = resolveKey(nowMs);
-        if (apiKey === undefined || apiKey === "") {
-          throw new GoUsageError("go usage: API key is empty", "invalid_key");
-        }
-        return fetchGoUsage({
-          apiKey,
-          capturedAtMs: nowMs,
-          ...(config?.goUrl !== undefined ? { url: config.goUrl } : {}),
-          ...(signal !== undefined ? { signal } : {}),
-        });
-      },
-    };
-
     let inFlight: Promise<GateSnapshotResult> | undefined;
-    function getSnapshotOnce(nowMs: number): Promise<GateSnapshotResult> {
+    function getSnapshotOnce(nowMs: number, budget: HookDeadline, settings: ResolvedConfig): Promise<GateSnapshotResult> {
       if (inFlight !== undefined) return inFlight;
-      const p = getGateSnapshot({
-        fetcher,
-        cache,
-        identity: resolveKey(nowMs).identity,
-        nowMs,
-        ttlMs: config?.ttlMs ?? 300_000,
-        hardStaleMs: config?.hardStaleMs ?? 3_600_000,
-        negativeCacheMs: NEGATIVE_CACHE_MS,
-        deadlineMs: config?.hookBudgetMs ?? 3000,
+      let identity: CacheIdentity | undefined;
+      let fetching = false;
+      const operation = Promise.resolve().then(async () => {
+        const key = await resolveKey(nowMs, budget.signal);
+        budget.signal.throwIfAborted();
+        identity = key.identity;
+        return getGateSnapshot({
+          fetcher: {
+            async fetch({ nowMs: capturedAtMs, signal }) {
+              signal?.throwIfAborted();
+              if (key.apiKey === undefined) throw new GoUsageError("go usage: API key is empty", "invalid_key");
+              fetching = true;
+              try {
+                return await fetchGoUsage({
+                  apiKey: key.apiKey,
+                  capturedAtMs,
+                  ...(settings.goUrl !== undefined ? { url: settings.goUrl } : {}),
+                  ...(signal !== undefined ? { signal } : {}),
+                });
+              } finally {
+                if (!signal?.aborted) fetching = false;
+              }
+            },
+          },
+          cache: {
+            load: (...args) => cache.load(...args),
+            save: (entry) => budget.signal.aborted ? Promise.resolve() : cache.save(entry),
+          },
+          identity,
+          nowMs,
+          ttlMs: settings.ttlMs,
+          hardStaleMs: settings.hardStaleMs,
+          negativeCacheMs: NEGATIVE_CACHE_MS,
+          signal: budget.signal,
+        });
+      });
+      const p = budget.wait(operation).then((result) => {
+        if (result !== undefined) return result;
+        if (identity === undefined) return { errorKind: "timeout" };
+        // Disk has already had its chance. Use strictly identity-bound
+        // memory when the budget is exhausted, without starting a second read.
+        const entry = cache.peek(identity, nowMs);
+        const fallback = snapshotFromCacheEntry(entry, identity, nowMs, settings.hardStaleMs, settings.ttlMs);
+        if (fetching) {
+          void cache.save({ ...entry, identity, lastError: { kind: "timeout", atMs: nowMs } }).catch(() => {});
+        }
+        return { ...fallback, errorKind: "timeout" };
       }).finally(() => {
         if (inFlight === p) inFlight = undefined;
       });
@@ -282,101 +353,70 @@ export default Plugin.define({
       return p;
     }
 
-    async function withDeadline<T>(p: Promise<T>, ms: number): Promise<T> {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("hook_deadline")), ms);
-      });
-      try {
-        return await Promise.race([p, timeout]);
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    }
-
     async function evaluateNow(event: {
       readonly model?: { readonly providerID?: string; readonly id?: string };
-    }): Promise<GateEvaluation> {
-      const nowMs = Date.now();
-      let result: GateSnapshotResult;
-      try {
-        result = await withDeadline(getSnapshotOnce(nowMs), config?.hookBudgetMs ?? 3000);
-      } catch {
-        // Deadline lost: drop the hung flight so the next call
-        // retries instead of joining it forever, and fall back to
-        // any usable stale cache snapshot (identity-bound).
-        inFlight = undefined;
-        result = { errorKind: "timeout" };
-        try {
-          const entry = await withDeadline(cache.load(), config?.hookBudgetMs ?? 3000);
-          const stale = snapshotFromCacheEntry(
-            entry,
-            resolveKey(nowMs).identity,
-            nowMs,
-            config?.hardStaleMs ?? 3_600_000,
-          );
-          if (stale !== undefined) result = { ...stale, errorKind: "timeout" };
-        } catch {
-          // Keep the timeout-only result.
-        }
-      }
+    }, settings: ResolvedConfig, budget: HookDeadline, nowMs: number) {
+      // The flight owner's deadline is no later than any joining hook's.
+      const result = await getSnapshotOnce(nowMs, budget, settings);
+      const thresholds = {
+        warnRemainingPercent: settings.warnRemainingPercent,
+        blockRemainingPercent: settings.blockRemainingPercent,
+      };
       const evaluation = evaluateUsageGate({
         ...(result.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
         nowMs,
-        thresholds: {
-          warnRemainingPercent: config?.warnRemainingPercent ?? 20,
-          blockRemainingPercent: config?.blockRemainingPercent ?? 5,
-        },
+        thresholds,
         policy: GO_QUOTA_POLICY,
-        ttlMs: config?.ttlMs ?? 300_000,
+        ttlMs: settings.ttlMs,
         ...(result.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
       });
-      journal.append(
+      const appended = journal.append(
         gateEvaluationRecord({
           evaluation,
-          mode: config?.mode ?? "warn",
+          mode: settings.mode,
           providerId: event.model?.providerID ?? GO_QUOTA_POLICY.providerId,
           modelId: event.model?.id ?? "unknown",
           atMs: nowMs,
-          thresholds: {
-            warnRemainingPercent: config?.warnRemainingPercent ?? 20,
-            blockRemainingPercent: config?.blockRemainingPercent ?? 5,
-          },
+          thresholds,
         }),
       );
-      return evaluation;
+      return { evaluation, appended };
     }
 
-    // Entry operations are deadline-bounded: a hung entry API must
-    // never delay (or prevent) the gate outcome, block included.
-    async function boundedEntry(p: Promise<unknown>): Promise<void> {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("entry_deadline")), config?.hookBudgetMs ?? 3000);
-      });
-      p.catch(() => {});
+    async function writeEntry(sessionID: string, state: EntryState): Promise<void> {
+      const { generation, value } = state;
+      state.pending += 1;
       try {
-        await Promise.race([p, timeout]);
+        const entry = ctx.session.instructions.entry;
+        if (value === undefined) await entry.remove({ sessionID, key: ENTRY_KEY });
+        else await entry.put({ sessionID, key: ENTRY_KEY, value });
       } catch {
-        // Entry failures/timeouts never change the gate outcome.
+        // Entry I/O is best-effort and does not change the gate outcome.
       } finally {
-        if (timer !== undefined) clearTimeout(timer);
+        state.pending -= 1;
+        // A timeout does not cancel the host operation. Reapply the
+        // latest requested state if an earlier mutation completes late.
+        if (state.generation !== generation) void writeEntry(sessionID, state);
+        if (state.pending === 0 && state.value === undefined) entries.delete(sessionID);
       }
     }
 
-    async function putEntry(sessionID: string, value: string): Promise<void> {
-      await boundedEntry(
-        Promise.resolve().then(() => ctx.session.instructions.entry.put({ sessionID, key: ENTRY_KEY, value })),
-      );
-    }
-
-    async function removeEntry(sessionID: string): Promise<void> {
-      await boundedEntry(
-        Promise.resolve().then(() => ctx.session.instructions.entry.remove({ sessionID, key: ENTRY_KEY })),
-      );
+    function boundedEntry(sessionID: string, value: string | undefined, budget: HookDeadline, warned = false) {
+      const state = entries.get(sessionID) ?? { generation: 0, value: undefined, pending: 0, warned: false };
+      state.generation += 1;
+      state.value = value;
+      state.warned = value !== undefined && (warned || state.warned);
+      entries.set(sessionID, state);
+      return budget.wait(writeEntry(sessionID, state));
     }
 
     const registrations: Array<{ dispose?: () => Promise<void> | void }> = [];
+    let registrationError: { hook: "context" | "cleanup"; kind: string } | undefined;
+    function hookRegistrationFailed(hook: "context" | "cleanup", err: unknown) {
+      const kind = err instanceof Error ? err.name : "Error";
+      registrationError ??= { hook, kind };
+      console.error(`[modeltally] ${hook} hook registration failed: ${kind}`);
+    }
 
     if (inertReason === undefined && config !== undefined && config.mode !== "off") {
       try {
@@ -384,71 +424,75 @@ export default Plugin.define({
           await ctx.session.hook(
             "context",
             async (event) => {
+              const budget = hookDeadline(config.hookBudgetMs);
+              let appended: Promise<boolean> | undefined;
               try {
-                const evaluation = await evaluateNow(event);
-                if (config.mode === "observe") return;
+                if (disposed || registrationError !== undefined) return;
+                const evaluated = await evaluateNow(event, config, budget, Date.now());
+                appended = evaluated.appended;
+                const { evaluation } = evaluated;
+                if (disposed || registrationError !== undefined || config.mode === "observe") return;
                 const action = gateActionFor(config.mode, evaluation);
                 if (action === "block") {
-                  await putEntry(event.sessionID, blockText(evaluation, config.hardStaleMs));
-                  markedSessions.add(event.sessionID);
-                  const blockError = new Error(blockText(evaluation, config.hardStaleMs)) as Error & {
+                  const text = blockText(evaluation, config.hardStaleMs);
+                  await boundedEntry(event.sessionID, text, budget, true);
+                  const blockError = new Error(text) as Error & {
                     modeltallyBlock?: boolean;
                   };
                   blockError.modeltallyBlock = true;
                   throw blockError;
                 }
                 if (action === "warn") {
-                  await putEntry(event.sessionID, warnText(evaluation, config.hardStaleMs));
-                  markedSessions.add(event.sessionID);
+                  await boundedEntry(event.sessionID, warnText(evaluation, config), budget, true);
                   event.system.push({
                     type: "text",
-                    text: `ModelTally quota warning: ${evaluation.tightestWindow ?? "?"} is at or below the warn threshold. See the modeltally-quota context entry.`,
+                    text: `ModelTally quota warning: ${evaluation.tightestWindow ?? "?"} is at or below the ${warnThresholdText(evaluation, config)}. See the modeltally-quota context entry.`,
                   });
                   return;
                 }
-                if (evaluation.reason === "partial_blind") {
-                  await putEntry(event.sessionID, blindText(evaluation, config.hardStaleMs));
-                  markedSessions.add(event.sessionID);
+                const marked = entries.get(event.sessionID);
+                if (evaluation.reason === "partial_blind" ||
+                    (evaluation.reason === "quota_unknown" && (config.mode === "block" || marked?.warned))) {
+                  await boundedEntry(event.sessionID, blindText(evaluation, config.hardStaleMs), budget);
                   return;
                 }
-                if (evaluation.reason === "quota_unknown" && config.mode === "block") {
-                  await putEntry(event.sessionID, blindText(evaluation, config.hardStaleMs));
-                  markedSessions.add(event.sessionID);
-                  return;
-                }
-                if (markedSessions.has(event.sessionID)) {
-                  await removeEntry(event.sessionID);
-                  markedSessions.delete(event.sessionID);
+                if (marked?.value !== undefined) {
+                  await boundedEntry(event.sessionID, undefined, budget);
                 }
               } catch (err) {
                 // Only the deliberate quota block escapes; every
                 // internal failure fails open (the call proceeds).
                 if ((err as { modeltallyBlock?: boolean })?.modeltallyBlock === true) throw err;
                 console.error(`[modeltally] hook failed open: ${err instanceof Error ? err.name : "Error"}`);
+              } finally {
+                if (appended !== undefined) await budget.wait(appended);
+                budget.close();
               }
             },
             { providerID: GO_QUOTA_POLICY.providerId },
           ),
         );
       } catch (err) {
-        console.error(`[modeltally] context hook registration failed: ${err instanceof Error ? err.name : "Error"}`);
+        hookRegistrationFailed("context", err);
       }
       try {
         registrations.push(
           await ctx.session.hook("context", async (event) => {
+            const budget = hookDeadline(config.hookBudgetMs);
             try {
-              if (!markedSessions.has(event.sessionID)) return;
+              if (disposed || registrationError !== undefined || entries.get(event.sessionID)?.value === undefined) return;
               if (event.model !== undefined && event.model.providerID !== GO_QUOTA_POLICY.providerId) {
-                await removeEntry(event.sessionID);
-                markedSessions.delete(event.sessionID);
+                await boundedEntry(event.sessionID, undefined, budget);
               }
             } catch (err) {
               console.error(`[modeltally] cleanup hook failed open: ${err instanceof Error ? err.name : "Error"}`);
+            } finally {
+              budget.close();
             }
           }),
         );
       } catch (err) {
-        console.error(`[modeltally] cleanup hook registration failed: ${err instanceof Error ? err.name : "Error"}`);
+        hookRegistrationFailed("cleanup", err);
       }
     }
 
@@ -478,13 +522,16 @@ export default Plugin.define({
     }
 
     async function buildStatus(): Promise<Record<string, unknown>> {
+      const records = journal.readAll();
       const base: Record<string, unknown> = {
         plugin: "modeltally",
         hostVersion,
         supportedHostVersion: SUPPORTED_HOST_VERSION,
         mode: config?.mode ?? "off",
-        armed: inertReason === undefined && config !== undefined && config.mode !== "off",
+        armed: inertReason === undefined && registrationError === undefined && !disposed &&
+          config !== undefined && config.mode !== "off",
         ...(inertReason !== undefined ? { inertReason } : {}),
+        ...(registrationError !== undefined ? { registrationError } : {}),
         ...(config !== undefined
           ? {
               thresholds: {
@@ -493,11 +540,12 @@ export default Plugin.define({
               },
             }
           : {}),
-        journalSummary: summarizeGateEvaluations(journal.readAll()),
+        journalSummary: summarizeGateEvaluations(records),
         recommend: readRecommend(),
       };
-      if (inertReason !== undefined || config === undefined || config.mode === "off") {
-        return { ...base, quota: { decision: null, reason: inertReason ?? "mode_off" } };
+      if (inertReason !== undefined || registrationError !== undefined || disposed || config === undefined || config.mode === "off") {
+        const reason = inertReason ?? (registrationError !== undefined ? "registration_failed" : "mode_off");
+        return { ...base, quota: { decision: null, reason } };
       }
       const nowMs = Date.now();
       // Status is cache-only: it never fetches and writes nothing
@@ -505,8 +553,9 @@ export default Plugin.define({
       // no usable cached snapshot exists.
       let result: GateSnapshotResult | undefined;
       try {
-        const entry = await cache.load();
-        result = snapshotFromCacheEntry(entry, resolveKey(nowMs).identity, nowMs, config.hardStaleMs);
+        const { identity } = await resolveKey(nowMs);
+        const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);
+        result = snapshotFromCacheEntry(entry, identity, nowMs, config.hardStaleMs, config.ttlMs);
       } catch {
         result = undefined;
       }
@@ -521,11 +570,15 @@ export default Plugin.define({
         ttlMs: config.ttlMs,
         ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
       });
+      const action = gateActionFor(config.mode, evaluation);
+      const lastObserve = config.mode === "observe" ? records.filter((r) => r.mode === "observe").at(-1) : undefined;
       return {
         ...base,
         quota: {
-          decision: evaluation.decision,
-          action: gateActionFor(config.mode, evaluation),
+          decision: action === "observe" ? "allow" : action,
+          wouldDecision: evaluation.decision,
+          action,
+          ...(config.mode === "observe" ? { lastHypotheticalDecision: lastObserve?.decision ?? null } : {}),
           reason: evaluation.reason,
           partialBlind: evaluation.partialBlind,
           tightestWindow: evaluation.tightestWindow ?? null,
@@ -537,6 +590,9 @@ export default Plugin.define({
           observedAtMs: evaluation.observedAtMs ?? null,
           staleAgeMs: evaluation.staleAgeMs ?? null,
           ...(result?.errorKind !== undefined ? { errorKind: result.errorKind } : {}),
+          ...(result?.errorKind === "unauthorized" || result?.errorKind === "forbidden"
+            ? { misconfiguration: true }
+            : {}),
         },
       };
     }
@@ -569,6 +625,8 @@ export default Plugin.define({
     }
 
     return async () => {
+      disposed = true;
+      const budget = hookDeadline(config?.hookBudgetMs ?? 3000);
       const disposals = registrations.map(async (registration) => {
         try {
           await registration.dispose?.();
@@ -576,9 +634,14 @@ export default Plugin.define({
           // Disposal is best-effort.
         }
       });
-      const removals = [...markedSessions].map((sessionID) => removeEntry(sessionID));
-      markedSessions.clear();
-      await Promise.allSettled([...removals, ...disposals]);
+      try {
+        const removals = [...entries]
+          .filter(([, state]) => state.value !== undefined)
+          .map(([sessionID]) => boundedEntry(sessionID, undefined, budget));
+        await Promise.allSettled([...removals, ...disposals]);
+      } finally {
+        budget.close();
+      }
     };
   },
 });

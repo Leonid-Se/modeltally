@@ -21,6 +21,8 @@ export interface RecommendGroup {
   readonly status: "advise" | "shadow";
   readonly sources: { readonly manual: number; readonly automatic: number };
   readonly noPositiveEvidence?: boolean;
+  /** Untagged evidence for this provider/model/variant, across task classes. */
+  readonly untaggedFailures?: UntaggedFailureAggregate;
 }
 
 export interface UntaggedFailureAggregate {
@@ -39,6 +41,10 @@ export interface RecommendResult {
 
 const SAMPLE_CAP = 50;
 const HALF_LIFE_MS = 90 * 86400_000;
+
+function modelVariantKey(scope: Pick<RecommendGroup, "providerId" | "modelId" | "variant">): string {
+  return JSON.stringify([scope.providerId, scope.modelId, scope.variant]);
+}
 
 /**
  * Rank outcomes per (provider, model, variant, taskClass) group.
@@ -96,7 +102,7 @@ export function computeRecommendations(
   const untaggedByKey = new Map<string, UntaggedFailureAggregate & { failures: number }>();
   for (const o of countedOutcomes) {
     if (o.source !== "automatic" || o.taskClass !== undefined) continue;
-    const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}`;
+    const key = modelVariantKey(o);
     const prev = untaggedByKey.get(key) ?? {
       providerId: o.providerId,
       modelId: o.modelId,
@@ -121,12 +127,12 @@ export function computeRecommendations(
   const byKey = new Map<string, StoredOutcome[]>();
   for (const o of countedOutcomes) {
     if (taskFilter !== undefined && o.taskClass !== taskFilter) continue;
-    const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}\u0000${o.taskClass ?? ""}`;
+    const key = `${modelVariantKey(o)}\u0000${o.taskClass ?? ""}`;
     const list = byKey.get(key) ?? [];
     list.push(o);
     byKey.set(key, list);
   }
-  const ranked = [...byKey.values()].map((list) => {
+  const ranked = [...byKey.values()].map((list): RecommendGroup => {
     // Outcomes are recorded_at DESC: cap to the most recent
     // SAMPLE_CAP, then apply recency decay (half-life 90d).
     const capped = list.slice(0, SAMPLE_CAP);
@@ -148,11 +154,13 @@ export function computeRecommendations(
     }
     const rate =
       effTotal === 0n ? 0n : (effSuccess * 100_000_000n) / effTotal;
+    const first = list[0]!;
+    const untagged = untaggedByKey.get(modelVariantKey(first));
     return {
-      providerId: capped[0]?.providerId as string,
-      modelId: capped[0]?.modelId as string,
-      ...(capped[0]?.variant !== undefined ? { variant: capped[0].variant } : {}),
-      ...(capped[0]?.taskClass !== undefined ? { taskClass: capped[0].taskClass } : {}),
+      providerId: first.providerId,
+      modelId: first.modelId,
+      ...(first.variant !== undefined ? { variant: first.variant } : {}),
+      ...(first.taskClass !== undefined ? { taskClass: first.taskClass } : {}),
       successes,
       failures: capped.length - successes,
       total: capped.length,
@@ -169,6 +177,7 @@ export function computeRecommendations(
           ? ("advise" as const)
           : ("shadow" as const),
       sources: { manual: manualCount, automatic: automaticCount },
+      ...(untagged !== undefined ? { untaggedFailures: untagged } : {}),
       ...(successes === 0 && automaticCount > 0
         ? { noPositiveEvidence: true }
         : {}),
