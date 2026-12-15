@@ -10,9 +10,11 @@ into this revision (§§4–9 amendments cited per finding in §10).
 session (2026-12-15: "decide yourself"). **Decision: warn-first** —
 the install-time default mode is warn-only; block remains an
 explicit opt-in (`mode: "block"` in plugin options), not the
-default. Rationale in §8. Implementation follows in a separate
-session strictly per this document, including the §4.4
-pre-activation prerequisites.
+default. Rationale in §8. By owner request (2026-12-15) a third
+mode **`observe`** was added: full gate evaluation with no session
+actions (§4.1); the default above is unchanged. Implementation
+follows in a separate session strictly per this document,
+including the §4.4 pre-activation prerequisites.
 
 Terminology follows `AGENTS.md`: storage layout is the single current
 one; `pricegen-*`/`normgen-*` are calculation generation stamps, not
@@ -47,6 +49,8 @@ writes nothing to the sidecar at all (§6).
    entry is **not established** (gate HIGH-3) and is a
    pre-activation verification prerequisite (§4.4). The entry is
    replaced on change and removed on recovery/exit paths (§4.2).
+   **Observe** mode (owner-requested addition) evaluates identically
+   but takes **no session action at all** (§4.1).
 5. **Fail-open on unknown data in both modes** (recommended; part of
    the owner's Q1 choice description): missing sidecar/token, fetch
    failure, or cache past hard staleness ⇒ the call proceeds, and in
@@ -293,6 +297,16 @@ Live enforce-mechanism results (each a minimal archived run):
   model itself knows. The entry is the model-visible surface whose
   user visibility must be verified before activation (§4.4); the
   system line is model-facing context only.
+- **Observe (mode `observe`)**: evaluate exactly as above, but take
+  **no session action** — no entry put/remove, no system push, no
+  throw — whatever the hypothetical decision. The plugin remembers
+  its last evaluation in memory only; the status tool reports the
+  would-be decision (`would_warn` / `would_block` / `allow` +
+  reason + window states). Permitted housekeeping is only `/usage`
+  reads through the normal cache (§5) and that in-memory record —
+  no session is mutated, marked, or cleaned up. This is the
+  calibration mode: run it to learn how often warn/block *would*
+  fire before arming either.
 - **Allow**: remove a stale warn/block-blind entry for the session
   if one is present (§4.2 lifecycle), then proceed silently.
 - **No tool-level or prompt-level enforcement in v1** (rejected
@@ -363,7 +377,10 @@ set; removal errors are swallowed). **Reload/disable**: the
 `setup` cleanup function removes entries for all marked sessions
 best-effort. Entries carry an explicit validity line ("observed
 <time>, resets <time>; historical after <hard-stale instant>") so a
-surviving entry can never pose as live. Session-end behaviour of
+surviving entry can never pose as live. In `observe` mode no entry
+is ever created, so lifecycle actions are no-ops; reloading a
+plugin from warn/block into observe still runs the setup-cleanup
+removal for previously marked sessions. Session-end behaviour of
 entries is a §4.4 verification item — not assumed. Sessions are
 independent server-side; the cache is global (§5).
 
@@ -380,6 +397,10 @@ independent server-side; the cache is global (§5).
 | Sidecar missing/locked (status tool only; gate path reads none) | n/a | n/a |
 | Plugin-internal exception (not the deliberate block throw) | catch, log, allow | catch, log, allow — accidental throws must never masquerade as blocks |
 | Hook time budget exceeded (fetch slow) | use cache/`unknown` per above | same |
+
+**Observe mode** collapses every row above to: allow, silent — no
+entry, no throw, no system push; the hypothetical decision is
+retained only in memory for the status tool (§4.1).
 
 Rationale: fail-closed on *unknown* would brick every Go session
 during an outage or a token hiccup — a cure worse than the quota
@@ -565,7 +586,10 @@ The port keeps a future swap cheap.
   remainingBoundsByWindow, windowStates, partialBlind,
   reason (stable string code), observedAtMs, stale}`.
   `unknown` data ⇒ decision `allow` with reason `quota_unknown`
-  (the plugin layers the §4.3 blind-entry behaviour by mode).
+  (the plugin layers the §4.3 blind-entry behaviour by mode). The
+  pure decision vocabulary is unchanged by mode; the `observe`
+  mapping (hypothetical decision retained for the status tool,
+  session action suppressed) lives in the plugin (§4.1).
 - Exported via `src/index.ts`. No Plugin-API types anywhere in
   `src/core`/`src/domain` (invariant test §9).
 
@@ -672,7 +696,7 @@ packages/opencode-plugin/
 
   | Option | Rule |
   |---|---|
-  | `mode` | required-ish: `"warn"` default; enum `warn\|block\|off` |
+  | `mode` | required-ish: `"warn"` default; enum `warn\|block\|observe\|off` |
   | `warnRemainingPercent` | finite, `0 < warn ≤ 100` (default 20) |
   | `blockRemainingPercent` | finite, `0 ≤ block < warn` (default 5) |
   | `usageTtlSeconds` | integer, `10 ≤ ttl ≤ 86400` (default 300) |
@@ -725,6 +749,15 @@ The two alternatives, exactly as they would ship:
   only, and that limitation is part of choosing (B). Risk: an
   inattentive loop can still spend the window dry — the provider's
   own limit is then the only backstop.
+
+- **(C) Observe (added by owner request, 2026-12-15)** — no actions
+  at all in the session: the gate evaluates every primary Go call
+  and remembers the hypothetical decision, but never writes an
+  entry, never prompts the model, and never throws. The status
+  tool shows what *would* have fired. Intended use: calibrate
+  thresholds/visibility on real usage before arming (B) or (A);
+  also the safe first install step. It is a config choice like
+  (A)/(B); the recorded default below remains (B).
 
 Recommendation recorded for the gate to challenge: ship (B) first
 with the status tool, gather real threshold experience, then enable
@@ -790,10 +823,16 @@ Plugin wiring (fake ctx, no server):
    unscoped hook removes entry; setup cleanup ⇒ removes marked
    entries**; unknown in block mode ⇒ blind entry + no throw;
    internal port exception ⇒ caught, logged (kind-only), allowed;
-   **hung fetcher ⇒ deadline race proceeds fail-open** and a late
+   **`observe` mode ⇒ no entry put/remove, no system push, no
+   throw at any hypothetical decision** (would-be decision visible
+   via item 9 only); **hung fetcher ⇒ deadline race proceeds
+   fail-open** and a late
    completion cannot regress the cache (rule 7).
 9. Status tool returns quota snapshot + recommend groups (or
-   `unknown`/`sidecar unavailable`) and writes nothing.
+   `unknown`/`sidecar unavailable`) and writes nothing; in
+   `observe` mode it additionally returns the last hypothetical
+   decision (`would_warn`/`would_block`/`allow` + reason), or a
+   fresh evaluation when none is remembered.
 
 Manual smoke (implementation session, Temp worktree only, archived
 sessions): **clean build → configure the plugin by its installed
@@ -849,11 +888,17 @@ the worktree. Nothing from the spike is committed.
   deleted) spike artefacts; §2 remains bounded to installed
   2.5.1 observations, and §4.4 requires re-verification at
   implementation time regardless.
+  Post-gate owner addition (2026-12-15): `observe` mode (§4.1,
+  §8C) — additive mode over the unchanged pure decision, covered
+  by §9 items 8–9; no re-gate (owner-requested, no core semantics
+  change).
 
 ## 11. Open questions
 
 - **Q1 (RESOLVED 2026-12-15 by main session under owner
   delegation): warn-first default; block opt-in by config.** (§8.)
+  `observe` mode added by owner request the same day (§8C); the
+  default is unchanged.
 - **Q2 (thresholds):** defaults warn ≤20% / block ≤5% *remaining
   bound* (§4.2) — owner-tunable options; confirm or adjust at install.
 - **Q3 (cache):** TTL 300 s / hard staleness 3600 s / negative
