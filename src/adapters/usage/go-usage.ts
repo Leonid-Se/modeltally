@@ -16,8 +16,21 @@ export type GoUsageWindowKey = "rolling" | "weekly" | "monthly";
 export type GoUsageWindow = ProviderWindowUsage;
 export type GoUsageSnapshot = ProviderUsageSnapshot;
 
+export type GoUsageErrorKind =
+  | "unauthorized"
+  | "forbidden"
+  | "rate_limited"
+  | "invalid_key"
+  | "invalid_url"
+  | "invalid_payload"
+  | "network"
+  | `http_${number}`;
+
 export class GoUsageError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly kind: GoUsageErrorKind = "http_500",
+  ) {
     super(message);
     this.name = "GoUsageError";
   }
@@ -35,7 +48,7 @@ export function parseGoUsagePayload(
   capturedAtMs: number,
 ): GoUsageSnapshot {
   if (!isRecord(payload) || !isRecord(payload["usage"])) {
-    throw new GoUsageError("go usage: payload has no usage object");
+    throw new GoUsageError("go usage: payload has no usage object", "invalid_payload");
   }
   const usage = payload["usage"];
   const windows: GoUsageWindow[] = [];
@@ -43,12 +56,12 @@ export function parseGoUsagePayload(
     const raw = usage[key];
     if (raw === undefined || raw === null) {
       if (REQUIRED.includes(key)) {
-        throw new GoUsageError(`go usage: required window ${key} missing`);
+        throw new GoUsageError(`go usage: required window ${key} missing`, "invalid_payload");
       }
       continue;
     }
     if (!isRecord(raw)) {
-      throw new GoUsageError(`go usage: window ${key} is not an object`);
+      throw new GoUsageError(`go usage: window ${key} is not an object`, "invalid_payload");
     }
     const percent = raw["percent"];
     if (
@@ -57,7 +70,34 @@ export function parseGoUsagePayload(
       percent < 0 ||
       percent > 100
     ) {
-      throw new GoUsageError(`go usage: window ${key} percent missing or out of range`);
+      throw new GoUsageError(`go usage: window ${key} percent missing or out of range`, "invalid_payload");
+    }
+    const status = typeof raw["status"] === "string" ? raw["status"] : "unknown";
+    const resetsRaw = raw["resetsAt"];
+    const resetsAtMs =
+      typeof resetsRaw === "string" ? Date.parse(resetsRaw) : Number.NaN;
+    windows.push({
+      key,
+      status,
+      percent,
+      ...(Number.isFinite(resetsAtMs) ? { resetsAtMs } : {}),
+    });
+  }
+  // Extra windows are preserved (valid percent shape only) so
+  // consumers can report them as unhandled instead of the parser
+  // silently dropping provider data (plugin design §4.1).
+  for (const key of Object.keys(usage)) {
+    if ((WINDOW_KEYS as readonly string[]).includes(key)) continue;
+    const raw = usage[key];
+    if (!isRecord(raw)) continue;
+    const percent = raw["percent"];
+    if (
+      typeof percent !== "number" ||
+      !Number.isFinite(percent) ||
+      percent < 0 ||
+      percent > 100
+    ) {
+      continue;
     }
     const status = typeof raw["status"] === "string" ? raw["status"] : "unknown";
     const resetsRaw = raw["resetsAt"];
@@ -75,7 +115,7 @@ export function parseGoUsagePayload(
 
 export type FetchFunction = (
   url: string,
-  init?: { headers?: Record<string, string> },
+  init?: { headers?: Record<string, string>; signal?: AbortSignal },
 ) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
 /**
@@ -89,12 +129,13 @@ export function assertSafeGoUsageUrl(url: string): void {
   try {
     parsed = new URL(url);
   } catch {
-    throw new GoUsageError("go usage: invalid url");
+    throw new GoUsageError("go usage: invalid url", "invalid_url");
   }
   const loopback = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname.replace(/^\[|\]$/g, ""));
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
     throw new GoUsageError(
       `go usage: url must use https (got ${parsed.protocol}//${parsed.hostname})`,
+      "invalid_url",
     );
   }
 }
@@ -104,37 +145,45 @@ export async function fetchGoUsage(input: {
   readonly url?: string;
   readonly capturedAtMs: number;
   readonly fetchFn?: FetchFunction;
+  readonly signal?: AbortSignal;
 }): Promise<GoUsageSnapshot> {
   if (input.apiKey.trim() === "") {
-    throw new GoUsageError("go usage: API key is empty");
+    throw new GoUsageError("go usage: API key is empty", "invalid_key");
   }
   const url = input.url ?? DEFAULT_GO_USAGE_URL;
   assertSafeGoUsageUrl(url);
   const fetchFn = input.fetchFn ?? (fetch as unknown as FetchFunction);
-  const res = await fetchFn(url, {
-    headers: {
-      accept: "application/json",
-      authorization: `Bearer ${input.apiKey}`,
-      "user-agent": "modeltally/0.0.1",
-    },
-  });
+  let res: Awaited<ReturnType<FetchFunction>>;
+  try {
+    res = await fetchFn(url, {
+      headers: {
+        accept: "application/json",
+        authorization: `Bearer ${input.apiKey}`,
+        "user-agent": "modeltally/0.0.1",
+      },
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    });
+  } catch (err) {
+    const name = err instanceof Error ? err.name : "Error";
+    throw new GoUsageError(`go usage: GET failed (${name})`, "network");
+  }
   if (res.status === 401) {
-    throw new GoUsageError("go usage: unauthorized (401) — check the API key");
+    throw new GoUsageError("go usage: unauthorized (401) — check the API key", "unauthorized");
   }
   if (res.status === 403) {
-    throw new GoUsageError("go usage: forbidden (403) — key has no active Go subscription");
+    throw new GoUsageError("go usage: forbidden (403) — key has no active Go subscription", "forbidden");
   }
   if (res.status === 429) {
-    throw new GoUsageError("go usage: rate limited (429) — retry after a short wait");
+    throw new GoUsageError("go usage: rate limited (429) — retry after a short wait", "rate_limited");
   }
   if (!res.ok) {
-    throw new GoUsageError(`go usage: GET failed with HTTP ${res.status}`);
+    throw new GoUsageError(`go usage: GET failed with HTTP ${res.status}`, `http_${res.status}`);
   }
   let payload: unknown;
   try {
     payload = JSON.parse(await res.text());
   } catch {
-    throw new GoUsageError("go usage: non-JSON payload");
+    throw new GoUsageError("go usage: non-JSON payload", "invalid_payload");
   }
   return parseGoUsagePayload(payload, input.capturedAtMs);
 }

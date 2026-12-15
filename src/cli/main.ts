@@ -15,8 +15,9 @@ import { resolvePaths } from "../adapters/fs/path.js";
 import { OpencodeDbReader } from "../adapters/opencode-db/reader.js";
 import { openSidecar, type OpenedSidecar } from "../adapters/sidecar/sidecar.js";
 import { fetchCatalogSnapshot } from "../adapters/catalog/fetch.js";
-import { DEFAULT_GO_USAGE_URL, fetchGoUsage } from "../adapters/usage/go-usage.js";
-import { readOpencodeGoAccessToken } from "../adapters/usage/credential-token.js";
+import { fetchGoUsage } from "../adapters/usage/go-usage.js";
+import { resolveGoUsageApiKey } from "../adapters/usage/key.js";
+import { computeRecommendations } from "../core/recommend.js";
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { summarizeUnknownLines } from "../core/pricing.js";
@@ -955,28 +956,19 @@ async function main(): Promise<void> {
       if (usageFile !== undefined) {
         provider = JSON.parse(readFileSync(usageFile, "utf8")) as ProviderUsageSnapshot;
       } else {
-        // Key resolution: explicit env first, then the owner's local
-        // OpenCode credential store. The token is never printed.
-        const configuredKeyEnv = config.usage?.apiKeyEnv ?? "MODELTALLY_GO_API_KEY";
-        // The double-T spelling is never read, even if named explicitly.
-        const apiKeyEnv =
-          configuredKeyEnv === "MODELTTALLY_GO_API_KEY"
-            ? "MODELTALLY_GO_API_KEY"
-            : configuredKeyEnv;
-        const envKey = process.env[apiKeyEnv];
-        let apiKey: string | undefined =
-          envKey !== undefined && envKey !== "" ? envKey : undefined;
-        // The credential-store token is scoped to the default official
-        // endpoint (unset goUrl or the literal default URL): a custom
-        // goUrl requires an explicitly configured key env, never the
-        // auto-read store token.
-        if (
-          apiKey === undefined &&
-          (config.usage?.goUrl === undefined || config.usage.goUrl === DEFAULT_GO_USAGE_URL) &&
-          sourceDbPath !== undefined
-        ) {
-          apiKey = readOpencodeGoAccessToken(sourceDbPath);
-        }
+        // Key resolution (shared with the plugin): explicit env
+        // first, then the owner's local OpenCode credential store,
+        // scoped to the default official endpoint. The token is
+        // never printed; only presence is used here.
+        const resolvedKey = resolveGoUsageApiKey({
+          config: {
+            ...(config.usage?.goUrl !== undefined ? { goUrl: config.usage.goUrl } : {}),
+            ...(config.usage?.apiKeyEnv !== undefined ? { apiKeyEnv: config.usage.apiKeyEnv } : {}),
+          },
+          env: process.env,
+          ...(sourceDbPath !== undefined ? { sourceDbPath } : {}),
+        });
+        const apiKey = resolvedKey.apiKey;
         if (apiKey !== undefined && apiKey !== "") {
           provider = await fetchGoUsage({
             apiKey,
@@ -1414,104 +1406,13 @@ async function main(): Promise<void> {
     }
 
     if (command === "recommend") {
-      const taskFilter = flag(args, "task-class");
       const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_001));
       const outcomesTruncated = outcomes.length > 100_000;
-      // Latest verdict per (device,message,signal) wins: a corrected
-      // manual mark supersedes the earlier one instead of adding.
-      const seenMsgSignal = new Set<string>();
-      const effectiveOutcomes = outcomes.filter((o) => {
-        if (o.messageId === undefined) return true;
-        const k = `${o.deviceId ?? ""}\u0000${o.messageId}\u0000${o.signal}`;
-        if (seenMsgSignal.has(k)) return false;
-        seenMsgSignal.add(k);
-        return true;
+      const taskFilter = flag(args, "task-class");
+      const { groups, untaggedFailures } = computeRecommendations(outcomes, Date.now(), {
+        ...(taskFilter !== undefined ? { taskClass: taskFilter } : {}),
+        ...(hasFlag(args, "manual-only") ? { manualOnly: true } : {}),
       });
-      // A manual mark supersedes automatic evidence for the same
-      // message, applied BEFORE the per-group sample cap below so
-      // automatic failures cannot evict older manual successes.
-      const manualKeys = new Set<string>();
-      for (const o of effectiveOutcomes) {
-        if (o.signal === "manual_mark" && o.messageId !== undefined) {
-          manualKeys.add(`${o.deviceId ?? ""}\u0000${o.messageId}`);
-        }
-      }
-      let countedOutcomes = effectiveOutcomes.filter(
-        (o) =>
-          o.source !== "automatic" ||
-          o.messageId === undefined ||
-          !manualKeys.has(`${o.deviceId ?? ""}\u0000${o.messageId}`),
-      );
-      if (hasFlag(args, "manual-only")) {
-        countedOutcomes = countedOutcomes.filter((o) => o.source === "manual");
-      }
-      const byKey = new Map<string, typeof outcomes>();
-      for (const o of countedOutcomes) {
-        if (taskFilter !== undefined && o.taskClass !== taskFilter) continue;
-        const key = `${o.providerId}\u0000${o.modelId}\u0000${o.variant ?? ""}\u0000${o.taskClass ?? ""}`;
-        const list = byKey.get(key) ?? [];
-        list.push(o);
-        byKey.set(key, list);
-      }
-      const nowMs = Date.now();
-      const SAMPLE_CAP = 50;
-      const HALF_LIFE_MS = 90 * 86400_000;
-      const ranked = [...byKey.values()].map((list) => {
-        // listOutcomes is recorded_at DESC: cap to the most recent
-        // SAMPLE_CAP, then apply recency decay (half-life 90d).
-        const capped = list.slice(0, SAMPLE_CAP);
-        let successes = 0;
-        let effSuccess = 0n;
-        let effTotal = 0n;
-        let manualCount = 0;
-        let automaticCount = 0;
-        for (const o of capped) {
-          if (o.source === "automatic") automaticCount++;
-          else manualCount++;
-          const ageMs = Math.max(0, nowMs - o.recordedAtMs);
-          const weightScaled = BigInt(Math.round(Math.pow(0.5, ageMs / HALF_LIFE_MS) * 1000));
-          effTotal += weightScaled;
-          if (o.verdict === "success") {
-            successes++;
-            effSuccess += weightScaled;
-          }
-        }
-        const rate =
-          effTotal === 0n ? 0n : (effSuccess * 100_000_000n) / effTotal;
-        return {
-          providerId: capped[0]?.providerId as string,
-          modelId: capped[0]?.modelId as string,
-          ...(capped[0]?.variant !== undefined ? { variant: capped[0].variant } : {}),
-          ...(capped[0]?.taskClass !== undefined ? { taskClass: capped[0].taskClass } : {}),
-          successes,
-          failures: capped.length - successes,
-          total: capped.length,
-          outcomesSeen: list.length,
-          effectiveSuccessesScaled: effSuccess.toString(),
-          effectiveTotalScaled: effTotal.toString(),
-          successRatePercentScaled: rate,
-          // Advise requires >=2 successes AND at least half effective
-          // weight successful; anything else stays shadow. A zero
-          // effective total (all weights rounded away) is never
-          // advise: 0 >= 0 must not pass as a 50% success rate.
-          status:
-            successes >= 2 && effTotal > 0n && effSuccess * 2n >= effTotal
-              ? "advise"
-              : "shadow",
-          sources: { manual: manualCount, automatic: automaticCount },
-          ...(successes === 0 && automaticCount > 0
-            ? { noPositiveEvidence: true }
-            : {}),
-        };
-      }).sort((a, b) =>
-        b.total - a.total ||
-        (a.successRatePercentScaled < b.successRatePercentScaled
-          ? 1
-          : a.successRatePercentScaled > b.successRatePercentScaled
-            ? -1
-            : a.providerId.localeCompare(b.providerId) ||
-              a.modelId.localeCompare(b.modelId)),
-      );
       const signalsComputedAt = opened.database.transaction((tx) =>
         opened.store.getMetaValue(tx, SIGNAL_COMPUTED_META_KEY),
       );
@@ -1519,7 +1420,8 @@ async function main(): Promise<void> {
         autoSignals:
           signalsComputedAt !== undefined ? "collected" : "not_collected_yet",
         outcomesTruncated,
-        groups: ranked,
+        groups,
+        untaggedFailures,
       });
       return;
     }

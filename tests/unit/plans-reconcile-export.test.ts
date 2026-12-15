@@ -183,6 +183,10 @@ describe("pace and residual", () => {
     if (observed.kind === "observed") {
       assert.equal(observed.remainingPercentScaled, 70_000_000n);
       assert.equal(observed.resetsAtMs, 9999);
+      assert.equal(observed.windowKey, "monthly");
+      assert.equal(observed.floored.lowerScaled, 30_000_000n);
+      assert.equal(observed.floored.upperExclusiveScaled, 31_000_000n);
+      assert.equal(observed.floored.remainingBoundScaled, 70_000_000n);
     }
     const missing = residualFromProvider({ provider, windowKey: "weekly", coverage });
     assert.equal(missing.kind, "unknown");
@@ -193,6 +197,21 @@ describe("pace and residual", () => {
     if (estimated.kind === "estimated") {
       assert.equal(estimated.remainingPercentScaled, 75_000_000n);
       assert.equal(estimated.coverage.complete, false);
+    }
+  });
+
+  test("observed residual labels its window and degenerates interval for non-integer percents", () => {
+    const provider = {
+      capturedAtMs: 1234,
+      windows: [{ key: "weekly", status: "ok", percent: 30.5 }],
+    };
+    const observed = residualFromProvider({ provider, windowKey: "weekly", coverage });
+    assert.equal(observed.kind, "observed");
+    if (observed.kind === "observed") {
+      assert.equal(observed.windowKey, "weekly");
+      assert.equal(observed.floored.upperExclusiveScaled, observed.floored.lowerScaled);
+      assert.equal(observed.remainingPercentScaled, 69_500_000n);
+      assert.equal(observed.floored.remainingBoundScaled, observed.remainingPercentScaled);
     }
   });
 });

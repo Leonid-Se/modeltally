@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 
-import { readOpencodeGoAccessToken } from "../../src/adapters/usage/credential-token.js";
+import {
+  readOpencodeGoAccessToken,
+  readOpencodeGoCredential,
+} from "../../src/adapters/usage/credential-token.js";
 
 function dbWithCredentials(rows: Array<{ label: string; value: string; active: number }>): string {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-cred-"));
@@ -31,6 +34,7 @@ describe("credential token adapter", () => {
       { label: "Old", value: JSON.stringify({ access: "inactive-token" }), active: 0 },
     ]);
     assert.equal(readOpencodeGoAccessToken(path), "personal-token");
+    assert.deepEqual(readOpencodeGoCredential(path), { token: "personal-token", label: "Personal" });
   });
 
   test("returns undefined without an active credential or table", () => {

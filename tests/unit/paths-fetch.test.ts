@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { resolvePaths } from "../../src/adapters/fs/path.js";
-import { fetchGoUsage } from "../../src/adapters/usage/go-usage.js";
+import { resolvePaths, resolveStateDir } from "../../src/adapters/fs/path.js";
+import { fetchGoUsage, GoUsageError } from "../../src/adapters/usage/go-usage.js";
 import { fetchCatalogSnapshot } from "../../src/adapters/catalog/fetch.js";
 import { sanitizeRecordedUrl } from "../../src/core/catalog.js";
 
@@ -63,6 +63,127 @@ describe("Go usage fetch", () => {
     );
     assert.equal(seenHeaders?.["user-agent"], "modeltally/0.0.1");
     assert.equal(seenHeaders?.authorization, "Bearer test-key");
+  });
+
+  test("errors carry structured kinds; messages unchanged", async () => {
+    const kindOf = async (p: Promise<unknown>): Promise<string> => {
+      try {
+        await p;
+      } catch (err) {
+        assert.ok(err instanceof GoUsageError);
+        return err.kind;
+      }
+      throw new Error("expected rejection");
+    };
+    assert.equal(
+      await kindOf(fetchGoUsage({
+        apiKey: "k", capturedAtMs: 1,
+        fetchFn: async () => ({ ok: false, status: 401, text: async () => "" }),
+      })),
+      "unauthorized",
+    );
+    assert.equal(
+      await kindOf(fetchGoUsage({
+        apiKey: "k", capturedAtMs: 1,
+        fetchFn: async () => ({ ok: false, status: 429, text: async () => "" }),
+      })),
+      "rate_limited",
+    );
+    assert.equal(
+      await kindOf(fetchGoUsage({
+        apiKey: "k", capturedAtMs: 1,
+        fetchFn: async () => ({ ok: false, status: 503, text: async () => "" }),
+      })),
+      "http_503",
+    );
+    assert.equal(
+      await kindOf(fetchGoUsage({ apiKey: "", capturedAtMs: 1 })),
+      "invalid_key",
+    );
+    assert.equal(
+      await kindOf(fetchGoUsage({
+        apiKey: "k", url: "http://example.com/usage", capturedAtMs: 1,
+        fetchFn: async () => ({ ok: true, status: 200, text: async () => "{}" }),
+      })),
+      "invalid_url",
+    );
+  });
+
+  test("signal is passed through to the fetch function", async () => {
+    let seenSignal: AbortSignal | undefined;
+    const controller = new AbortController();
+    await fetchGoUsage({
+      apiKey: "k",
+      capturedAtMs: 1,
+      signal: controller.signal,
+      fetchFn: async (_url, init) => {
+        seenSignal = init?.signal;
+        return {
+          ok: true, status: 200,
+          text: async () => JSON.stringify({ usage: { rolling: { percent: 1 }, weekly: { percent: 2 } } }),
+        };
+      },
+    });
+    assert.equal(seenSignal, controller.signal);
+  });
+
+  test("network failure is wrapped as a network-kind GoUsageError", async () => {
+    await assert.rejects(
+      fetchGoUsage({
+        apiKey: "k", capturedAtMs: 1,
+        fetchFn: async () => { throw new TypeError("fetch failed"); },
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof GoUsageError);
+        assert.equal(err.kind, "network");
+        return true;
+      },
+    );
+  });
+
+  test("extra payload windows are preserved; invalid extras dropped", async () => {
+    const snap = await fetchGoUsage({
+      apiKey: "k",
+      capturedAtMs: 1000,
+      fetchFn: async () => ({
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          usage: {
+            rolling: { percent: 10 },
+            weekly: { percent: 20 },
+            yearly: { percent: 70, status: "ok" },
+            bogus: { nope: true },
+          },
+        }),
+      }),
+    });
+    assert.deepEqual(snap.windows.map((w) => w.key), ["rolling", "weekly", "yearly"]);
+  });
+});
+
+describe("state dir resolution", () => {
+  const base = { homeDir: "C:/home" };
+
+  test("defaults to ~/.local/state/modeltally", () => {
+    assert.equal(
+      resolveStateDir({ ...base, env: {} }).replace(/\\/g, "/"),
+      "C:/home/.local/state/modeltally",
+    );
+  });
+
+  test("XDG_STATE_HOME and MODELTALLY_STATE_DIR override; empty falls back", () => {
+    assert.equal(
+      resolveStateDir({ ...base, env: { XDG_STATE_HOME: "E:/state" } }).replace(/\\/g, "/"),
+      "E:/state/modeltally",
+    );
+    assert.equal(
+      resolveStateDir({ ...base, env: { XDG_STATE_HOME: "E:/state", MODELTALLY_STATE_DIR: "D:/st" } }).replace(/\\/g, "/"),
+      "D:/st",
+    );
+    assert.equal(
+      resolveStateDir({ ...base, env: { MODELTALLY_STATE_DIR: "" } }).replace(/\\/g, "/"),
+      "C:/home/.local/state/modeltally",
+    );
   });
 });
 

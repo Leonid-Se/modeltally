@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import { resolveGoUsageApiKey } from "../../src/adapters/usage/key.js";
+import { DEFAULT_GO_USAGE_URL } from "../../src/adapters/usage/go-usage.js";
+
+function dbWithCredential(label: string, token: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "modeltally-key-"));
+  const path = join(dir, "opencode.db");
+  const db = new DatabaseSync(path);
+  db.exec(
+    "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, active INTEGER)",
+  );
+  db.prepare(
+    "INSERT INTO credential(id, integration_id, label, value, active) VALUES ('c1', 'opencode', ?, ?, 1)",
+  ).run(label, JSON.stringify({ access: token }));
+  db.close();
+  return path;
+}
+
+describe("resolveGoUsageApiKey", () => {
+  test("env key wins and identity names the env source (no label, no secret)", () => {
+    const db = dbWithCredential("Personal", "store-token");
+    const r = resolveGoUsageApiKey({
+      env: { MODELTALLY_GO_API_KEY: "env-token" },
+      sourceDbPath: db,
+    });
+    assert.equal(r.apiKey, "env-token");
+    assert.equal(r.identity.keySource, "env:MODELTALLY_GO_API_KEY");
+    assert.equal(r.identity.credentialLabel, undefined);
+    assert.equal(r.identity.endpointUrl, DEFAULT_GO_USAGE_URL);
+  });
+
+  test("double-T configured env name is normalised to the canonical name", () => {
+    const r = resolveGoUsageApiKey({
+      config: { apiKeyEnv: "MODELTTALLY_GO_API_KEY" },
+      env: { MODELTALLY_GO_API_KEY: "env-token", MODELTTALLY_GO_API_KEY: "wrong-token" },
+    });
+    assert.equal(r.apiKey, "env-token");
+    assert.equal(r.identity.keySource, "env:MODELTALLY_GO_API_KEY");
+  });
+
+  test("credential store is used for the default endpoint with label identity", () => {
+    const db = dbWithCredential("Personal", "store-token");
+    const r = resolveGoUsageApiKey({ env: {}, sourceDbPath: db });
+    assert.equal(r.apiKey, "store-token");
+    assert.equal(r.identity.keySource, "credential-store");
+    assert.equal(r.identity.credentialLabel, "Personal");
+    assert.equal(r.identity.sourceDbPath, db);
+  });
+
+  test("store token never goes to a custom endpoint", () => {
+    const db = dbWithCredential("Personal", "store-token");
+    const r = resolveGoUsageApiKey({
+      config: { goUrl: "https://example.com/usage" },
+      env: {},
+      sourceDbPath: db,
+    });
+    assert.equal(r.apiKey, undefined);
+    assert.equal(r.identity.keySource, "none");
+  });
+
+  test("custom endpoint identity is sanitised (no userinfo or query)", () => {
+    const r = resolveGoUsageApiKey({
+      config: { goUrl: "https://user:secret@example.com/usage?api_key=SECRET" },
+      env: { MODELTALLY_GO_API_KEY: "env-token" },
+    });
+    assert.equal(r.apiKey, "env-token");
+    assert.equal(r.identity.endpointUrl, "https://example.com/usage");
+    assert.equal(JSON.stringify(r.identity).includes("SECRET"), false);
+  });
+
+  test("empty env value falls through to the store; no key anywhere yields none", () => {
+    const db = dbWithCredential("Personal", "store-token");
+    const r = resolveGoUsageApiKey({
+      env: { MODELTALLY_GO_API_KEY: "" },
+      sourceDbPath: db,
+    });
+    assert.equal(r.apiKey, "store-token");
+    const none = resolveGoUsageApiKey({ env: {} });
+    assert.equal(none.apiKey, undefined);
+    assert.equal(none.identity.keySource, "none");
+  });
+});
