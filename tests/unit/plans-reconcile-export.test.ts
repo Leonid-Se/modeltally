@@ -5,6 +5,7 @@ import { asDeviceId, asUlid } from "../../src/domain/identity.js";
 import { subscriptionPriceUsdMicros } from "../../src/domain/money.js";
 import {
   planVersionAt,
+  planVersionKind,
   windowInterval,
   type Plan,
   type WindowSpec,
@@ -16,6 +17,8 @@ import {
   windowPace,
 } from "../../src/core/plan.js";
 import {
+  compareModelEras,
+  comparePlanEras,
   computedModelShares,
   factQuotaShareScaled,
   reconcileModelShares,
@@ -363,6 +366,219 @@ describe("reconcile (synthetic provider breakdown, 3 models)", () => {
       tierKey: "go",
     });
     assert.equal(totalComputedShare(rows), 20_000_000n);
+  });
+});
+
+describe("entitlement eras: free period vs paid subscription", () => {
+  const snapshot: CatalogSnapshot = {
+    id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+    sourceKind: "go", sourceUrl: "x", fetchedAtMs: 0, contentHash: "h",
+    models: [{
+      providerId: "opencode-go", modelId: "m1", aliases: [], rates: [], timeMultipliers: [],
+      goMonthlyUsageUsdMicros: { go: 15_000_000n, "go-plus": 60_000_000n },
+    }],
+  };
+  const freeVersionId = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV");
+  const paidVersionId = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FCV");
+  const plans: Plan[] = [{
+    id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FDV"),
+    providerId: "opencode-go",
+    tierKey: "go",
+    versions: [
+      {
+        id: freeVersionId, version: 1, monthlyPriceUsdMicros: subscriptionPriceUsdMicros(0),
+        effectiveFromMs: 0, effectiveToMs: 10_000, kind: "free_period",
+        tierKey: "go", windows: [],
+      },
+      {
+        id: paidVersionId, version: 2, monthlyPriceUsdMicros: subscriptionPriceUsdMicros(40_000_000),
+        effectiveFromMs: 20_000, kind: "subscription",
+        tierKey: "go-plus", windows: [],
+      },
+    ],
+  }];
+
+  test("bounded free version ends exclusively; gap is unattributed", () => {
+    assert.equal(planVersionAt(plans[0] as Plan, 0)?.id, freeVersionId);
+    assert.equal(planVersionAt(plans[0] as Plan, 9_999)?.id, freeVersionId);
+    assert.equal(planVersionAt(plans[0] as Plan, 10_000), undefined);
+    assert.equal(planVersionAt(plans[0] as Plan, 19_999), undefined);
+    assert.equal(planVersionAt(plans[0] as Plan, 20_000)?.id, paidVersionId);
+    assert.equal(planVersionKind(plans[0]?.versions[0] as Plan["versions"][number]), "free_period");
+    assert.equal(planVersionKind(plans[0]?.versions[1] as Plan["versions"][number]), "subscription");
+  });
+
+  test("pre-era version without kind defaults to subscription", () => {
+    const legacy: Plan["versions"][number] = {
+      id: freeVersionId, version: 1, monthlyPriceUsdMicros: subscriptionPriceUsdMicros(20_000_000),
+      effectiveFromMs: 0, tierKey: "go", windows: [],
+    };
+    assert.equal(planVersionKind(legacy), "subscription");
+  });
+
+  test("operator denominator override wins over catalog tier denominator", () => {
+    const overridePlans: Plan[] = [{
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FDV"),
+      providerId: "opencode-go", tierKey: "go-trial",
+      versions: [{
+        id: freeVersionId, version: 1, monthlyPriceUsdMicros: subscriptionPriceUsdMicros(0),
+        effectiveFromMs: 0, effectiveToMs: 10_000, kind: "free_period", tierKey: "go-trial",
+        denominatorsByModelUsdMicros: { m1: 30_000_000n }, windows: [],
+      }],
+    }];
+    const share = factQuotaShareScaled(
+      {
+        providerId: "opencode-go", modelId: "m1",
+        exactScaledUsd: 1_500_000n * 10_000_000_000n,
+        snapshotId: snapshot.id, planVersionId: freeVersionId,
+      },
+      [snapshot], "go", overridePlans,
+    );
+    // $1.50 of the $30 trial denominator = 5% (catalog "go" would be 10%).
+    assert.equal(share, 5_000_000n);
+    // Without the override, the unknown trial tier has no catalog denominator.
+    const noOverride: Plan[] = [{
+      ...overridePlans[0] as Plan,
+      versions: [{ ...(overridePlans[0]?.versions[0] as Plan["versions"][number]), denominatorsByModelUsdMicros: undefined }],
+    }];
+    assert.equal(factQuotaShareScaled(
+      {
+        providerId: "opencode-go", modelId: "m1",
+        exactScaledUsd: 1_500_000n * 10_000_000_000n,
+        snapshotId: snapshot.id, planVersionId: freeVersionId,
+      },
+      [snapshot], "go", noOverride,
+    ), undefined);
+  });
+
+  test("comparePlanEras splits free vs paid usage of the same model with counterfactual shares", () => {
+    const rows = comparePlanEras({
+      facts: [
+        {
+          providerId: "opencode-go", modelId: "m1", timestampMs: 5_000,
+          exactScaledUsd: 1_500_000n * 10_000_000_000n,
+          snapshotId: snapshot.id, planVersionId: freeVersionId,
+        },
+        {
+          providerId: "opencode-go", modelId: "m1", timestampMs: 25_000,
+          exactScaledUsd: 6_000_000n * 10_000_000_000n,
+          snapshotId: snapshot.id, planVersionId: paidVersionId,
+        },
+        {
+          providerId: "opencode-go", modelId: "m1", timestampMs: 15_000,
+          exactScaledUsd: 3_000_000n * 10_000_000_000n,
+          snapshotId: snapshot.id,
+        },
+      ],
+      snapshots: [snapshot],
+      tierKey: "go",
+      plans,
+    });
+    assert.equal(rows.length, 3);
+    const free = rows.find((r) => r.kind === "free_period");
+    const paid = rows.find((r) => r.kind === "subscription");
+    const gap = rows.find((r) => r.kind === "unknown");
+    // Free era: $1.50 of $15 = 10%; counterfactual under paid $60 denom = 2.5%.
+    assert.equal(free?.quotaSharePercentScaled, 10_000_000n);
+    assert.equal(free?.counterfactual?.kind, "subscription");
+    assert.equal(free?.counterfactual?.sharePercentScaled, 2_500_000n);
+    assert.equal(free?.monthlyPriceUsdMicros, 0n);
+    assert.equal(free?.listUsdMicrosRounded, 1_500_000n);
+    // Paid era: $6 of $60 = 10%; counterfactual under free $15 denom = 40%.
+    assert.equal(paid?.quotaSharePercentScaled, 10_000_000n);
+    assert.equal(paid?.counterfactual?.kind, "free_period");
+    assert.equal(paid?.counterfactual?.sharePercentScaled, 40_000_000n);
+    // Gap fact: unattributed, no tier from a version, fallback tier share only.
+    assert.equal(gap?.planVersionId, undefined);
+    assert.equal(gap?.counterfactual, undefined);
+    assert.equal(gap?.listUsdMicrosRounded, 3_000_000n);
+  });
+});
+
+describe("model launch eras: free model vs paid model", () => {
+  const freeSnap: CatalogSnapshot = {
+    id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+    sourceKind: "zen", sourceUrl: "x", fetchedAtMs: 0, contentHash: "free-hash",
+    models: [{
+      providerId: "opencode", modelId: "launch-model", aliases: [],
+      rates: [
+        { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: 0n as never, tierMinContextTokens: 0 },
+        { kind: "output", unit: "tokens", usdMicrosPerMillionTokens: 0n as never, tierMinContextTokens: 0 },
+      ],
+      timeMultipliers: [],
+    }],
+  };
+  const paidSnap: CatalogSnapshot = {
+    id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV"),
+    sourceKind: "zen", sourceUrl: "x", fetchedAtMs: 100_000, contentHash: "paid-hash",
+    models: [{
+      providerId: "opencode", modelId: "launch-model", aliases: [],
+      rates: [
+        { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: 1_000_000n as never, tierMinContextTokens: 0 },
+        { kind: "output", unit: "tokens", usdMicrosPerMillionTokens: 2_000_000n as never, tierMinContextTokens: 0 },
+      ],
+      timeMultipliers: [],
+    }],
+  };
+
+  test("free launch era vs paid era: tokens, actual spend, counterfactual at paid rates", () => {
+    const rows = compareModelEras({
+      facts: [
+        {
+          providerId: "opencode", modelId: "launch-model", timestampMs: 5_000,
+          exactScaledUsd: 0n, snapshotId: freeSnap.id, pricingBasis: "at_time",
+          tokens: [
+            { kind: "input", unit: "tokens", count: 1_000_000n },
+            { kind: "output", unit: "tokens", count: 500_000n },
+          ],
+        },
+        {
+          providerId: "opencode", modelId: "launch-model", timestampMs: 6_000,
+          exactScaledUsd: 0n, snapshotId: freeSnap.id, pricingBasis: "no_usage",
+          tokens: [],
+        },
+        {
+          providerId: "opencode", modelId: "launch-model", timestampMs: 150_000,
+          exactScaledUsd: 1_000_000n * 500_000n * 10_000n,
+          snapshotId: paidSnap.id, pricingBasis: "at_time",
+          tokens: [{ kind: "input", unit: "tokens", count: 500_000n }],
+        },
+      ],
+      snapshots: [freeSnap, paidSnap],
+    });
+    assert.equal(rows.length, 2);
+    const free = rows.find((r) => r.era === "free");
+    const paid = rows.find((r) => r.era === "paid");
+    assert.equal(free?.facts, 2);
+    assert.equal(free?.zeroUsageFacts, 1);
+    assert.equal(free?.actualListUsdMicrosRounded, 0n);
+    // 1M input @ $1/M + 0.5M output @ $2/M = $2 would-be spend.
+    assert.equal(free?.counterfactualUsdMicrosRounded, 2_000_000n);
+    assert.equal(free?.counterfactualExcludedFacts, 0);
+    assert.deepEqual(
+      free?.tokens.map((t) => [t.kind, t.count]),
+      [["input", 1_000_000n], ["output", 500_000n]],
+    );
+    assert.equal(paid?.facts, 1);
+    assert.equal(paid?.actualListUsdMicrosRounded, 500_000n);
+    assert.equal(paid?.counterfactualUsdMicrosRounded, undefined);
+    assert.deepEqual(paid?.tokens.map((t) => t.count), [500_000n]);
+    assert.deepEqual(free?.snapshotFetchedAtMs, [0]);
+    assert.deepEqual(paid?.snapshotFetchedAtMs, [100_000]);
+  });
+
+  test("fact priced by an unresolvable snapshot lands in the unknown era, no counterfactual", () => {
+    const rows = compareModelEras({
+      facts: [{
+        providerId: "opencode", modelId: "launch-model", timestampMs: 5_000,
+        exactScaledUsd: 0n, pricingBasis: "at_time",
+        tokens: [{ kind: "input", unit: "tokens", count: 10n }],
+      }],
+      snapshots: [freeSnap, paidSnap],
+    });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.era, "unknown");
+    assert.equal(rows[0]?.counterfactualUsdMicrosRounded, undefined);
   });
 });
 

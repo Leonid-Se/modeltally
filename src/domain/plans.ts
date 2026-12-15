@@ -21,15 +21,45 @@ export interface WindowSpec {
   readonly capPercent: number;
 }
 
+/**
+ * Entitlement episode kind. A free period (trial/promo of a paid
+ * subscription) is recorded as its own plan version with kind
+ * "free_period" and price 0, so usage in that era can be compared
+ * against the paid era without mixing the two money kinds.
+ * Defaults to "subscription" for versions recorded before eras.
+ */
+export type EntitlementKind = "subscription" | "free_period";
+
+export function planVersionKind(version: PlanVersion): EntitlementKind {
+  return version.kind ?? "subscription";
+}
+
 export interface PlanVersion {
   readonly id: PlanVersionId;
   readonly version: number;
   /** Subscription price per month, native USD micros (never mixed with allowance). */
   readonly monthlyPriceUsdMicros: SubscriptionUsdMicros;
+  /** Inclusive start of this episode (message time attributed to it). */
   readonly effectiveFromMs: number;
+  /**
+   * Exclusive end of this episode, when bounded (e.g. trial expiry).
+   * Facts at/after the end are NOT attributed to this version — there
+   * is an explicit unattributed gap until the next version starts.
+   * Absent = open-ended (superseded only by a later version).
+   */
+  readonly effectiveToMs?: number;
+  /** Episode kind; absent means "subscription" (pre-era rows). */
+  readonly kind?: EntitlementKind;
   readonly windows: readonly WindowSpec[];
   /** Provider plan tier key used for catalog denominators, e.g. Go "go" | "go-plus". */
   readonly tierKey: string;
+  /**
+   * Operator-recorded monthly allowance denominators (USD micros) per
+   * model for tiers the catalog does not publish (e.g. a trial tier).
+   * When present for a model, this wins over the catalog denominator
+   * for facts attributed to this version. Absent per model = catalog.
+   */
+  readonly denominatorsByModelUsdMicros?: Readonly<Record<string, bigint>>;
 }
 
 export interface Plan {
@@ -98,7 +128,27 @@ export function windowInterval(spec: WindowSpec, atMs: number): WindowInterval {
     : calendarMonthlyInterval(spec, atMs);
 }
 
-/** Plan version effective at `atMs` (latest `effectiveFromMs <= atMs`), if any. */
+/**
+ * Whether `version` covers instant `atMs`: started, and not yet ended
+ * when an exclusive end is recorded. A bounded version with
+ * effectiveToMs <= effectiveFromMs is corrupt data, not empty range.
+ */
+export function planVersionCovers(version: PlanVersion, atMs: number): boolean {
+  if (
+    version.effectiveToMs !== undefined &&
+    version.effectiveToMs <= version.effectiveFromMs
+  ) {
+    throw new RangeError(
+      "plans: effectiveToMs must be after effectiveFromMs",
+    );
+  }
+  return (
+    version.effectiveFromMs <= atMs &&
+    (version.effectiveToMs === undefined || atMs < version.effectiveToMs)
+  );
+}
+
+/** Plan version effective at `atMs` (latest `effectiveFromMs <= atMs` covering it), if any. */
 export function planVersionAt(
   plan: Plan,
   atMs: number,
@@ -106,7 +156,7 @@ export function planVersionAt(
   let best: PlanVersion | undefined;
   for (const version of plan.versions) {
     if (
-      version.effectiveFromMs <= atMs &&
+      planVersionCovers(version, atMs) &&
       (best === undefined ||
         version.effectiveFromMs > best.effectiveFromMs ||
         (version.effectiveFromMs === best.effectiveFromMs &&

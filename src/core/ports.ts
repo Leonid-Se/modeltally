@@ -122,9 +122,14 @@ export interface IngestStorePort {
   upsertSession(tx: StorageTransaction, deviceId: DeviceId, session: SourceSessionRow): void;
   countRevisions(tx: StorageTransaction): number;
   countRevokedRevisions(tx: StorageTransaction): number;
-  /** Mark revisions whose source rows no longer exist (full audit). */
+  /**
+   * Mark THIS device's revisions whose source rows no longer exist
+   * (full audit). Revisions of other devices (e.g. imported history)
+   * are never revoked by another device's audit.
+   */
   revokeMissingRevisions(
     tx: StorageTransaction,
+    deviceId: DeviceId,
     keys: readonly { readonly messageId: string; readonly srcRowid: number }[],
     revokedAtMs: number,
   ): number;
@@ -238,6 +243,20 @@ export interface SidecarStorePort
   ): Set<string>;
   /** All priced cost rows joined with revision facts, for reports/reconcile. */
   listPricedFacts(tx: StorageTransaction): PricedFact[];
+  /**
+   * Canonical token counts for the given revisions (current norm
+   * version). Caller passes revision ids from listPricedFacts, so
+   * fork/latest-revision/basis guards there apply to the totals too.
+   */
+  listTokenCountsByRevision(
+    tx: StorageTransaction,
+    revisionIds: readonly string[],
+  ): Array<{
+    readonly revisionId: string;
+    readonly kind: string;
+    readonly unit: string;
+    readonly count: bigint;
+  }>;
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
   recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean;

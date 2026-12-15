@@ -4,6 +4,7 @@
 // estimates whose device coverage is named explicitly.
 
 import {
+  planVersionCovers,
   windowInterval,
   type PlanVersion,
   type WindowInterval,
@@ -139,8 +140,10 @@ export function planVersionFor(
   let best: PlanVersion | undefined;
   for (const v of versions) {
     if (
-      v.effectiveFromMs <= atMs &&
-      (best === undefined || v.effectiveFromMs > best.effectiveFromMs)
+      planVersionCovers(v, atMs) &&
+      (best === undefined ||
+        v.effectiveFromMs > best.effectiveFromMs ||
+        (v.effectiveFromMs === best.effectiveFromMs && v.version > best.version))
     ) {
       best = v;
     }

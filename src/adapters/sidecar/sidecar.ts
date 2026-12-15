@@ -137,6 +137,9 @@ CREATE TABLE IF NOT EXISTS plan_version (
   plan_id TEXT NOT NULL REFERENCES plan(id), id TEXT NOT NULL, version INTEGER NOT NULL,
   monthly_price_usd_micros TEXT NOT NULL, effective_from INTEGER NOT NULL,
   tier_key TEXT NOT NULL, windows_json TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'subscription'
+    CHECK (kind IN ('subscription', 'free_period')),
+  effective_to INTEGER, denominators_json TEXT,
   PRIMARY KEY (plan_id, version)
 );
 CREATE TABLE IF NOT EXISTS msg_cost (
@@ -311,6 +314,7 @@ export class SqliteSidecar implements SidecarStorePort {
 
   revokeMissingRevisions(
     tx: StorageTransaction,
+    deviceId: DeviceId,
     keys: readonly { readonly messageId: string; readonly srcRowid: number }[],
     revokedAtMs: number,
   ): number {
@@ -329,11 +333,11 @@ export class SqliteSidecar implements SidecarStorePort {
       }
       const res = tx.execute(
         `UPDATE src_message_revision SET revoked_at = ?
-         WHERE revoked_at IS NULL AND NOT EXISTS (
+         WHERE device_id = ? AND revoked_at IS NULL AND NOT EXISTS (
            SELECT 1 FROM revocation_keys k
            WHERE k.message_id = src_message_revision.message_id
              AND k.src_rowid = src_message_revision.src_rowid)`,
-        [revokedAtMs],
+        [revokedAtMs, deviceId],
       );
       return Number(res.changes);
     } finally {
@@ -720,12 +724,18 @@ export class SqliteSidecar implements SidecarStorePort {
     let inserted = false;
     for (const version of plan.versions) {
       const res = tx.execute(
-        `INSERT OR IGNORE INTO plan_version(plan_id, id, version, monthly_price_usd_micros, effective_from, tier_key, windows_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO plan_version(plan_id, id, version, monthly_price_usd_micros, effective_from, tier_key, windows_json, kind, effective_to, denominators_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           plan.id, version.id, version.version,
           version.monthlyPriceUsdMicros.toString(), version.effectiveFromMs,
           version.tierKey, JSON.stringify(version.windows),
+          version.kind ?? "subscription",
+          version.effectiveToMs ?? null,
+          version.denominatorsByModelUsdMicros !== undefined
+            ? JSON.stringify(version.denominatorsByModelUsdMicros, (_k, v: unknown) =>
+                typeof v === "bigint" ? v.toString() : v)
+            : null,
         ],
       );
       if (Number(res.changes) > 0) inserted = true;
@@ -740,17 +750,37 @@ export class SqliteSidecar implements SidecarStorePort {
       const planId = String(p["id"]);
       const vrows = this.all(
         tx,
-        "SELECT id, version, monthly_price_usd_micros, effective_from, tier_key, windows_json FROM plan_version WHERE plan_id = ? ORDER BY version ASC",
+        "SELECT id, version, monthly_price_usd_micros, effective_from, tier_key, windows_json, kind, effective_to, denominators_json FROM plan_version WHERE plan_id = ? ORDER BY version ASC",
         [planId],
       );
-      const versions: PlanVersion[] = vrows.map((v) => ({
-        id: String(v["id"]) as EntityId,
-        version: Number(v["version"]),
-        monthlyPriceUsdMicros: BigInt(String(v["monthly_price_usd_micros"])) as PlanVersion["monthlyPriceUsdMicros"],
-        effectiveFromMs: Number(v["effective_from"]),
-        tierKey: String(v["tier_key"]),
-        windows: JSON.parse(String(v["windows_json"])) as PlanVersion["windows"],
-      }));
+      const versions: PlanVersion[] = vrows.map((v) => {
+        const kindRaw = v["kind"] == null ? "subscription" : String(v["kind"]);
+        if (kindRaw !== "subscription" && kindRaw !== "free_period") {
+          throw new Error(`sidecar: plan_version ${String(v["id"])} has invalid kind ${JSON.stringify(kindRaw)}`);
+        }
+        let denominators: Record<string, bigint> | undefined;
+        if (v["denominators_json"] != null) {
+          const parsed = JSON.parse(String(v["denominators_json"])) as Record<string, string>;
+          denominators = {};
+          for (const [modelId, micros] of Object.entries(parsed)) {
+            if (!/^-?\d+$/.test(String(micros))) {
+              throw new Error(`sidecar: plan_version ${String(v["id"])} denominator for ${modelId} is not an integer`);
+            }
+            denominators[modelId] = BigInt(String(micros));
+          }
+        }
+        return {
+          id: String(v["id"]) as EntityId,
+          version: Number(v["version"]),
+          monthlyPriceUsdMicros: BigInt(String(v["monthly_price_usd_micros"])) as PlanVersion["monthlyPriceUsdMicros"],
+          effectiveFromMs: Number(v["effective_from"]),
+          ...(v["effective_to"] != null ? { effectiveToMs: Number(v["effective_to"]) } : {}),
+          kind: kindRaw,
+          tierKey: String(v["tier_key"]),
+          windows: JSON.parse(String(v["windows_json"])) as PlanVersion["windows"],
+          ...(denominators !== undefined ? { denominatorsByModelUsdMicros: denominators } : {}),
+        };
+      });
       out.push({
         id: planId as EntityId,
         providerId: String(p["provider_id"]),
@@ -859,6 +889,41 @@ export class SqliteSidecar implements SidecarStorePort {
         ? { planVersionId: String(r["plan_version_id"]) as EntityId }
         : {}),
     }));
+  }
+
+  listTokenCountsByRevision(
+    tx: StorageTransaction,
+    revisionIds: readonly string[],
+  ): Array<{
+    readonly revisionId: string;
+    readonly kind: string;
+    readonly unit: string;
+    readonly count: bigint;
+  }> {
+    const out: Array<{
+      revisionId: string; kind: string; unit: string; count: bigint;
+    }> = [];
+    const CHUNK = 500;
+    for (let i = 0; i < revisionIds.length; i += CHUNK) {
+      const chunk = revisionIds.slice(i, i + CHUNK);
+      if (chunk.length === 0) continue;
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.all(
+        tx,
+        `SELECT revision_id, kind, unit, count FROM token_count
+         WHERE norm_version = ? AND revision_id IN (${placeholders})`,
+        [GO_TOKEN_NORM_VERSION, ...chunk],
+      );
+      for (const r of rows) {
+        out.push({
+          revisionId: String(r["revision_id"]),
+          kind: String(r["kind"]),
+          unit: String(r["unit"]),
+          count: BigInt(String(r["count"] ?? "0")),
+        });
+      }
+    }
+    return out;
   }
 
   integrityReport(tx: StorageTransaction): {
@@ -1094,12 +1159,33 @@ export class SqliteSidecar implements SidecarStorePort {
       const INTEGER_COLS = new Set([
         "count", "factor_scaled", "percent_scaled", "usd_micros",
         "usd_micros_per_million", "exact_scaled_usd", "tier_min_context",
-        "seq", "src_rowid", "date_from",
+        "seq", "src_rowid", "date_from", "effective_to", "effective_from",
       ]);
       for (const col of cols) {
         const v = row[col];
         if (col === "raw_data" && typeof v === "string" && v !== "") {
           throw new Error("import: raw_data must be empty in sanitized envelopes");
+        }
+        if (table === "plan_version" && col === "kind" && v !== null && v !== undefined) {
+          if (v !== "subscription" && v !== "free_period") {
+            throw new Error(`import: plan_version.kind must be subscription|free_period, got ${JSON.stringify(v)}`);
+          }
+        }
+        if (table === "plan_version" && col === "denominators_json" && v !== null && v !== undefined) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(String(v));
+          } catch {
+            throw new Error("import: plan_version.denominators_json is not valid JSON");
+          }
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("import: plan_version.denominators_json must be an object");
+          }
+          for (const micros of Object.values(parsed as Record<string, unknown>)) {
+            if (!/^-?\d+$/.test(String(micros))) {
+              throw new Error("import: plan_version denominators must be integer strings");
+            }
+          }
         }
         if (INTEGER_COLS.has(col) && v !== null && v !== undefined) {
           const s = String(v);
@@ -1281,16 +1367,25 @@ export class SqliteSidecar implements SidecarStorePort {
         };
         const existing = this.one(
           tx,
-          `SELECT id, monthly_price_usd_micros, effective_from, tier_key, windows_json
+          `SELECT id, monthly_price_usd_micros, effective_from, tier_key, windows_json, kind, effective_to, denominators_json
            FROM plan_version WHERE plan_id = ? AND version = ?`,
           [String(out["plan_id"]), Number(out["version"])],
         );
         if (existing !== undefined) {
+          const normKind = (v: unknown): string =>
+            v === null || v === undefined || v === "" ? "subscription" : String(v);
+          const normInt = (v: unknown): string =>
+            v === null || v === undefined || v === "" ? "" : String(Number(v));
+          const normJson = (v: unknown): string =>
+            v === null || v === undefined || v === "" ? "" : String(v);
           const differs =
             String(existing["monthly_price_usd_micros"]) !== String(out["monthly_price_usd_micros"]) ||
             Number(existing["effective_from"]) !== Number(out["effective_from"]) ||
             String(existing["tier_key"]) !== String(out["tier_key"]) ||
-            String(existing["windows_json"]) !== String(out["windows_json"]);
+            String(existing["windows_json"]) !== String(out["windows_json"]) ||
+            normKind(existing["kind"]) !== normKind(out["kind"]) ||
+            normInt(existing["effective_to"]) !== normInt(out["effective_to"]) ||
+            normJson(existing["denominators_json"]) !== normJson(out["denominators_json"]);
           if (differs) {
             throw new Error(
               `import: plan_version conflict for plan ${String(out["plan_id"])} version ${String(out["version"])}`,
@@ -1340,7 +1435,68 @@ export class SqliteSidecar implements SidecarStorePort {
     insertAll("residual_observation", asRows("residual_observation"));
     insertAll("residual_window", asRows("residual_window"));
     insertAll("decision_journal", asRows("decision_journal"));
-    insertAll("model_outcome", asRows("model_outcome"));
+    // Outcomes: explicit natural-key conflict checks. A row whose
+    // (device,message,signal,verdict) already exists with different
+    // provider/model/etc. is a conflict error, never a silent
+    // INSERT OR IGNORE drop. `reason` is excluded from comparison
+    // (exports blank it by design).
+    {
+      let inserted = 0;
+      const cmp = (a: unknown, b: unknown): boolean =>
+        String(a ?? "") === String(b ?? "");
+      const outcomeDiffers = (
+        existing: Record<string, unknown>,
+        row: Record<string, unknown>,
+      ): boolean =>
+        !cmp(existing["provider_id"], row["provider_id"]) ||
+        !cmp(existing["model_id"], row["model_id"]) ||
+        !cmp(existing["variant"], row["variant"]) ||
+        !cmp(existing["task_class"], row["task_class"]) ||
+        !cmp(existing["verdict"], row["verdict"]) ||
+        !cmp(existing["source"], row["source"]) ||
+        !cmp(existing["session_id"], row["session_id"]) ||
+        !cmp(existing["decision_id"], row["decision_id"]);
+      for (const row of asRows("model_outcome")) {
+        const byId = this.one(
+          tx,
+          "SELECT provider_id, model_id, variant, task_class, verdict, source, session_id, decision_id FROM model_outcome WHERE id = ?",
+          [String(row["id"])],
+        );
+        if (byId !== undefined) {
+          if (outcomeDiffers(byId, row)) {
+            throw new Error(
+              `import: model_outcome id ${String(row["id"])} already exists with different content`,
+            );
+          }
+          continue; // identical re-import: idempotent no-op
+        }
+        if (row["message_id"] !== null && row["message_id"] !== undefined) {
+          const signal = String(row["signal"] ?? "manual_mark");
+          const byKey = this.one(
+            tx,
+            `SELECT provider_id, model_id, variant, task_class, verdict, source, session_id, decision_id
+             FROM model_outcome
+             WHERE COALESCE(device_id, '') = COALESCE(?, '') AND message_id = ? AND signal = ? AND verdict = ?`,
+            [
+              row["device_id"] == null ? null : String(row["device_id"]),
+              String(row["message_id"]),
+              signal,
+              String(row["verdict"]),
+            ],
+          );
+          if (byKey !== undefined) {
+            if (outcomeDiffers(byKey, row)) {
+              throw new Error(
+                `import: model_outcome conflict for device ${String(row["device_id"] ?? "")} message ${String(row["message_id"])} signal ${signal} verdict ${String(row["verdict"])} (same natural key, different content)`,
+              );
+            }
+            continue; // same mark under a different ULID: duplicate, skip
+          }
+        }
+        inserted += insertRow("model_outcome", row);
+      }
+      counts["model_outcome"] = inserted;
+    }
     return counts;
   }
 }
@@ -1459,6 +1615,20 @@ function migrateV1toV2(db: DatabaseSync): void {
                 `sidecar migration: conflicting plan_version ${String(v["version"])} for ${group.provider_id}/${group.tier_key}`,
               );
             }
+            // Identical twin version: the canonical row wins. Remap
+            // cost-row attributions to it, then delete the duplicate
+            // version row so deleting the duplicate plan below does
+            // not leave an orphan plan_version (FK violation).
+            if (hasTable(db, "msg_cost")) {
+              const costCols = tableCols(db, "msg_cost").map((c) => c.name);
+              if (costCols.includes("plan_version_id")) {
+                db.prepare(
+                  "UPDATE msg_cost SET plan_version_id = ? WHERE plan_version_id = ?",
+                ).run(String(existing["id"]), String(v["id"]));
+              }
+            }
+            db.prepare("DELETE FROM plan_version WHERE plan_id = ? AND version = ?")
+              .run(dup.id, Number(v["version"]));
           } else {
             db.prepare("UPDATE plan_version SET plan_id = ? WHERE plan_id = ? AND version = ?")
               .run(canonical, dup.id, Number(v["version"]));
@@ -1703,6 +1873,33 @@ function migrateV1toV2(db: DatabaseSync): void {
   }
 }
 
+function readSchemaVersion(db: DatabaseSync): string | undefined {
+  if (!hasTable(db, "meta")) return undefined;
+  const row = db
+    .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+    .get() as { value: string } | undefined;
+  return row?.value;
+}
+
+/**
+ * Execute a statement that only needs the database lock, retrying
+ * briefly on SQLITE_BUSY. journal_mode changes and BEGIN IMMEDIATE
+ * on a just-created file can report "locked" even with busy_timeout
+ * set when two processes initialize the same sidecar at once.
+ */
+function execWithBusyRetry(db: DatabaseSync, sql: string): void {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      db.exec(sql);
+      return;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/locked|busy/i.test(message) || attempt === 49) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
+
 export function openSidecar(path: string, options: SidecarStorageOptions): OpenedSidecar {
   if (options.create) {
     mkdirSync(dirname(path), { recursive: true });
@@ -1714,13 +1911,7 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
   try {
     db.exec("PRAGMA busy_timeout = 5000");
     // Version gate BEFORE any DDL (both modes).
-    let existingVersion: string | undefined;
-    if (hasTable(db, "meta")) {
-      const row = db
-        .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
-        .get() as { value: string } | undefined;
-      existingVersion = row?.value;
-    }
+    const existingVersion = readSchemaVersion(db);
     const numericVersion =
       existingVersion === undefined ? undefined : Number(existingVersion);
     if (
@@ -1742,14 +1933,39 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
       }
     }
     if (options.create) {
-      db.exec("PRAGMA journal_mode = WAL");
+      execWithBusyRetry(db, "PRAGMA journal_mode = WAL");
       // FK OFF before BEGIN (pragma is a no-op inside a transaction),
       // transactional v1->v2 migration, FK ON verified after COMMIT.
       db.exec("PRAGMA foreign_keys = OFF");
-      db.exec("BEGIN IMMEDIATE");
+      execWithBusyRetry(db, "BEGIN IMMEDIATE");
       try {
-        if (existingVersion === "1") {
+        // Re-read the version INSIDE the write transaction: a
+        // concurrent initializer may have migrated/inserted the
+        // schema version while we waited for the lock. Acting on the
+        // stale pre-lock read re-runs migration or re-inserts meta.
+        const freshVersion = readSchemaVersion(db) ?? existingVersion;
+        if (freshVersion === "1") {
           migrateV1toV2(db);
+        }
+        // Dedupe legacy outcome duplicates BEFORE SCHEMA creates the
+        // unique index that would otherwise fail the whole open.
+        if (hasTable(db, "model_outcome")) {
+          const cols = tableCols(db, "model_outcome").map((c) => c.name);
+          if (
+            cols.includes("message_id") &&
+            cols.includes("signal") &&
+            cols.includes("verdict")
+          ) {
+            const deviceExpr = cols.includes("device_id")
+              ? "COALESCE(device_id, '')"
+              : "''";
+            db.exec(
+              `DELETE FROM model_outcome WHERE message_id IS NOT NULL AND rowid NOT IN (
+                 SELECT MAX(rowid) FROM model_outcome
+                 WHERE message_id IS NOT NULL
+                 GROUP BY ${deviceExpr}, message_id, signal, verdict)`,
+            );
+          }
         }
         db.exec(SCHEMA);
         // Additive repair: journal linkage columns on databases whose
@@ -1781,24 +1997,56 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
              WHERE message_id IS NOT NULL`,
           );
         }
+        // Entitlement-era columns on plan_version (pre-era DBs).
+        if (hasTable(db, "plan_version")) {
+          const planCols = tableCols(db, "plan_version").map((c) => c.name);
+          if (!planCols.includes("kind")) {
+            db.exec(
+              "ALTER TABLE plan_version ADD COLUMN kind TEXT NOT NULL DEFAULT 'subscription'",
+            );
+          }
+          if (!planCols.includes("effective_to")) {
+            db.exec("ALTER TABLE plan_version ADD COLUMN effective_to INTEGER");
+          }
+          if (!planCols.includes("denominators_json")) {
+            db.exec("ALTER TABLE plan_version ADD COLUMN denominators_json TEXT");
+          }
+        }
         // Backfill structured residual windows from stored payloads.
+        // json_each over an ARRAY yields the element index as .key, so
+        // the window name must come from the element's own $.key, and
+        // only genuinely numeric percent/key values may be backfilled
+        // (CAST of text would silently become 0). Rows an earlier
+        // buggy backfill wrote under the array index are removed first.
         if (hasTable(db, "residual_observation") && hasTable(db, "residual_window")) {
           db.exec(`
+            DELETE FROM residual_window WHERE EXISTS (
+              SELECT 1 FROM residual_observation o, json_each(o.payload_json, '$.windows') je
+              WHERE o.id = residual_window.observation_id
+                AND json_valid(o.payload_json)
+                AND CAST(je.key AS TEXT) = residual_window.window_key
+                AND json_type(je.value, '$.key') = 'text'
+                AND json_extract(je.value, '$.key') <> residual_window.window_key)
+          `);
+          db.exec(`
             INSERT OR IGNORE INTO residual_window(observation_id, window_key, percent_scaled, resets_at, status)
-            SELECT o.id, je.key,
-                   CAST(json_extract(je.value, '$.percent') * 1000000 AS INTEGER),
-                   json_extract(je.value, '$.resetsAtMs'),
+            SELECT o.id, json_extract(je.value, '$.key'),
+                   CAST(ROUND(json_extract(je.value, '$.percent') * 1000000) AS INTEGER),
+                   CASE WHEN json_type(je.value, '$.resetsAtMs') IN ('integer', 'real')
+                        THEN CAST(json_extract(je.value, '$.resetsAtMs') AS INTEGER) END,
                    COALESCE(json_extract(je.value, '$.status'), '')
             FROM residual_observation o, json_each(o.payload_json, '$.windows') je
             WHERE o.kind = 'observed' AND json_valid(o.payload_json)
+              AND json_type(je.value, '$.key') = 'text'
+              AND json_type(je.value, '$.percent') IN ('integer', 'real')
           `);
         }
         const now = Date.now();
-        if (existingVersion === undefined) {
+        if (freshVersion === undefined) {
           db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(
             SIDECAR_SCHEMA_VERSION,
           );
-        } else if (existingVersion !== SIDECAR_SCHEMA_VERSION) {
+        } else if (freshVersion !== SIDECAR_SCHEMA_VERSION) {
           db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run(
             SIDECAR_SCHEMA_VERSION,
           );

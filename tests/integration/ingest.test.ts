@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -808,6 +808,101 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("free-period era vs paid era: plan set kinds, attribution gap, compare CLI", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-eras", FETCHED_AT);
+    insertMessage(db, {
+      id: "era-free", sessionId: "sess-eras", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 50_000, tokens: { input: 100_000 },
+    });
+    insertMessage(db, {
+      id: "era-gap", sessionId: "sess-eras", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 150_000, tokens: { input: 100_000 },
+    });
+    insertMessage(db, {
+      id: "era-paid", sessionId: "sess-eras", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 250_000, tokens: { input: 100_000 },
+    });
+    db.close();
+    const sidecarPath = join(root, "sidecar.db");
+    const sidecar = openSidecar(sidecarPath, { create: true });
+    sidecar.database.transaction((tx) => {
+      sidecar.store.saveSnapshot(tx, loadFixtureSnapshot());
+    });
+    sidecar.database.close();
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const anchor = iso(FETCHED_AT + 30 * 86400_000);
+    // Backdated bounded free period [FETCHED_AT, +100s), gap, then paid.
+    const freeSet = run([
+      "plan", "set", "--tier", "go", "--kind", "free_period",
+      "--monthly-price-usd", "0", "--anchor", anchor,
+      "--effective-from", iso(FETCHED_AT), "--effective-to", iso(FETCHED_AT + 100_000),
+      "--db", sourcePath, "--sidecar", sidecarPath,
+    ]);
+    assert.equal(freeSet["kind"], "free_period");
+    const paidSet = run([
+      "plan", "set", "--tier", "go-plus", "--kind", "subscription",
+      "--monthly-price-usd", "40", "--anchor", anchor,
+      "--effective-from", iso(FETCHED_AT + 200_000),
+      "--db", sourcePath, "--sidecar", sidecarPath,
+    ]);
+    assert.equal(paidSet["kind"], "subscription");
+    run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
+    run(["price", "--sidecar", sidecarPath]);
+    const cmp = run(["compare", "--sidecar", sidecarPath]) as {
+      eras: Array<{
+        modelId: string; kind: string; tierKey?: string; facts: number;
+        monthlyPriceUsdMicros?: string;
+        quotaSharePercentScaled?: string;
+        counterfactual?: { kind: string; sharePercentScaled?: string };
+      }>;
+      modelEras: Array<{
+        modelId: string; era: string; facts: number;
+        tokens: Array<{ kind: string; count: string }>;
+      }>;
+    };
+    // Model-side eras (catalog snapshot eras): glm priced paid in all
+    // three facts; token totals span free/gap/paid plan eras alike.
+    const glmModelEras = cmp.modelEras.filter((e) => e.modelId === "glm-5.3");
+    assert.equal(glmModelEras.length, 1);
+    assert.equal(glmModelEras[0]?.era, "paid");
+    assert.equal(glmModelEras[0]?.facts, 3);
+    assert.equal(
+      glmModelEras[0]?.tokens.find((t) => t.kind === "input")?.count,
+      "300000",
+    );
+    const glm = cmp.eras.filter((e) => e.modelId === "glm-5.3");
+    assert.equal(glm.length, 3);
+    const free = glm.find((e) => e.kind === "free_period");
+    const paid = glm.find((e) => e.kind === "subscription");
+    const gap = glm.find((e) => e.kind === "unknown");
+    assert.equal(free?.facts, 1);
+    assert.equal(free?.tierKey, "go");
+    assert.equal(free?.monthlyPriceUsdMicros, "0");
+    assert.ok(free?.quotaSharePercentScaled !== undefined);
+    assert.equal(free?.counterfactual?.kind, "subscription");
+    assert.ok(free?.counterfactual?.sharePercentScaled !== undefined);
+    assert.equal(paid?.facts, 1);
+    assert.equal(paid?.tierKey, "go-plus");
+    assert.equal(paid?.monthlyPriceUsdMicros, "40000000");
+    assert.equal(paid?.counterfactual?.kind, "free_period");
+    // The gap fact (trial expired, paid not yet started) is unattributed,
+    // never silently assigned to the expired free version.
+    assert.equal(gap?.facts, 1);
+    assert.equal(gap?.tierKey, undefined);
+    assert.equal(gap?.counterfactual, undefined);
+  });
+
   test("journal record, outcome marks and shadow/advise recommendation via CLI", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "journal-sidecar.db");
@@ -903,6 +998,265 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       assert.equal(events[0]?.messageId, "msg-1");
     } finally {
       opened.database.close();
+    }
+  });
+
+  test("era columns are added to a pre-era plan_version on open", () => {
+    const root = tmpRoot();
+    const path = join(root, "old-plan.db");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '2');
+      CREATE TABLE plan (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, tier_key TEXT NOT NULL);
+      CREATE TABLE plan_version (
+        plan_id TEXT NOT NULL REFERENCES plan(id), id TEXT NOT NULL, version INTEGER NOT NULL,
+        monthly_price_usd_micros TEXT NOT NULL, effective_from INTEGER NOT NULL,
+        tier_key TEXT NOT NULL, windows_json TEXT NOT NULL,
+        PRIMARY KEY (plan_id, version)
+      );
+      INSERT INTO plan VALUES ('plan-old', 'opencode-go', 'go');
+      INSERT INTO plan_version VALUES ('plan-old', 'pv-old', 1, '20000000', 1000, 'go', '[]');
+    `);
+    old.close();
+    const opened = openSidecar(path, { create: true });
+    try {
+      const plans = opened.database.transaction((tx) => opened.store.listPlans(tx));
+      assert.equal(plans.length, 1);
+      const version = plans[0]?.versions[0];
+      assert.equal(version?.kind, "subscription");
+      assert.equal(version?.effectiveToMs, undefined);
+      assert.equal(version?.denominatorsByModelUsdMicros, undefined);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  // --- Luna/Beam audit regressions (delta 0658f11..963fa0e) ---
+
+  test("revoke audit is device-scoped: imported revisions of other devices stay active", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const otherDevice = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(31)));
+      const mk = (deviceId: typeof DEVICE, messageId: string, srcRowid: number, rawHash: string) => ({
+        deviceId, messageId, srcRowid, sessionId: "s", sourceType: "assistant", seq: 0,
+        timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
+        providerId: "opencode-go", modelId: "glm-5.3",
+        rawDataJson: "{}", rawHash, normVersion: GO_TOKEN_NORM_VERSION,
+        normStatus: "ok" as const, tokenCounts: [],
+      });
+      sidecar.database.transaction((tx) => {
+        sidecar.store.insertRevision(tx, mk(DEVICE, "local-gone", 1, "h-local"));
+        sidecar.store.insertRevision(tx, mk(DEVICE, "local-kept", 2, "h-kept"));
+        sidecar.store.insertRevision(tx, mk(otherDevice, "imported-msg", 999, "h-imported"));
+      });
+      const revoked = sidecar.database.transaction((tx) =>
+        sidecar.store.revokeMissingRevisions(tx, DEVICE, [{ messageId: "local-kept", srcRowid: 2 }], FETCHED_AT + 1000),
+      );
+      assert.equal(revoked, 1);
+      const rows = sidecar.database.transaction((tx) =>
+        tx.query(
+          "SELECT message_id, revoked_at FROM src_message_revision ORDER BY message_id",
+          [],
+          (r) => ({ m: String(r["message_id"]), revoked: r["revoked_at"] !== null }),
+        ),
+      );
+      assert.deepEqual(rows, [
+        { m: "imported-msg", revoked: false },
+        { m: "local-gone", revoked: true },
+        { m: "local-kept", revoked: false },
+      ]);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("v1 plan dedup removes identical twin version and remaps cost attribution (no orphan)", () => {
+    const root = tmpRoot();
+    const path = join(root, "v1-plans.db");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '1');
+      CREATE TABLE plan (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, tier_key TEXT NOT NULL);
+      CREATE TABLE plan_version (
+        plan_id TEXT NOT NULL REFERENCES plan(id), id TEXT NOT NULL, version INTEGER NOT NULL,
+        monthly_price_usd_micros TEXT NOT NULL, effective_from INTEGER NOT NULL,
+        tier_key TEXT NOT NULL, windows_json TEXT NOT NULL,
+        PRIMARY KEY (plan_id, version));
+      INSERT INTO plan VALUES ('plan-1', 'opencode-go', 'go'), ('plan-2', 'opencode-go', 'go');
+      INSERT INTO plan_version VALUES ('plan-1', 'pv-1', 1, '20000000', 1000, 'go', '[]');
+      INSERT INTO plan_version VALUES ('plan-2', 'pv-2', 1, '20000000', 1000, 'go', '[]');
+      CREATE TABLE msg_cost (
+        revision_id TEXT NOT NULL, norm_version TEXT NOT NULL, algo_version TEXT NOT NULL,
+        snapshot_id TEXT, plan_version_id TEXT, exact_scaled_usd TEXT NOT NULL,
+        lines_json TEXT, status TEXT NOT NULL, unknown_reason TEXT, priced_at INTEGER NOT NULL);
+      INSERT INTO msg_cost VALUES ('rev-1', 'n1', 'a1', '', 'pv-2', '1000', NULL, 'priced', NULL, 5000);
+      CREATE TABLE src_message_revision (
+        revision_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        src_rowid INTEGER NOT NULL, session_id TEXT NOT NULL, source_type TEXT NOT NULL,
+        seq INTEGER NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+        provider_id TEXT, model_id TEXT, variant TEXT, stored_cost_text TEXT,
+        raw_data TEXT NOT NULL, raw_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
+      INSERT INTO src_message_revision VALUES
+        ('rev-1', 'dev-1', 'msg-1', 1, 'sess-1', 'assistant', 0, 1000, 1000, 'opencode-go', 'glm-5.3', NULL, NULL, '{}', 'h1', 1000);
+    `);
+    old.close();
+    const opened = openSidecar(path, { create: true });
+    try {
+      const report = opened.database.transaction((tx) => opened.store.integrityReport(tx));
+      assert.equal(report.foreignKeyViolations, 0);
+      const plans = opened.database.transaction((tx) => opened.store.listPlans(tx));
+      assert.equal(plans.length, 1);
+      assert.deepEqual(plans[0]?.versions.map((v) => v.id), ["pv-1"]);
+      const costs = opened.database.transaction((tx) =>
+        tx.query("SELECT plan_version_id FROM msg_cost", [], (r) => String(r["plan_version_id"])),
+      );
+      assert.deepEqual(costs, ["pv-1"]);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("legacy outcome duplicates are deduped before the unique index is created; open succeeds", () => {
+    const root = tmpRoot();
+    const path = join(root, "dup-outcomes.db");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('schema_version', '2');
+      CREATE TABLE model_outcome (
+        id TEXT PRIMARY KEY, recorded_at INTEGER NOT NULL,
+        device_id TEXT, message_id TEXT, session_id TEXT, decision_id TEXT,
+        provider_id TEXT NOT NULL, model_id TEXT NOT NULL, variant TEXT, task_class TEXT,
+        verdict TEXT NOT NULL, source TEXT NOT NULL, signal TEXT NOT NULL DEFAULT 'manual_mark', reason TEXT);
+      INSERT INTO model_outcome VALUES ('o1', 1000, '${String(DEVICE)}', 'msg-1', NULL, NULL, 'p', 'm', NULL, NULL, 'success', 'manual', 'manual_mark', NULL);
+      INSERT INTO model_outcome VALUES ('o2', 2000, '${String(DEVICE)}', 'msg-1', NULL, NULL, 'p', 'm', NULL, NULL, 'success', 'manual', 'manual_mark', NULL);
+    `);
+    old.close();
+    const opened = openSidecar(path, { create: true });
+    try {
+      const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 10));
+      assert.equal(outcomes.length, 1);
+      assert.equal(outcomes[0]?.id, "o2"); // newest kept
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("import of a conflicting outcome (same natural key, different provider) is an explicit error", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const row = (id: string, provider: string, model: string, reason: string | null) => ({
+        id, recorded_at: 1000, device_id: String(DEVICE), message_id: "msg-1", session_id: null,
+        decision_id: null, provider_id: provider, model_id: model, variant: null,
+        task_class: null, verdict: "success", source: "manual", signal: "manual_mark", reason,
+      });
+      sidecar.database.transaction((tx) =>
+        sidecar.store.importTables(tx, { model_outcome: [row("o1", "p1", "m1", "local reason")] }));
+      // Identical re-import (reason blanked by export sanitization) is a no-op.
+      sidecar.database.transaction((tx) =>
+        sidecar.store.importTables(tx, { model_outcome: [row("o1", "p1", "m1", "")] }));
+      // Same natural key, different provider/model: explicit conflict.
+      assert.throws(
+        () => sidecar.database.transaction((tx) =>
+          sidecar.store.importTables(tx, { model_outcome: [row("o2", "p2", "m2", "")] })),
+        /model_outcome conflict/,
+      );
+      const outcomes = sidecar.database.transaction((tx) => sidecar.store.listOutcomes(tx, 10));
+      assert.equal(outcomes.length, 1);
+      assert.equal(outcomes[0]?.providerId, "p1");
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
+  test("residual backfill uses $.key names, skips non-numeric percent, cleans index-keyed rows", () => {
+    const root = tmpRoot();
+    const path = join(root, "sidecar.db");
+    const first = openSidecar(path, { create: true });
+    first.database.close();
+    const raw = new DatabaseSync(path);
+    raw.prepare(
+      "INSERT INTO residual_observation(id, account_scope, kind, observed_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+    ).run("obs1", "opencode-go", "observed", 1000, JSON.stringify({
+      windows: [
+        { key: "monthly", percent: 42.5, resetsAtMs: 2000, status: "ok" },
+        { key: "weekly", percent: "oops", resetsAtMs: 3000, status: "ok" },
+      ],
+    }));
+    raw.prepare(
+      "INSERT INTO residual_window(observation_id, window_key, percent_scaled, resets_at, status) VALUES (?, ?, ?, ?, ?)",
+    ).run("obs1", "0", 42500000, 2000, "ok");
+    raw.close();
+    const opened = openSidecar(path, { create: true });
+    try {
+      const rows = opened.database.transaction((tx) =>
+        tx.query(
+          "SELECT window_key, percent_scaled FROM residual_window ORDER BY window_key",
+          [],
+          (r) => ({ k: String(r["window_key"]), pct: String(r["percent_scaled"]) }),
+        ),
+      );
+      assert.deepEqual(rows, [{ k: "monthly", pct: "42500000" }]);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("recommend stays shadow when all decay weights round to zero", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(execFileSync(process.execPath, [cliPath, ...args], { encoding: "utf8" })) as Record<string, unknown>;
+    for (const msg of ["old-1", "old-2"]) {
+      run([
+        "outcome", "mark", "--provider", "p", "--model", "m", "--task-class", "coding",
+        "--verdict", "success", "--message-id", msg, "--sidecar", sidecarPath,
+      ]);
+    }
+    const db = new DatabaseSync(sidecarPath);
+    db.prepare("UPDATE model_outcome SET recorded_at = ?").run(Date.now() - 1100 * 86400_000);
+    db.close();
+    const rec = run(["recommend", "--task-class", "coding", "--sidecar", sidecarPath]) as {
+      groups: Array<{ status: string; successRatePercentScaled: string; effectiveTotalScaled: string }>;
+    };
+    assert.equal(rec.groups.length, 1);
+    assert.equal(rec.groups[0]?.effectiveTotalScaled, "0");
+    assert.equal(rec.groups[0]?.successRatePercentScaled, "0");
+    assert.equal(rec.groups[0]?.status, "shadow");
+  });
+
+  test("concurrent first opens of a fresh sidecar do not race schema init", async () => {
+    const root = tmpRoot();
+    const sidecarUrl = `file:///${join(process.cwd(), "dist", "src", "adapters", "sidecar", "sidecar.js").replaceAll("\\", "/")}`;
+    const childPath = join(root, "open-child.mjs");
+    writeFileSync(childPath, `
+      import { openSidecar } from ${JSON.stringify(sidecarUrl)};
+      try {
+        const o = openSidecar(process.argv[2], { create: true });
+        o.database.close();
+        process.exit(0);
+      } catch (e) {
+        console.error(String(e?.message ?? e));
+        process.exit(1);
+      }
+    `);
+    const spawnOne = (dbPath: string) =>
+      new Promise<{ code: number | null; err: string }>((resolve) => {
+        const child = spawn(process.execPath, [childPath, dbPath], { stdio: ["ignore", "pipe", "pipe"] });
+        let err = "";
+        child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
+        child.on("exit", (code) => resolve({ code, err }));
+      });
+    for (let i = 0; i < 8; i++) {
+      const dbPath = join(root, `race-${i}.db`);
+      const [a, b] = await Promise.all([spawnOne(dbPath), spawnOne(dbPath)]);
+      assert.equal(a.code, 0, `race pair ${i} first process: ${a.err}`);
+      assert.equal(b.code, 0, `race pair ${i} second process: ${b.err}`);
     }
   });
 

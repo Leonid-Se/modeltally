@@ -26,6 +26,8 @@ import {
 } from "../core/policy.js";
 import { loadConfig, type ModeltallyConfig } from "./config.js";
 import {
+  compareModelEras,
+  comparePlanEras,
   computedModelShares,
   countExcludedFromQuota,
   exactScaledToUsdMicrosRounded,
@@ -187,7 +189,11 @@ Commands:
   catalog fetch --source go|zen|modelsdev | catalog list
   price [--retroactive] [--fallback]
   plan set --tier go --monthly-price-usd N --anchor <monthly resetsAt ISO>
+             [--provider P] [--kind subscription|free_period]
+             [--effective-from <ISO>] [--effective-to <ISO>]
+             [--denominators model=USD[,model=USD]]
   reconcile|report [--tier T] [--usage-file F] [--coverage-complete] [--verbose]
+  compare [--provider P]   (free-period vs paid eras per model)
   journal record --provider P --model M [--variant V] [--task-class C] [--reaction R] [--reason X] [--message-id ID] [--session-id ID]
   journal list [--limit N]
   outcome mark --provider P --model M --verdict success|failure [--variant V] [--task-class C] [--reason X]
@@ -346,9 +352,56 @@ async function main(): Promise<void> {
 
     if (command === "plan" && sub === "set") {
       const tier = flag(args, "tier") ?? "go";
+      const provider = flag(args, "provider")?.trim() ?? "opencode-go";
+      if (provider === "") fail("plan set: --provider must not be empty");
+      const kindRaw = flag(args, "kind") ?? "subscription";
+      if (kindRaw !== "subscription" && kindRaw !== "free_period") {
+        fail("plan set: --kind must be subscription|free_period");
+      }
       const priceUsd = flag(args, "monthly-price-usd") ?? "20";
       const anchorRaw = flag(args, "anchor");
       const now = Date.now();
+      const effectiveFromRaw = flag(args, "effective-from");
+      const effectiveFromMs =
+        effectiveFromRaw !== undefined ? Date.parse(effectiveFromRaw) : now;
+      if (!Number.isFinite(effectiveFromMs)) {
+        fail("plan set: --effective-from must be an ISO timestamp");
+      }
+      const effectiveToRaw = flag(args, "effective-to");
+      const effectiveToMs =
+        effectiveToRaw !== undefined ? Date.parse(effectiveToRaw) : undefined;
+      if (effectiveToMs !== undefined && !Number.isFinite(effectiveToMs)) {
+        fail("plan set: --effective-to must be an ISO timestamp");
+      }
+      if (
+        effectiveToMs !== undefined &&
+        (effectiveToMs as number) <= (effectiveFromMs as number)
+      ) {
+        fail("plan set: --effective-to must be after --effective-from");
+      }
+      let denominatorsByModelUsdMicros: Record<string, bigint> | undefined;
+      const denominatorsRaw = flag(args, "denominators");
+      if (denominatorsRaw !== undefined) {
+        denominatorsByModelUsdMicros = {};
+        for (const pair of denominatorsRaw.split(",")) {
+          const eq = pair.indexOf("=");
+          const modelId = eq > 0 ? pair.slice(0, eq).trim() : "";
+          const usd = eq > 0 ? pair.slice(eq + 1).trim() : "";
+          if (modelId === "" || usd === "") {
+            fail(`plan set: --denominators entry ${JSON.stringify(pair)} must be model=USD`);
+          }
+          if (denominatorsByModelUsdMicros[modelId] !== undefined) {
+            fail(`plan set: duplicate denominator for model ${modelId}`);
+          }
+          try {
+            denominatorsByModelUsdMicros[modelId] = BigInt(
+              parseSubscriptionPriceUsd(usd),
+            );
+          } catch {
+            fail(`plan set: denominator for ${modelId} must be a decimal dollar amount (max 6 fractional digits)`);
+          }
+        }
+      }
       if (anchorRaw === undefined) {
         fail("plan set: --anchor <provider monthly resetsAt ISO> is required (no silent default window)");
       }
@@ -369,7 +422,7 @@ async function main(): Promise<void> {
       // Upsert: one plan per provider/tier; each set appends a version.
       const existing = opened.database
         .transaction((tx) => opened.store.listPlans(tx))
-        .find((p) => p.providerId === "opencode-go" && p.tierKey === tier);
+        .find((p) => p.providerId === provider && p.tierKey === tier);
       const planId = existing?.id ?? createUlid(now, randomBytes(10));
       const nextVersion =
         existing !== undefined && existing.versions.length > 0
@@ -378,17 +431,22 @@ async function main(): Promise<void> {
       const versionId = createUlid(now, randomBytes(10));
       const plan: Plan = {
         id: planId,
-        providerId: "opencode-go",
+        providerId: provider,
         tierKey: tier,
         versions: [{
           id: versionId,
           version: nextVersion,
           monthlyPriceUsdMicros: monthlyPriceUsdMicros as Plan["versions"][number]["monthlyPriceUsdMicros"],
-          effectiveFromMs: now,
+          effectiveFromMs: effectiveFromMs as number,
+          ...(effectiveToMs !== undefined ? { effectiveToMs: effectiveToMs as number } : {}),
+          kind: kindRaw,
           tierKey: tier,
+          ...(denominatorsByModelUsdMicros !== undefined
+            ? { denominatorsByModelUsdMicros }
+            : {}),
           windows: [
             { key: "rolling", kind: "fixed", lengthMs: 5 * 3600_000, anchorMs: rollingAnchorMs as number, capPercent: 20 },
-            { key: "weekly", kind: "fixed", lengthMs: 7 * 24 * 3600_000, anchorMs: mondayAnchorMs(now), capPercent: 50 },
+            { key: "weekly", kind: "fixed", lengthMs: 7 * 24 * 3600_000, anchorMs: mondayAnchorMs(effectiveFromMs as number), capPercent: 50 },
             { key: "monthly", kind: "calendarMonthly", anchorMs: anchorMs as number, capPercent: 100 },
           ],
         }],
@@ -397,7 +455,10 @@ async function main(): Promise<void> {
       if (!saved) {
         fail(`plan set: version ${nextVersion} already exists for ${tier} (not saved)`);
       }
-      print({ planId, planVersionId: versionId, version: nextVersion, tier });
+      print({
+        planId, planVersionId: versionId, version: nextVersion, tier, provider,
+        kind: kindRaw, effectiveFromMs, effectiveToMs: effectiveToMs ?? null,
+      });
       return;
     }
 
@@ -730,6 +791,49 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (command === "compare") {
+      const providerFilter = flag(args, "provider")?.trim();
+      if (providerFilter === "") fail("compare: --provider must not be empty");
+      const data = opened.database.transaction((tx) => ({
+        facts: opened.store.listPricedFacts(tx),
+        snapshots: opened.store.listSnapshots(tx),
+        plans: opened.store.listPlans(tx),
+      }));
+      const tokensByRevision = opened.database.transaction((tx) =>
+        opened.store.listTokenCountsByRevision(
+          tx,
+          data.facts.map((f) => f.revisionId),
+        ),
+      );
+      const tokensOf = new Map<string, Array<{ kind: string; unit: string; count: bigint }>>();
+      for (const row of tokensByRevision) {
+        const list = tokensOf.get(row.revisionId) ?? [];
+        list.push({ kind: row.kind, unit: row.unit, count: row.count });
+        tokensOf.set(row.revisionId, list);
+      }
+      const eras = comparePlanEras({
+        facts: data.facts,
+        snapshots: data.snapshots,
+        tierKey: flag(args, "tier") ?? "go",
+        plans: data.plans,
+        ...(providerFilter !== undefined ? { providerId: providerFilter } : {}),
+      });
+      const modelEras = compareModelEras({
+        facts: data.facts.map((f) => ({
+          ...f,
+          tokens: tokensOf.get(f.revisionId) ?? [],
+        })),
+        snapshots: data.snapshots,
+        ...(providerFilter !== undefined ? { providerId: providerFilter } : {}),
+      });
+      print({
+        eras,
+        modelEras,
+        note: "eras: owner's entitlement episodes (free trial vs paid subscription) with own-denominator quota shares and labelled counterfactual shares; modelEras: the model's own free launch era vs paid era by catalog snapshot, token totals are the consumption metric and counterfactualUsdMicrosRounded prices free-era tokens at the latest paid snapshot's base rates (estimate, never stored spend); list-USD figures are list-price equivalents, not subscription price",
+      });
+      return;
+    }
+
     if (command === "journal" && sub === "record") {
       const providerId = flag(args, "provider")?.trim();
       const modelId = flag(args, "model")?.trim();
@@ -858,8 +962,13 @@ async function main(): Promise<void> {
           effectiveTotalScaled: effTotal.toString(),
           successRatePercentScaled: rate,
           // Advise requires >=2 successes AND at least half effective
-          // weight successful; anything else stays shadow.
-          status: successes >= 2 && effSuccess * 2n >= effTotal ? "advise" : "shadow",
+          // weight successful; anything else stays shadow. A zero
+          // effective total (all weights rounded away) is never
+          // advise: 0 >= 0 must not pass as a 50% success rate.
+          status:
+            successes >= 2 && effTotal > 0n && effSuccess * 2n >= effTotal
+              ? "advise"
+              : "shadow",
         };
       }).sort((a, b) =>
         b.total - a.total ||
@@ -940,7 +1049,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|export|import|backup|delete-all|journal|outcome|recommend)`);
+    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|compare|export|import|backup|delete-all|journal|outcome|recommend)`);
   } finally {
     opened.database.close();
   }

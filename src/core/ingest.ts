@@ -326,7 +326,7 @@ export function runIngest(input: {
       const keys = reader.readUsageKeys();
       const resyncAt = Date.now();
       revokedRevisions = input.database.transaction((tx) =>
-        input.store.revokeMissingRevisions(tx, keys, resyncAt),
+        input.store.revokeMissingRevisions(tx, input.deviceId, keys, resyncAt),
       );
       input.database.transaction((tx) =>
         input.store.setIngestState(tx, input.deviceId, {

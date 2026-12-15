@@ -93,6 +93,91 @@ de-duplication on merge; long-lived entities carry global ULIDs,
 rowid stays an internal key. A dry-run mode previews ingest and
 pricing changes without writing.
 
+### Entitlement eras: free period vs paid subscription
+
+Comparing limit consumption between a free period (the owner's
+subscription trial/promo) and the paid subscription — for OpenCode
+Go and, by the same structures, other providers — needs these
+structures, all of which now exist. (This is the subscription-side
+free; the catalog-side free launch of a model itself is the next
+section.)
+
+- **Episode** = a plan version with `kind`
+  (`subscription` | `free_period`), an inclusive/exclusive interval
+  `[effectiveFromMs, effectiveToMs)` (`effectiveToMs` absent =
+  open-ended), price per month in its native money kind (0 for free
+  periods), `tierKey`, and window specs (caps). Episodes are
+  recorded with `plan set --kind/--effective-from/--effective-to`
+  (backdatable: a trial that already happened can be recorded with
+  its real bounds).
+- **Per-fact attribution**: pricing stamps `plan_version_id` from
+  the episode covering the message time. Facts in an unattributed
+  gap (trial expired, paid not yet started) stay unattributed —
+  never assigned to the expired episode. Attribution happens at
+  pricing time: episodes must be recorded before the era's facts
+  are first priced (already-priced rows are immutable under the
+  same algo version), otherwise the era shows as `unknown`.
+- **Denominator resolution order** for quota share: the episode's
+  operator-recorded per-model denominator
+  (`--denominators model=USD,...`, for trial tiers the catalog does
+  not publish) wins; otherwise the catalog snapshot denominator for
+  the episode tier; otherwise the caller's fallback tier. Only
+  Go-source facts carry quota denominators; Zen/BYOK compare by
+  balance/list-USD spend instead, never by fabricated shares.
+- **Free catalog eras**: snapshots capture per-era rates (0 for
+  free models) and date-effective multipliers; snapshot selection
+  by `fetched_at` keeps each era priced with its own terms.
+- **Provider-observed era usage**: residual observations (structured
+  windows + raw payload) exist only for eras during which
+  sync/reconcile actually ran — historical provider percents are
+  not reconstructible after the fact.
+- **Comparison view**: `comparePlanEras` (CLI `compare`) groups
+  priced facts per (provider, model, era) with the era's own-share,
+  a labelled **counterfactual** share of the same facts under the
+  opposite era's denominator, the list-USD equivalent, era
+  price/month and devices included. Counterfactuals are explicit
+  assumptions for comparison; they never feed quota totals.
+  Fallback-priced facts never contribute to any share.
+
+Known gaps in this area: an episode must be recorded before its
+facts are first priced (attribution is stamped at pricing time);
+an episode-total cap is expressed as a fixed window whose length is
+the episode length.
+
+### Model launch eras: free model vs paid model
+
+A different "free" exists on the catalog side: a model is free for
+everyone during its launch window (e.g. a "Free" variant at market
+entry) and paid afterwards. That is a property of the model's
+snapshot terms, not of the owner's subscription. Structures:
+
+- **Catalog era per fact**: the snapshot that priced the fact
+  (`snapshot_id` on the cost row, pinned by source). Era kind is
+  resolved against that snapshot at fact time: all-zero rates (or
+  a zero time factor) = `free`, any positive rate = `paid`,
+  unresolvable = `unknown`. Era boundaries are snapshot fetch
+  times — the true launch/end instants between fetches are
+  unobserved and labelled as such (snapshot ids + fetched_at are
+  carried on every row).
+- **Token totals per era** are the consumption metric: a free
+  era's quota share is structurally 0, so limits are compared by
+  tokens per kind/unit (joined from `token_count` for exactly the
+  revisions the facts view selected, guards included), fact counts
+  and time spans.
+- **Counterfactual spend**: free-era tokens priced at the latest
+  paid snapshot's base rates (no time/date multipliers), labelled
+  as an estimate. It never becomes stored spend.
+- Coverage honesty: only priced facts enter model eras. Usage that
+  priced `unknown` during a free era (e.g. a token kind the free
+  snapshot did not publish) stays in the unpriced counts.
+
+Known gap: a catalog date multiplier of ×0 ("free from this date
+onward") is still dropped at normalization (`factor_scaled > 0` +
+DB CHECK) — launch-free models today arrive as 0 base rates in
+snapshots, or as a future ×2 expiry of a discount; both are
+captured by snapshot eras. Supporting ×0 needs a constraint
+migration of `peak_multiplier`.
+
 ## Invariants
 
 - Four different "dollars" stay separate: subscription price per

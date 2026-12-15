@@ -12,10 +12,12 @@ for which model and variant to use next.
 Status: phase-0 vertical slice implemented — domain money/token/
 identity/plan types, storage port, OpenCode V2 schema-gated reader,
 append-only ingest, catalog snapshots (Go/Zen/models.dev), pricing,
-reconcile, plan windows/residual, versioned export envelope and a CLI
-(`doctor|ingest|catalog|price|plan|reconcile|report|export`). Live
-`/usage` reconciliation needs a Go API key in `MODELTTALLY_GO_API_KEY`.
-No plugin or UI yet.
+reconcile, plan windows/residual, entitlement eras (free period vs
+paid subscription comparison via `compare`), versioned export
+envelope and a CLI
+(`doctor|ingest|catalog|price|plan|reconcile|report|compare|sync|export|import|backup|delete-all|journal|outcome|recommend`).
+Live `/usage` reconciliation needs a Go API key in
+`MODELTTALLY_GO_API_KEY`. No plugin or UI yet.
 
 ## Principles
 
@@ -78,6 +80,11 @@ No plugin or UI yet.
 - Custom provider endpoints whose ID differs from the catalog key
   price as unknown until an explicit alias is configured
   (`providerAliases` in the config file).
+- Entitlement eras (free period vs paid) attribute facts at pricing
+  time: record the episode (`plan set --kind free_period
+  --effective-from/--effective-to ...`) before pricing that era's
+  history, or its facts stay `unknown` in `compare` (already-priced
+  rows are immutable under the same algo version).
 - `raw_data` retention is unbounded (no rotation yet); back up the
   sidecar with `modeltally backup --out <file>` before experiments.
 

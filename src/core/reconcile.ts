@@ -6,8 +6,13 @@
 // (100% = 100_000_000). Tolerance is ±2 percentage points.
 
 import type { DeviceId } from "../domain/identity.js";
-import type { Plan } from "../domain/plans.js";
-import { catalogProviderIdFor } from "./policy.js";
+import {
+  planVersionKind,
+  type EntitlementKind,
+  type Plan,
+  type PlanVersion,
+} from "../domain/plans.js";
+import { catalogProviderIdFor, policyForProvider } from "./policy.js";
 
 /** Provider window usage as normalized by usage adapters (e.g. Go /usage). */
 export interface ProviderWindowUsage {
@@ -24,7 +29,10 @@ export interface ProviderUsageSnapshot {
 import {
   quotaSharePercentScaled,
   exactScaledToUsdMicrosRounded,
+  priceMessage,
+  timeFactorScaledAt,
 } from "./pricing.js";
+import type { TokenCount } from "../domain/tokens.js";
 import type { CatalogSnapshot } from "./catalog.js";
 import { resolveCatalogModel } from "./catalog.js";
 
@@ -74,20 +82,49 @@ export interface ShareFact {
   readonly planVersionId?: string;
 }
 
+/** Attributed plan version for a fact, if the caller supplied plans containing it. */
+function planVersionForFact(
+  fact: ShareFact,
+  plans: readonly Plan[] | undefined,
+): PlanVersion | undefined {
+  if (fact.planVersionId !== undefined && plans !== undefined) {
+    for (const plan of plans) {
+      for (const version of plan.versions) {
+        if (version.id === fact.planVersionId) return version;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** Tier key for a fact: its attributed plan version wins over the caller default. */
 function tierKeyForFact(
   fact: ShareFact,
   plans: readonly Plan[] | undefined,
   fallbackTierKey: string,
 ): string {
-  if (fact.planVersionId !== undefined && plans !== undefined) {
-    for (const plan of plans) {
-      for (const version of plan.versions) {
-        if (version.id === fact.planVersionId) return version.tierKey;
-      }
-    }
+  return planVersionForFact(fact, plans)?.tierKey ?? fallbackTierKey;
+}
+
+/**
+ * Quota share of one fact against an explicit denominator. Same
+ * guards as factQuotaShareScaled: fallback estimates never feed
+ * quota, and only facts priced from their own Go-source snapshot
+ * carry a share. The denominator itself is the caller's resolution
+ * (own era, or a labelled counterfactual era for comparison).
+ */
+function shareWithDenominator(
+  fact: ShareFact,
+  snapshots: readonly CatalogSnapshot[],
+  denominatorUsdMicros: bigint | undefined,
+): bigint | undefined {
+  if (fact.pricingBasis === "fallback_assumption") return undefined;
+  const snapshot = snapshots.find((s) => s.id === fact.snapshotId);
+  if (snapshot === undefined || snapshot.sourceKind !== "go") return undefined;
+  if (denominatorUsdMicros === undefined || denominatorUsdMicros <= 0n) {
+    return undefined;
   }
-  return fallbackTierKey;
+  return quotaSharePercentScaled(fact.exactScaledUsd, denominatorUsdMicros);
 }
 
 /** Monthly-allowance share (percent scaled by 1e6) of one priced fact. */
@@ -110,7 +147,14 @@ export function factQuotaShareScaled(
     catalogProviderIdFor(fact.providerId),
     fact.modelId,
   );
+  // Denominator resolution: the attributed episode's operator-recorded
+  // denominator for this model wins (trial tiers the catalog does not
+  // publish); otherwise the catalog denominator for the episode tier.
+  const version = planVersionForFact(fact, plans);
+  const override =
+    version?.denominatorsByModelUsdMicros?.[fact.modelId as string];
   const denominator =
+    override ??
     model?.goMonthlyUsageUsdMicros?.[tierKeyForFact(fact, plans, tierKey)];
   if (denominator === undefined || denominator <= 0n) return undefined;
   return quotaSharePercentScaled(fact.exactScaledUsd, denominator);
@@ -266,6 +310,422 @@ export function totalComputedShare(rows: readonly ModelShareRow[]): bigint {
   let total = 0n;
   for (const row of rows) total += row.computedSharePercentScaled;
   return total;
+}
+
+/** A priced fact with the timestamps/devices era comparison needs. */
+export interface EraFact extends ShareFact {
+  readonly timestampMs: number;
+  readonly deviceId?: string;
+}
+
+export interface PlanEraRow {
+  readonly providerId: string;
+  readonly modelId: string;
+  /** Episode kind of the attributed plan version; "unknown" when unattributed. */
+  readonly kind: EntitlementKind | "unknown";
+  readonly planVersionId?: string;
+  readonly tierKey?: string;
+  /** Subscription price/month of the era, native micros (0 for free periods). */
+  readonly monthlyPriceUsdMicros?: bigint;
+  readonly effectiveFromMs?: number;
+  readonly effectiveToMs?: number;
+  readonly facts: number;
+  readonly firstFactMs: number;
+  readonly lastFactMs: number;
+  readonly devicesIncluded: readonly string[];
+  /** List-price USD equivalent of the era's facts, rounded only here at presentation. */
+  readonly listUsdMicrosRounded: bigint;
+  /** Share under the era's own denominator resolution; absent when no fact carries one. */
+  readonly quotaSharePercentScaled?: bigint;
+  readonly quotaFactsExcluded: number;
+  /**
+   * Labelled counterfactual: the same facts priced against the
+   * opposite era's denominator (latest paid era for a free group and
+   * vice versa). This is an explicit assumption for comparison,
+   * never a stored fact and never fed back into quota totals.
+   */
+  readonly counterfactual?: {
+    readonly kind: EntitlementKind;
+    readonly tierKey: string;
+    readonly sharePercentScaled?: bigint;
+    readonly factsExcluded: number;
+  };
+}
+
+interface EraDescriptor {
+  readonly providerId: string;
+  readonly version: PlanVersion;
+}
+
+/**
+ * Splits priced facts into entitlement eras per (provider, model) so
+ * limit consumption in a free period can be compared with the paid
+ * subscription era: each group carries its own-era quota share, the
+ * list-USD equivalent, the era price/month, and a counterfactual
+ * share of the same facts under the opposite era's denominator.
+ * Facts without provider/model (zero-usage rows) are skipped — they
+ * carry no limit consumption to compare.
+ */
+export function comparePlanEras(input: {
+  readonly facts: readonly EraFact[];
+  readonly snapshots: readonly CatalogSnapshot[];
+  readonly tierKey: string;
+  readonly plans?: readonly Plan[];
+  readonly providerId?: string;
+}): PlanEraRow[] {
+  const plans = input.plans ?? [];
+  const versionById = new Map<string, { providerId: string; version: PlanVersion }>();
+  const erasByProvider = new Map<string, EraDescriptor[]>();
+  for (const plan of plans) {
+    for (const version of plan.versions) {
+      versionById.set(version.id, { providerId: plan.providerId, version });
+      const list = erasByProvider.get(plan.providerId) ?? [];
+      list.push({ providerId: plan.providerId, version });
+      erasByProvider.set(plan.providerId, list);
+    }
+  }
+  const counterpartFor = (
+    providerId: string,
+    kind: EntitlementKind | "unknown",
+  ): EraDescriptor | undefined => {
+    if (kind === "unknown") return undefined;
+    const wanted: EntitlementKind = kind === "free_period" ? "subscription" : "free_period";
+    const candidates = (erasByProvider.get(providerId) ?? [])
+      .filter((e) => planVersionKind(e.version) === wanted)
+      .sort(
+        (a, b) =>
+          b.version.effectiveFromMs - a.version.effectiveFromMs ||
+          b.version.version - a.version.version,
+      );
+    return candidates[0];
+  };
+
+  interface Group {
+    providerId: string;
+    modelId: string;
+    version: PlanVersion | undefined;
+    facts: EraFact[];
+  }
+  const groups = new Map<string, Group>();
+  for (const fact of input.facts) {
+    if (fact.providerId === undefined || fact.modelId === undefined) continue;
+    if (input.providerId !== undefined && fact.providerId !== input.providerId) continue;
+    const version =
+      fact.planVersionId !== undefined
+        ? versionById.get(fact.planVersionId)?.version
+        : undefined;
+    const key = `${fact.providerId}\u0000${fact.modelId}\u0000${version?.id ?? ""}`;
+    const g = groups.get(key) ?? {
+      providerId: fact.providerId,
+      modelId: fact.modelId,
+      version,
+      facts: [],
+    };
+    g.facts.push(fact);
+    groups.set(key, g);
+  }
+
+  const rows: PlanEraRow[] = [];
+  for (const g of groups.values()) {
+    const kind: EntitlementKind | "unknown" =
+      g.version !== undefined ? planVersionKind(g.version) : "unknown";
+    let exactTotal = 0n;
+    let shareTotal = 0n;
+    let shareFacts = 0;
+    let excluded = 0;
+    for (const fact of g.facts) {
+      exactTotal += fact.exactScaledUsd;
+      const share = factQuotaShareScaled(fact, input.snapshots, input.tierKey, plans);
+      if (share === undefined) excluded++;
+      else {
+        shareTotal += share;
+        shareFacts++;
+      }
+    }
+    const counterpart = counterpartFor(g.providerId, kind);
+    let counterfactual: PlanEraRow["counterfactual"];
+    if (counterpart !== undefined) {
+      let cfTotal = 0n;
+      let cfFacts = 0;
+      let cfExcluded = 0;
+      for (const fact of g.facts) {
+        const snapshot = input.snapshots.find((s) => s.id === fact.snapshotId);
+        const model =
+          snapshot !== undefined
+            ? resolveCatalogModel(
+                snapshot,
+                catalogProviderIdFor(g.providerId),
+                g.modelId,
+              )
+            : undefined;
+        const denominator =
+          counterpart.version.denominatorsByModelUsdMicros?.[g.modelId] ??
+          model?.goMonthlyUsageUsdMicros?.[counterpart.version.tierKey];
+        const share = shareWithDenominator(fact, input.snapshots, denominator);
+        if (share === undefined) cfExcluded++;
+        else {
+          cfTotal += share;
+          cfFacts++;
+        }
+      }
+      counterfactual = {
+        kind: planVersionKind(counterpart.version),
+        tierKey: counterpart.version.tierKey,
+        ...(cfFacts > 0 ? { sharePercentScaled: cfTotal } : {}),
+        factsExcluded: cfExcluded,
+      };
+    }
+    rows.push({
+      providerId: g.providerId,
+      modelId: g.modelId,
+      kind,
+      ...(g.version !== undefined
+        ? {
+            planVersionId: g.version.id,
+            tierKey: g.version.tierKey,
+            monthlyPriceUsdMicros: g.version.monthlyPriceUsdMicros,
+            effectiveFromMs: g.version.effectiveFromMs,
+            ...(g.version.effectiveToMs !== undefined
+              ? { effectiveToMs: g.version.effectiveToMs }
+              : {}),
+          }
+        : {}),
+      facts: g.facts.length,
+      firstFactMs: g.facts.reduce(
+        (acc, f) => Math.min(acc, f.timestampMs),
+        Number.POSITIVE_INFINITY,
+      ),
+      lastFactMs: g.facts.reduce(
+        (acc, f) => Math.max(acc, f.timestampMs),
+        Number.NEGATIVE_INFINITY,
+      ),
+      devicesIncluded: [...new Set(g.facts.map((f) => f.deviceId ?? ""))].filter(
+        (d) => d !== "",
+      ).sort(),
+      listUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactTotal),
+      ...(shareFacts > 0 ? { quotaSharePercentScaled: shareTotal } : {}),
+      quotaFactsExcluded: excluded,
+      ...(counterfactual !== undefined ? { counterfactual } : {}),
+    });
+  }
+  rows.sort(
+    (a, b) =>
+      a.providerId.localeCompare(b.providerId) ||
+      a.modelId.localeCompare(b.modelId) ||
+      (a.effectiveFromMs ?? Number.MAX_SAFE_INTEGER) -
+        (b.effectiveFromMs ?? Number.MAX_SAFE_INTEGER) ||
+      a.kind.localeCompare(b.kind),
+  );
+  return rows;
+}
+
+/** A priced fact plus its canonical token counts (model-era comparison). */
+export interface ModelEraFact extends EraFact {
+  readonly tokens: readonly {
+    readonly kind: string;
+    readonly unit: string;
+    readonly count: bigint;
+  }[];
+}
+
+export type ModelEraKind = "free" | "paid" | "unknown";
+
+export interface ModelEraRow {
+  readonly providerId: string;
+  readonly modelId: string;
+  /**
+   * Catalog pricing era of the model's snapshot at fact time:
+   * "free" when every published rate is zero (launch-free model) or
+   * the time factor is zero; "paid" when any rate is positive;
+   * "unknown" when the fact's snapshot/model cannot be resolved.
+   */
+  readonly era: ModelEraKind;
+  readonly snapshotIds: readonly string[];
+  readonly snapshotFetchedAtMs: readonly number[];
+  readonly facts: number;
+  readonly zeroUsageFacts: number;
+  readonly firstFactMs: number;
+  readonly lastFactMs: number;
+  readonly tokens: readonly { kind: string; unit: string; count: bigint }[];
+  /** Actual list-USD spend of the era (0 while the model is free). */
+  readonly actualListUsdMicrosRounded: bigint;
+  /**
+   * Free era only: what the same tokens would have cost at the
+   * latest paid snapshot's base rates (no time/date multipliers) —
+   * a labelled counterfactual estimate, never stored spend.
+   */
+  readonly counterfactualUsdMicrosRounded?: bigint;
+  readonly counterfactualExcludedFacts: number;
+}
+
+/**
+ * Era of one fact resolved against its own pricing snapshot:
+ * all-zero rates (or a zero time factor at fact time) = free launch
+ * era; any positive rate = paid era. Snapshot selection in pricing
+ * already pinned the fact to its era's snapshot, so grouping by
+ * resolved era does not borrow terms across eras.
+ */
+function modelEraKindOf(
+  fact: ModelEraFact,
+  snapshots: readonly CatalogSnapshot[],
+): ModelEraKind {
+  const snapshot = snapshots.find((s) => s.id === fact.snapshotId);
+  if (snapshot === undefined || fact.providerId === undefined || fact.modelId === undefined) {
+    return "unknown";
+  }
+  const model = resolveCatalogModel(
+    snapshot,
+    catalogProviderIdFor(fact.providerId),
+    fact.modelId,
+  );
+  if (model === undefined || model.rates.length === 0) return "unknown";
+  if (model.rates.every((r) => r.usdMicrosPerMillionTokens === 0n)) return "free";
+  if (timeFactorScaledAt(model, fact.timestampMs) === 0) return "free";
+  return "paid";
+}
+
+/**
+ * Compares a model's free launch era with its paid era: same model,
+ * grouped by the catalog era that priced each fact. Token totals
+ * are the consumption metric (a free era's quota share is
+ * structurally 0 and says nothing); the free era also carries a
+ * counterfactual would-be spend at the latest paid snapshot's base
+ * rates. Only priced facts are covered — usage that priced unknown
+ * during a free era stays in the unpriced counts, never invented.
+ */
+export function compareModelEras(input: {
+  readonly facts: readonly ModelEraFact[];
+  readonly snapshots: readonly CatalogSnapshot[];
+  readonly providerId?: string;
+}): ModelEraRow[] {
+  interface Group {
+    providerId: string;
+    modelId: string;
+    era: ModelEraKind;
+    snapshotIds: Set<string>;
+    fetchedAt: Map<string, number>;
+    facts: ModelEraFact[];
+  }
+  const groups = new Map<string, Group>();
+  const paidSnapshotFor = (providerId: string, modelId: string) => {
+    const policy = policyForProvider(providerId);
+    const candidates = [...input.snapshots]
+      .filter((s) => s.sourceKind === policy.sourceKind)
+      .sort((a, b) => b.fetchedAtMs - a.fetchedAtMs);
+    for (const snap of candidates) {
+      const model = resolveCatalogModel(snap, policy.catalogProviderId, modelId);
+      if (model !== undefined && model.rates.some((r) => r.usdMicrosPerMillionTokens > 0n)) {
+        return snap;
+      }
+    }
+    return undefined;
+  };
+
+  for (const fact of input.facts) {
+    if (fact.providerId === undefined || fact.modelId === undefined) continue;
+    if (input.providerId !== undefined && fact.providerId !== input.providerId) continue;
+    const era = modelEraKindOf(fact, input.snapshots);
+    const key = `${fact.providerId}\u0000${fact.modelId}\u0000${era}`;
+    const g = groups.get(key) ?? {
+      providerId: fact.providerId,
+      modelId: fact.modelId,
+      era,
+      snapshotIds: new Set<string>(),
+      fetchedAt: new Map<string, number>(),
+      facts: [],
+    };
+    g.facts.push(fact);
+    if (fact.snapshotId !== undefined) {
+      g.snapshotIds.add(fact.snapshotId);
+      const snap = input.snapshots.find((s) => s.id === fact.snapshotId);
+      if (snap !== undefined) g.fetchedAt.set(fact.snapshotId, snap.fetchedAtMs);
+    }
+    groups.set(key, g);
+  }
+
+  const rows: ModelEraRow[] = [];
+  for (const g of groups.values()) {
+    const tokenTotals = new Map<string, { kind: string; unit: string; count: bigint }>();
+    let exactTotal = 0n;
+    let zeroUsageFacts = 0;
+    for (const fact of g.facts) {
+      exactTotal += fact.exactScaledUsd;
+      if (fact.tokens.length === 0) zeroUsageFacts++;
+      for (const t of fact.tokens) {
+        const tk = `${t.kind}\u0000${t.unit}`;
+        const cur = tokenTotals.get(tk) ?? { kind: t.kind, unit: t.unit, count: 0n };
+        cur.count += t.count;
+        tokenTotals.set(tk, cur);
+      }
+    }
+    let counterfactualUsdMicrosRounded: bigint | undefined;
+    let counterfactualExcludedFacts = 0;
+    if (g.era === "free") {
+      const paidSnap = paidSnapshotFor(g.providerId, g.modelId);
+      if (paidSnap !== undefined) {
+        const policy = policyForProvider(g.providerId);
+        let cfExact = 0n;
+        let cfPriced = 0;
+        for (const fact of g.facts) {
+          if (fact.tokens.length === 0) continue;
+          const result = priceMessage({
+            counts: fact.tokens as unknown as readonly TokenCount[],
+            timestampMs: paidSnap.fetchedAtMs,
+            providerId: g.providerId,
+            modelId: g.modelId,
+            snapshots: [paidSnap],
+            options: {
+              reasoningUsesOutputRate: policy.reasoningUsesOutputRate,
+              applyTimeMultipliers: false,
+              catalogProviderId: policy.catalogProviderId,
+            },
+          });
+          if (result.status === "priced") {
+            cfExact += result.exactScaledUsd;
+            cfPriced++;
+          } else {
+            counterfactualExcludedFacts++;
+          }
+        }
+        if (cfPriced > 0) {
+          counterfactualUsdMicrosRounded =
+            exactScaledToUsdMicrosRounded(cfExact);
+        }
+      }
+    }
+    rows.push({
+      providerId: g.providerId,
+      modelId: g.modelId,
+      era: g.era,
+      snapshotIds: [...g.snapshotIds].sort(),
+      snapshotFetchedAtMs: [...g.fetchedAt.values()].sort((a, b) => a - b),
+      facts: g.facts.length,
+      zeroUsageFacts,
+      firstFactMs: g.facts.reduce(
+        (acc, f) => Math.min(acc, f.timestampMs),
+        Number.POSITIVE_INFINITY,
+      ),
+      lastFactMs: g.facts.reduce(
+        (acc, f) => Math.max(acc, f.timestampMs),
+        Number.NEGATIVE_INFINITY,
+      ),
+      tokens: [...tokenTotals.values()].sort(
+        (a, b) => a.kind.localeCompare(b.kind) || a.unit.localeCompare(b.unit),
+      ),
+      actualListUsdMicrosRounded: exactScaledToUsdMicrosRounded(exactTotal),
+      ...(counterfactualUsdMicrosRounded !== undefined
+        ? { counterfactualUsdMicrosRounded }
+        : {}),
+      counterfactualExcludedFacts,
+    });
+  }
+  rows.sort(
+    (a, b) =>
+      a.providerId.localeCompare(b.providerId) ||
+      a.modelId.localeCompare(b.modelId) ||
+      a.firstFactMs - b.firstFactMs,
+  );
+  return rows;
 }
 
 export { exactScaledToUsdMicrosRounded };
