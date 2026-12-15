@@ -320,9 +320,10 @@ Live enforce-mechanism results (each a minimal archived run):
   **no session action** — no entry put/remove, no system push, no
   throw — whatever the hypothetical decision. No session is
   mutated, marked, or cleaned up. The journal record (below) is its
-  only output.
-  `~/.local/state/modeltally/observe.jsonl` (XDG state dir, §6.3;
-  4 MB rotation to `.1`, the auto-compact pattern). It is plugin
+  only output. The journal itself is a plugin-owned append-only
+  JSONL at `~/.local/state/modeltally/gate-evaluations.jsonl`
+  (XDG state dir, §6.3; 4 MB rotation to `.1`, the auto-compact
+  pattern). It is plugin
   state, **not** sidecar data (§6.4); the sidecar remains untouched
   by every mode in v1.
   **Write criteria (owner, 2026-12-15): record only what
@@ -649,7 +650,14 @@ recommend logic or gate decisions inline.
   implementation session must align `residualFromProvider` to it:
   an observed residual carries the bound/interval, never an
   exact-looking remainder, and `report` labels the window it
-  shows (tightest, or explicitly monthly).
+  shows (tightest, or explicitly monthly). Two pins: for
+  non-integer provider percents (the parser accepts them) the
+  interval degenerates to the point value — bound arithmetic
+  only, mirroring `reconcileWindows`' integer-only interval
+  fields; and CLI alignment is **additive** — existing
+  `remainingPercentScaled` report fields stay (documented as the
+  bound's upper edge) while bound/interval fields are added, so
+  no consumer silently breaks.
 - `evaluateUsageGate({snapshot|undefined, nowMs, mode, thresholds,
   policy, staleAgeMs?})` — **pure**: resolves per-window states (§4.2) and
   returns `{decision: "allow"|"warn"|"block", tightestWindow?,
@@ -909,7 +917,10 @@ Pure/core (no OpenCode process):
    threshold cases); invalid thresholds rejected. Core alignment
    pins (§6.1): `residualFromProvider` carries the bound/interval,
    never an exact-looking remainder, and `report` labels the
-   window it shows (tightest, or explicitly monthly).
+   window it shows (tightest, or explicitly monthly). Non-integer
+   percents pin to a degenerate interval (bound arithmetic only);
+   CLI report fields are additive (`remainingPercentScaled`
+   retained, documented as the upper edge).
 2. `getGateSnapshot` with fake fetcher/cache: TTL hit (no fetch),
    TTL miss refetch, fetch-failure stale serving within hard limit
    (labelled), past-hard-limit ⇒ `unknown`, window-reset death,
