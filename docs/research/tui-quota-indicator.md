@@ -327,6 +327,14 @@ owner-visible render half still pending):
    staged sequence in §6 remains the diagnostic ladder for
    future surfaces; the first step for GUI is now known:
    register in global config, then reload/new session.
+   Beam's follow-up research (same day, reading the installed
+   desktop host code) confirms the mechanism: the host calls
+   `plugin.list` with no location, filters reserved/builtin
+   ids, fetches `plugin.gui` only for listed ids, and relists
+   on `plugin.updated`/`server.connected`; the desktop server
+   log shows the probe loading immediately after the
+   global-config change (19:57Z), matching the pill appearing
+   with no restart.
 
 ## 3. Surface inventory per host client
 
