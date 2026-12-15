@@ -716,7 +716,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(createHash("sha256").update(readFileSync(path)).digest("hex"), before);
   });
 
-  test("writable open purges non-current derived rows and keeps current ones", () => {
+  test("writable open preserves derived rows of other generations (tariff-era history)", () => {
     const root = tmpRoot();
     const path = join(root, "purge.db");
     const sidecar = openSidecar(path, { create: true });
@@ -766,7 +766,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         (SELECT COUNT(*) FROM pricing_attempt) attempts`,
     ).get() as Record<string, number>;
     check.close();
-    assert.deepEqual({ ...counts }, { tokens: 1, tokensCurrent: 1, norms: 1, costs: 1, attempts: 1 });
+    // Old-generation rows are historical facts of their tariff era:
+    // opening must not delete them. Current-generation views filter
+    // by stamp; the old rows simply remain stored alongside.
+    assert.deepEqual({ ...counts }, { tokens: 2, tokensCurrent: 1, norms: 2, costs: 2, attempts: 2 });
   });
 
   test("fullResync option forces an audit pass without duplicating revisions", () => {
