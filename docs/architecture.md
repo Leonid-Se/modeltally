@@ -15,7 +15,7 @@ src/
     catalog/      Go / Zen / models.dev snapshots and diffs
     config/       configuration and pricing overrides
     fs/           path resolution (single pure function)
-    sidecar/      SQLite migrations and repositories
+    sidecar/      SQLite storage (single current layout, no migrations)
   cli/          command line entry point
   index.ts      public API of the core
 packages/
@@ -200,8 +200,8 @@ Known gap: a catalog date multiplier of ×0 ("free from this date
 onward") is still dropped at normalization (`factor_scaled > 0` +
 DB CHECK) — launch-free models today arrive as 0 base rates in
 snapshots, or as a future ×2 expiry of a discount; both are
-captured by snapshot eras. Supporting ×0 needs a constraint
-migration of `peak_multiplier`.
+captured by snapshot eras. Supporting ×0 needs a layout change
+for `peak_multiplier` (separate decision, with partial pricing).
 
 ## Раскладка против поколений расчёта (различение)
 

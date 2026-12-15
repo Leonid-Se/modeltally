@@ -101,6 +101,19 @@ function hasFlag(args: Args, name: string): boolean {
   return args.flags.has(name);
 }
 
+/** Explicit generation view for report/compare (--algo-version/--norm-version). */
+function generationFilter(
+  args: Args,
+): { algoVersion?: string; normVersion?: string } | undefined {
+  const algoVersion = flag(args, "algo-version");
+  const normVersion = flag(args, "norm-version");
+  if (algoVersion === undefined && normVersion === undefined) return undefined;
+  return {
+    ...(algoVersion !== undefined ? { algoVersion } : {}),
+    ...(normVersion !== undefined ? { normVersion } : {}),
+  };
+}
+
 function print(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v), 2)}\n`);
 }
@@ -524,7 +537,9 @@ Commands:
              [--rolling-cap N --weekly-cap N --monthly-cap N]
              [--rolling-hours H --weekly-days D]
   reconcile|report [--tier T] [--usage-file F] [--coverage-complete] [--verbose]
+                     [--algo-version G] [--norm-version G]
   compare [--provider P]   (free-period vs paid eras per model)
+                     [--algo-version G] [--norm-version G]
   journal record --provider P --model M [--variant V] [--task-class C] [--reaction R] [--reason X] [--message-id ID] [--session-id ID]
   journal list [--limit N]
   outcome mark --provider P --model M --verdict success|failure [--variant V] [--task-class C] [--reason X]
@@ -907,7 +922,7 @@ async function main(): Promise<void> {
     if (command === "reconcile" || command === "report" || command === "sync") {
       const now = Date.now();
       const data = opened.database.transaction((tx) => ({
-        facts: opened.store.listPricedFacts(tx),
+        facts: opened.store.listPricedFacts(tx, generationFilter(args)),
         snapshots: opened.store.listSnapshots(tx),
         plans: opened.store.listPlans(tx),
         pricedRows: opened.store.countCostRows(tx, "priced"),
@@ -1050,11 +1065,12 @@ async function main(): Promise<void> {
       }
       const tightest = tightestWindow(paces);
 
-      // Zero priced facts with unpriced revisions available is NOT zero
-      // consumption: suppress the estimated residual (it would read as
-      // ~full remaining allowance) and warn prominently instead.
+      // No priced facts (or zero computed quota share) while unpriced
+      // revisions exist is NOT zero consumption: suppress the
+      // estimated residual (it would read as ~full remaining
+      // allowance) and warn prominently instead.
       const noPricedFactsAvailable =
-        data.facts.length === 0 && data.unpricedRevisions > 0;
+        data.unpricedRevisions > 0 && (data.facts.length === 0 || monthlyTotal === 0n);
       const estimatedResidual = noPricedFactsAvailable
         ? []
         : [residualEstimated({ computedUsedPercentScaled: monthlyTotal, coverage, atMs: now })];
@@ -1157,7 +1173,7 @@ async function main(): Promise<void> {
         tightestWindowKey: tightest?.spec.key ?? null,
         windows: windowRows,
         ...(noPricedFactsAvailable
-          ? { warning: "no priced facts available: computed consumption and estimated residual are unavailable (revisions exist but are unpriced)" }
+          ? { warning: "computed quota consumption unavailable: no priced facts available for this window (or all priced facts excluded from quota) while unpriced revisions exist; estimated residual suppressed" }
           : {}),
         computedMonthlyPercentScaled: monthlyTotal,
         topModelShares: topShares,
@@ -1193,7 +1209,7 @@ async function main(): Promise<void> {
       const providerFilter = flag(args, "provider")?.trim();
       if (providerFilter === "") fail("compare: --provider must not be empty");
       const data = opened.database.transaction((tx) => ({
-        facts: opened.store.listPricedFacts(tx),
+        facts: opened.store.listPricedFacts(tx, generationFilter(args)),
         snapshots: opened.store.listSnapshots(tx),
         plans: opened.store.listPlans(tx),
       }));
@@ -1204,15 +1220,11 @@ async function main(): Promise<void> {
         ),
       );
       const tokensOf = new Map<string, Array<{ kind: string; unit: string; count: bigint }>>();
-      const tokensOfAnyNorm = new Map<string, Array<{ kind: string; unit: string; count: bigint }>>();
       for (const row of tokensByRevision) {
         const key = `${row.revisionId}|${row.normVersion}`;
         const list = tokensOf.get(key) ?? [];
         list.push({ kind: row.kind, unit: row.unit, count: row.count });
         tokensOf.set(key, list);
-        if (!tokensOfAnyNorm.has(row.revisionId)) {
-          tokensOfAnyNorm.set(row.revisionId, list);
-        }
       }
       const eras = comparePlanEras({
         facts: data.facts,
@@ -1224,10 +1236,13 @@ async function main(): Promise<void> {
       const modelEras = compareModelEras({
         facts: data.facts.map((f) => ({
           ...f,
+          // Exact-norm tokens only: absence under the fact's own norm
+          // is a confirmed zero for that generation, never a reason to
+          // borrow another generation's token counts.
           tokens:
-            (f.normVersion !== undefined
-              ? tokensOf.get(`${f.revisionId}|${f.normVersion}`)
-              : undefined) ?? tokensOfAnyNorm.get(f.revisionId) ?? [],
+            f.normVersion !== undefined
+              ? (tokensOf.get(`${f.revisionId}|${f.normVersion}`) ?? [])
+              : [],
         })),
         snapshots: data.snapshots,
         ...(providerFilter !== undefined ? { providerId: providerFilter } : {}),

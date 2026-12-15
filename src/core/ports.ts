@@ -149,6 +149,15 @@ export interface IngestStorePort {
   /** Stored revisions lacking a norm row at the given version, with
    * their raw data — input for renorm-from-stored-raw passes (revoked
    * revisions whose source rows are gone still carry raw_data). */
+  /** Attach a norm row (and its token counts) to an EXISTING revision
+   * by id — renorm-from-stored-raw must never create a new revision. */
+  insertNormForRevision(
+    tx: StorageTransaction,
+    revisionId: string,
+    normVersion: string,
+    normStatus: "ok" | "error",
+    tokenCounts: ReadonlyArray<{ readonly kind: string; readonly unit: string; readonly count: bigint }>,
+  ): boolean;
   listRevisionsMissingNorm(
     tx: StorageTransaction,
     deviceId: DeviceId,
@@ -275,7 +284,10 @@ export interface SidecarStorePort
     bases?: readonly string[],
   ): Set<string>;
   /** All priced cost rows joined with revision facts, for reports/reconcile. */
-  listPricedFacts(tx: StorageTransaction): PricedFact[];
+  listPricedFacts(
+    tx: StorageTransaction,
+    generation?: { readonly algoVersion?: string; readonly normVersion?: string },
+  ): PricedFact[];
   /** Generic meta key/value (device-local secrets and cursors live here). */
   getMetaValue(tx: StorageTransaction, key: string): string | undefined;
   setMetaValue(tx: StorageTransaction, key: string, value: string): void;

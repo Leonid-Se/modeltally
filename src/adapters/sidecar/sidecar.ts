@@ -306,6 +306,27 @@ export class SqliteSidecar implements SidecarStorePort {
     return inserted;
   }
 
+  insertNormForRevision(
+    tx: StorageTransaction,
+    revisionId: string,
+    normVersion: string,
+    normStatus: "ok" | "error",
+    tokenCounts: ReadonlyArray<{ kind: string; unit: string; count: bigint }>,
+  ): boolean {
+    const norm = tx.execute(
+      "INSERT OR IGNORE INTO revision_norm(revision_id, norm_version, norm_status, created_at) VALUES (?, ?, ?, ?)",
+      [revisionId, normVersion, normStatus, Date.now()],
+    );
+    if (Number(norm.changes) === 0) return false;
+    for (const tc of tokenCounts) {
+      tx.execute(
+        "INSERT OR IGNORE INTO token_count(revision_id, norm_version, kind, unit, count) VALUES (?, ?, ?, ?, ?)",
+        [revisionId, normVersion, tc.kind, tc.unit, tc.count],
+      );
+    }
+    return true;
+  }
+
   latestRawHash(tx: StorageTransaction, deviceId: DeviceId, messageId: string): string | undefined {
     const row = this.one(
       tx,
@@ -922,7 +943,10 @@ export class SqliteSidecar implements SidecarStorePort {
     return Number(res.changes) > 0;
   }
 
-  listPricedFacts(tx: StorageTransaction): PricedFact[] {
+  listPricedFacts(
+    tx: StorageTransaction,
+    generation?: { algoVersion?: string; normVersion?: string },
+  ): PricedFact[] {
     // Era-aware display: every stored generation row stays forever.
     // Per revision we pick the representative of the generation that
     // first priced it at the best available basis quality
@@ -969,8 +993,19 @@ export class SqliteSidecar implements SidecarStorePort {
     }
     const facts: PricedFact[] = [];
     for (const group of byRevision.values()) {
+      const filtered =
+        generation === undefined
+          ? group
+          : group.filter(
+              (r) =>
+                (generation.algoVersion === undefined ||
+                  String(r["algo_version"]) === generation.algoVersion) &&
+                (generation.normVersion === undefined ||
+                  String(r["norm_version"]) === generation.normVersion),
+            );
+      if (filtered.length === 0) continue;
       const generations = new Map<string, { firstPricedAt: number; rows: CostRow[] }>();
-      for (const row of group) {
+      for (const row of filtered) {
         const genKey = `${String(row["algo_version"])}|${String(row["norm_version"])}`;
         const gen = generations.get(genKey) ?? { firstPricedAt: Number.MAX_SAFE_INTEGER, rows: [] };
         gen.firstPricedAt = Math.min(gen.firstPricedAt, Number(row["priced_at"] ?? 0));

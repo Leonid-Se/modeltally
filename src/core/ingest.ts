@@ -368,8 +368,9 @@ export function runIngest(input: {
       // Renorm from stored raw: revisions whose source rows are gone
       // (revoked above) still carry raw_data in the sidecar, so their
       // current-generation norm can be rebuilt without the source.
-      // insertRevision's renorm path attaches the new norm row to the
-      // existing revision (same device/message/raw_hash).
+      // The norm attaches by revision id (insertNormForRevision),
+      // never by re-inserting the revision: sanitized/damaged raw
+      // would recompute to a different hash and spawn a false revision.
       let afterRevisionId = "";
       for (;;) {
         const missing = input.database.transaction((tx) =>
@@ -389,7 +390,18 @@ export function runIngest(input: {
               dataJson: m.rawDataJson,
             });
             if (!parsed.normOk) normErrorMessages.add(m.messageId);
-            input.store.insertRevision(tx, { ...parsed.revision, deviceId: input.deviceId });
+            // Attach by revision id, never via insertRevision: stored
+            // raw may be sanitized empty or damaged, so its recomputed
+            // hash need not match the revision's hash — going through
+            // insertRevision could create a false new revision and
+            // supersede the original priced fact out of display.
+            input.store.insertNormForRevision(
+              tx,
+              m.revisionId,
+              parsed.revision.normVersion,
+              parsed.revision.normStatus,
+              parsed.revision.tokenCounts,
+            );
           }
         });
         afterRevisionId = missing[missing.length - 1]?.revisionId ?? afterRevisionId;

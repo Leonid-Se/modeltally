@@ -206,6 +206,65 @@ describe("absent tokens semantics", () => {
     }
   });
 
+  test("renorm from sanitized raw attaches error norm to the same revision, never a false new one", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-sanitized", FETCHED_AT);
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const originalRaw = JSON.stringify({
+        model: { providerID: "opencode-go", id: "glm-5.3" },
+        tokens: { input: 100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        finish: "stop",
+        time: { created: FETCHED_AT, completed: FETCHED_AT + 1000 },
+      });
+      let revisionId = "";
+      sidecar.database.transaction((tx) => {
+        sidecar.store.insertRevision(tx, {
+          deviceId: DEVICE, messageId: "imp-sanitized", srcRowid: 7, sessionId: "sess-sanitized",
+          sourceType: "assistant", seq: 1, timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
+          providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: "",
+          rawHash: createHash("sha256").update(originalRaw).digest("hex"),
+          normVersion: "normgen-1", normStatus: "ok",
+          tokenCounts: [{ kind: "input", unit: "tokens", count: 100n }],
+        });
+        const rows = tx.query("SELECT revision_id FROM src_message_revision", [], (r) => String(r["revision_id"]));
+        revisionId = rows[0] ?? "";
+        tx.execute(
+          "INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at) VALUES (?, 'normgen-1', 'pricegen-policy1', 'snap', '500', 'at_time', ?)",
+          [revisionId, FETCHED_AT + 5000],
+        );
+      });
+      const result = runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+        options: { fullResync: true },
+      });
+      assert.equal(result.revokedRevisions, 1);
+      // No false new revision: still exactly one revision row.
+      assert.equal(sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx)), 1);
+      const norms = sidecar.database.transaction((tx) =>
+        tx.query(
+          "SELECT norm_version, norm_status FROM revision_norm ORDER BY norm_version",
+          [],
+          (r) => ({ v: String(r["norm_version"]), s: String(r["norm_status"]) }),
+        ));
+      assert.deepEqual(norms, [
+        { v: "normgen-1", s: "ok" },
+        { v: NORM_GENERATION, s: "error" },
+      ]);
+      // The old priced fact remains displayable under its own generation.
+      const facts = sidecar.database.transaction((tx) => sidecar.store.listPricedFacts(tx));
+      assert.equal(facts.length, 1);
+      assert.equal(facts[0]?.exactScaledUsd, 500n);
+      assert.equal(facts[0]?.algoVersion, "pricegen-policy1");
+    } finally {
+      sidecar.database.close();
+    }
+  });
+
   test("empty object and array are unknown, explicit zero counts remain valid", () => {
     const root = tmpRoot();
     const sourcePath = join(root, "opencode.db");
@@ -853,6 +912,12 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       assert.equal(byMsg.get("era-retro")?.exactScaledUsd, 200n);
       assert.equal(byMsg.get("era-retro")?.algoVersion, PRICE_GENERATION);
       assert.equal(byMsg.get("era-only-old")?.exactScaledUsd, 300n);
+      const currentOnly = sidecar.database.transaction((tx) =>
+        sidecar.store.listPricedFacts(tx, { algoVersion: PRICE_GENERATION, normVersion: NORM_GENERATION }),
+      );
+      const currentByMsg = new Map(currentOnly.map((f) => [f.messageId, f]));
+      assert.equal(currentByMsg.get("era-old")?.exactScaledUsd, 200n);
+      assert.equal(currentByMsg.has("era-only-old"), false);
       const breakdown = sidecar.database.transaction((tx) => sidecar.store.generationBreakdown(tx));
       assert.deepEqual(
         breakdown.map((g) => [g.algoVersion, g.rows]),
