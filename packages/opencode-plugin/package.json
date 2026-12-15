@@ -1,0 +1,17 @@
+{
+  "name": "modeltally-opencode-plugin",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode server plugin: quota-aware warn/block/observe gate over provider /usage (see docs/research/plugin-enforce.md).",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ../../tsconfig.json"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1"
+  }
+}

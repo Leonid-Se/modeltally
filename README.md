@@ -17,7 +17,8 @@ paid subscription comparison via `compare`), versioned export
 envelope and a CLI
 (`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
 Live `/usage` reconciliation needs a Go API key in
-`MODELTALLY_GO_API_KEY`. No plugin or UI yet.
+`MODELTALLY_GO_API_KEY`. An OpenCode plugin (quota gate) is in
+`packages/opencode-plugin/` — see the Plugin section below. No UI yet.
 
 ## Principles
 
@@ -49,8 +50,9 @@ Live `/usage` reconciliation needs a Go API key in
 
 - Core library (no OpenCode Plugin API imports): catalog snapshots,
   pricing engine, plan/window/residual model, decision journal.
-- Adapters: OpenCode database reader, catalog fetchers, CLI.
-  A plugin-facing adapter may come later for model switching.
+- Adapters: OpenCode database reader, catalog fetchers, CLI, and
+  the OpenCode plugin in `packages/opencode-plugin/` (depends on
+  the core, never the reverse).
 - Fixed layout, pipeline and invariants: [docs/architecture.md](docs/architecture.md).
 
 ## Language and compatibility
@@ -87,8 +89,12 @@ Live `/usage` reconciliation needs a Go API key in
   (`providerAliases` in the config file).
 - Automatic signals are failure-only in v1 (repeat request,
   rework marker, majority tool errors; auto_steps deferred pending
-  calibration) and carry no task class yet; they can block
-  `advise` but never enable it.
+  calibration) and carry no task class yet; untagged automatic
+  failures are surfaced separately (`untaggedFailures` in
+  `recommend` output) instead of being silently dropped by a
+  `--task-class` filter, and they never enable `advise`. Per-class
+  blocking by automatic signals is not claimed until they carry a
+  real task class (owner decision).
 - Entitlement eras (free period vs paid): record episodes with
   `plan set --kind free_period --effective-from/--effective-to ...`;
   the pricing-time stamp wins, and reports resolve still-
@@ -97,6 +103,41 @@ Live `/usage` reconciliation needs a Go API key in
   snapshot or outside every episode stay `unknown`.
 - `raw_data` retention is unbounded (no rotation yet); back up the
   sidecar with `modeltally backup --out <file>` before experiments.
+
+## Plugin (quota gate)
+
+`packages/opencode-plugin/` is an OpenCode **server plugin** that
+watches Go quota before primary model calls and, by mode, warns,
+blocks, or only observes. Design and spike:
+[docs/research/plugin-enforce.md](docs/research/plugin-enforce.md).
+
+Install: build the repo (`npm.cmd run verify`), then add one entry
+to your global OpenCode config (`~/.config/opencode/opencode.jsonc`):
+
+```jsonc
+{
+  "plugins": [{
+    "package": "C:/path/to/modeltally/packages/opencode-plugin",
+    "options": { "mode": "warn" }
+  }]
+}
+```
+
+Verify with `opencode plugin list` (shows `modeltally`); disable by
+removing the entry or adding `"-modeltally"`. Tested host:
+OpenCode **2.5.1** — on any other version the plugin loads inert
+(status tool reports the drift, calls are unaffected).
+
+Modes: `warn` (default; keyed session entry + model-facing note),
+`block` (opt-in; aborts the call before dispatch at the block
+threshold), `observe` (no session actions; evaluations are
+journalled for calibration), `off`. Unknown quota data always
+fails open. Plugin state lives in the XDG state dir
+(`~/.local/state/modeltally/`): `usage-cache.json` and the
+`gate-evaluations.jsonl` journal — deletable, never sidecar data.
+The plugin writes nothing to the sidecar; its `modeltally_status`
+tool reports the current gate decision, journal summary and
+recommend groups read-only.
 
 ## License
 
