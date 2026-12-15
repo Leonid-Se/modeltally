@@ -261,6 +261,15 @@ export interface SidecarStorePort
   setMetaValue(tx: StorageTransaction, key: string, value: string): void;
   /** Upsert the latest signal features for one user message. */
   upsertUserMessage(tx: StorageTransaction, row: UserMessageFactInput): boolean;
+  /**
+   * Delete automatic outcomes for the given messages (recompute
+   * retraction: signals are derived facts, regenerated each run).
+   */
+  deleteAutomaticOutcomes(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    messageIds: readonly string[],
+  ): number;
   listUserMessages(tx: StorageTransaction, deviceId: DeviceId): UserMessageFact[];
   /** Latest assistant/compaction revision per message, for signal attribution. */
   listAssistantMessagesForSignals(

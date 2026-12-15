@@ -967,6 +967,37 @@ export class SqliteSidecar implements SidecarStorePort {
     return Number(res.changes) > 0;
   }
 
+  deleteAutomaticOutcomes(
+    tx: StorageTransaction,
+    deviceId: DeviceId,
+    messageIds: readonly string[],
+  ): number {
+    if (messageIds.length === 0) return 0;
+    tx.execute(
+      "CREATE TEMP TABLE IF NOT EXISTS auto_signal_keys(message_id TEXT NOT NULL)",
+    );
+    tx.execute("DELETE FROM auto_signal_keys");
+    try {
+      const CHUNK = 500;
+      for (let i = 0; i < messageIds.length; i += CHUNK) {
+        const slice = messageIds.slice(i, i + CHUNK);
+        tx.execute(
+          `INSERT INTO auto_signal_keys(message_id) VALUES ${slice.map(() => "(?)").join(", ")}`,
+          [...slice],
+        );
+      }
+      const res = tx.execute(
+        `DELETE FROM model_outcome
+         WHERE source = 'automatic' AND device_id = ?
+           AND message_id IN (SELECT message_id FROM auto_signal_keys)`,
+        [deviceId],
+      );
+      return Number(res.changes);
+    } finally {
+      tx.execute("DROP TABLE IF EXISTS auto_signal_keys");
+    }
+  }
+
   listUserMessages(
     tx: StorageTransaction,
     deviceId: DeviceId,
@@ -1100,6 +1131,12 @@ export class SqliteSidecar implements SidecarStorePort {
       const res = tx.execute(`DELETE FROM ${table}`);
       counts[table] = Number(res.changes);
     }
+    // Signal cursors/markers/secret must not survive a wipe: a stale
+    // user cursor would skip re-ingestion, and a stale computed-at
+    // marker would keep reporting autoSignals=collected on empty data.
+    tx.execute(
+      "DELETE FROM meta WHERE key IN ('user_cursor_rowid', 'user_cursor_source', 'auto_signals_computed_at', 'signal_hmac_secret')",
+    );
     return counts;
   }
 

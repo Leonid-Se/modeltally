@@ -186,6 +186,7 @@ function openCli(args: Args): {
 const SIGNAL_SECRET_META_KEY = "signal_hmac_secret";
 const SIGNAL_COMPUTED_META_KEY = "auto_signals_computed_at";
 const USER_CURSOR_META_KEY = "user_cursor_rowid";
+const USER_CURSOR_SOURCE_META_KEY = "user_cursor_source";
 
 /**
  * Ingest user-message signal features (HMAC hash + length/marker
@@ -207,11 +208,17 @@ function ingestUserMessages(
   const reader = new OpencodeDbReader(sourceDbPath);
   let ingested = 0;
   reader.withSnapshot((snap) => {
-    const cursor = Number(
-      opened.database.transaction(
-        (tx) => opened.store.getMetaValue(tx, USER_CURSOR_META_KEY) ?? "0",
-      ),
-    ) || 0;
+    // The cursor is only valid for the source identity it was built
+    // against; a replaced/VACUUMed source (or a different --db) must
+    // restart from 0 instead of silently skipping user messages.
+    const fp = snap.fingerprint();
+    const identity = `${fp.schemaHash}|${fp.fileInode}`;
+    const metaState = opened.database.transaction((tx) => ({
+      cursor: Number(opened.store.getMetaValue(tx, USER_CURSOR_META_KEY) ?? "0") || 0,
+      source: opened.store.getMetaValue(tx, USER_CURSOR_SOURCE_META_KEY),
+    }));
+    let cursor = metaState.source === identity ? metaState.cursor : 0;
+    if (snap.maxRowid() < cursor) cursor = 0;
     const rows: SourceMessageRow[] = [];
     let after = cursor;
     for (;;) {
@@ -251,6 +258,7 @@ function ingestUserMessages(
         ingested++;
       }
       opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
+      opened.store.setMetaValue(tx, USER_CURSOR_SOURCE_META_KEY, identity);
     });
   });
   return { ingested };
@@ -340,6 +348,7 @@ function runSignalsCompute(
     signal: string;
     eventAtMs: number;
   }>;
+  warning?: string;
 } {
   const dryRun = options?.dryRun === true;
   const reader = new OpencodeDbReader(sourceDbPath);
@@ -368,6 +377,19 @@ function runSignalsCompute(
     assistantMessages: data.assistants,
     toolStatsByMessage: statsMap,
   });
+  if (storedAssistants.length === 0) {
+    // Nothing to attribute to (ingest has not run yet): never wipe
+    // previously computed signals, and say so instead of a silent 0.
+    return {
+      userMessages: ingested,
+      drafts: drafts.length,
+      inserted: 0,
+      bySignal: {},
+      turnsScanned: turnStepTotals.length,
+      warning:
+        "no assistant revisions ingested yet; run ingest (or sync) first — signals need assistant messages to attribute to",
+    };
+  }
   let inserted = 0;
   const bySignal: Record<string, number> = {};
   if (dryRun) {
@@ -390,6 +412,15 @@ function runSignalsCompute(
     };
   }
   opened.database.transaction((tx) => {
+    // Recompute retraction: automatic rows are derived facts, so
+    // drop the previous generation for the messages in scope before
+    // inserting the fresh drafts (evidence may have changed, e.g.
+    // tool parts transitioning running->completed/error).
+    opened.store.deleteAutomaticOutcomes(
+      tx,
+      deviceId,
+      storedAssistants.map((a) => a.messageId),
+    );
     for (const d of drafts) {
       const ok = opened.store.recordOutcome(tx, {
         id: createUlid(Date.now(), randomBytes(10)),

@@ -1395,7 +1395,15 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const second = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
       signals: { inserted: number };
     };
-    assert.equal(second.signals.inserted, 0);
+    // Recompute semantics: previous automatic rows for in-scope
+    // messages are retracted and reinserted, never duplicated.
+    assert.equal(second.signals.inserted, 2);
+    const recount = new DatabaseSync(sidecarPath, { readOnly: true });
+    const autoCount = recount.prepare(
+      "SELECT COUNT(*) c FROM model_outcome WHERE source = 'automatic'",
+    ).get() as { c: number };
+    recount.close();
+    assert.equal(Number(autoCount.c), 2);
     // Privacy: stored hash must not be the bare sha256 of the text.
     const raw = new DatabaseSync(sidecarPath, { readOnly: true });
     const hashes = raw.prepare("SELECT text_hash FROM src_user_message").all() as Array<{ text_hash: string }>;
@@ -1426,6 +1434,81 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     };
     assert.equal(manualOnly.groups[0]?.failures, 0);
     assert.deepEqual(manualOnly.groups[0]?.sources, { manual: 1, automatic: 0 });
+    // Retraction: when the error parts later complete successfully,
+    // recompute withdraws the tool-error signal (repeat remains).
+    const src = new DatabaseSync(sourcePath);
+    src.prepare("UPDATE session_part SET data = ? WHERE message_id = 'a2'")
+      .run(JSON.stringify({ state: { status: "completed", content: [], input: {} } }));
+    src.close();
+    const afterFix = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      signals: { drafts: number; inserted: number };
+    };
+    assert.equal(afterFix.signals.drafts, 1);
+    assert.equal(afterFix.signals.inserted, 1);
+    const rawFinal = new DatabaseSync(sidecarPath, { readOnly: true });
+    const bySignal = rawFinal.prepare(
+      "SELECT signal, COUNT(*) c FROM model_outcome WHERE source = 'automatic' GROUP BY signal",
+    ).all() as Array<{ signal: string; c: number }>;
+    rawFinal.close();
+    assert.deepEqual(
+      bySignal.map((r) => [r.signal, Number(r.c)]),
+      [["auto_repeat_request", 1]],
+    );
+  });
+
+  test("delete-all clears signal cursor/markers; bogus user cursor self-heals from source identity", () => {
+    const root = tmpRoot();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      sidecar.database.transaction((tx) => {
+        sidecar.store.setMetaValue(tx, "user_cursor_rowid", "999999");
+        sidecar.store.setMetaValue(tx, "user_cursor_source", "bogus");
+        sidecar.store.setMetaValue(tx, "auto_signals_computed_at", "123");
+        sidecar.store.setMetaValue(tx, "signal_hmac_secret", "deadbeef");
+      });
+      sidecar.database.transaction((tx) => sidecar.store.deleteAllData(tx));
+      const left = sidecar.database.transaction((tx) => ({
+        cursor: sidecar.store.getMetaValue(tx, "user_cursor_rowid"),
+        source: sidecar.store.getMetaValue(tx, "user_cursor_source"),
+        computed: sidecar.store.getMetaValue(tx, "auto_signals_computed_at"),
+        secret: sidecar.store.getMetaValue(tx, "signal_hmac_secret"),
+      }));
+      assert.deepEqual(left, {
+        cursor: undefined, source: undefined, computed: undefined, secret: undefined,
+      });
+    } finally {
+      sidecar.database.close();
+    }
+    // A stale cursor pointing past the end of a (different) source
+    // must not skip user ingestion.
+    const root2 = tmpRoot();
+    const sourcePath = join(root2, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-cur", FETCHED_AT);
+    insertRawMessage(db, {
+      id: "u1", sessionId: "sess-cur", type: "user", timeMs: FETCHED_AT + 1000,
+      data: JSON.stringify({ text: "a long enough request to count as a user message" }),
+    });
+    insertMessage(db, {
+      id: "a1", sessionId: "sess-cur", providerId: "opencode-go",
+      modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 2000, tokens: { input: 10 },
+    });
+    db.close();
+    const sidecarPath = join(root2, "sidecar.db");
+    const seeded = openSidecar(sidecarPath, { create: true });
+    seeded.database.transaction((tx) => {
+      seeded.store.setMetaValue(tx, "user_cursor_rowid", "999999");
+      seeded.store.setMetaValue(tx, "user_cursor_source", "bogus-source");
+    });
+    seeded.database.close();
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(execFileSync(process.execPath, [cliPath, ...args], { encoding: "utf8" })) as Record<string, unknown>;
+    run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
+    const report = run(["signals", "compute", "--db", sourcePath, "--sidecar", sidecarPath]) as {
+      signals: { userMessages: number };
+    };
+    assert.equal(report.signals.userMessages, 1);
   });
 
   test("schema gate rejects a database without the pinned V2 columns", () => {
