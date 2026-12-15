@@ -35,10 +35,14 @@ scripts/*.mjs      Node scripts only, no bash
 .github/workflows/ci.yml
 ```
 
-Runtime data stays outside the repository: a sidecar database and
-catalog snapshots under `.data/` in development (gitignored) and in
-platform data directories in production. Only truncated catalog
-fixtures for golden tests are committed.
+Runtime data stays outside the repository: the sidecar database
+(and the catalog snapshots stored inside it) defaults to the
+standard user data directory — `~/.local/share/modeltally/` on
+every OS, or `$XDG_DATA_HOME/modeltally/` when set, overridable
+with `MODELTALLY_DATA_DIR` / `MODELTALLY_DB` / `--sidecar` / config.
+A repo-local `./.data/modeltally.db` is used only when explicitly
+pointed at. Only truncated catalog fixtures for golden tests are
+committed.
 
 ## Runtime pipeline
 
@@ -64,7 +68,10 @@ fixtures for golden tests are committed.
    (tokens, seconds, items) are representable from day one.
    Raw values and raw timestamps are stored as reported, with the
    parser version; nothing is clamped or converted silently.
-5. **Price** — the last snapshot fetched no later than the message.
+5. **Price** — the newest snapshot of the billing source fetched
+   no later than the message; if that snapshot no longer lists the
+   model, the price is unknown (older same-source snapshots are not
+   consulted).
    Cost rows are immutable and keyed by fact revision, norm
    version, algorithm version, snapshot and plan version.
    Anything before the first snapshot, or with unknown token
@@ -202,10 +209,13 @@ migration of `peak_multiplier`.
   month, allowance units of a plan, list price per token, and
   balance dollars. Conversion between them exists only as a
   labelled assumption in derived views.
-- Money arithmetic uses scaled integers (no floating point);
-  rounding happens only when presenting totals.
-- The only writer of the sidecar database is ingest; a future
-  plugin calls use-cases and never writes directly.
+- Money arithmetic uses scaled integers (no floating point in cost
+  computation); rounding to integer micros happens only when
+  presenting totals. (Time-factor composition rounds the
+  intermediate scaled factor itself.)
+- Sidecar writes go through core use-cases (ingest, pricing, plans,
+  signals, journal/outcome, import); a future plugin calls
+  use-cases and never writes directly.
 - The core has no OpenCode Plugin API imports; adapters and the
   plugin depend on the core, not the reverse.
 - Recommendations never write the user's OpenCode configuration;
@@ -220,8 +230,10 @@ migration of `peak_multiplier`.
 - Development happens on the owner's Windows machine; CI runs a
   Windows+Ubuntu matrix on one pinned Node LTS (26) from the
   first code commit. Linux support is guarded by CI, not yet a
-  support promise. A nightly job diffs the latest OpenCode
-  schema and Plugin API surface against pinned snapshots.
+  support promise. A nightly schema-check workflow
+  (`.github/workflows/schema-nightly.yml`) diffs the latest
+  OpenCode database schema against the pinned snapshot; Plugin
+  API surface diffing does not exist yet (no plugin).
 - Domain unit/golden tests touch no filesystem or network
   (enforced by an import lint rule); integration tests build
   temporary databases in code, including WAL, a live writer,

@@ -89,6 +89,43 @@ describe("explicit --db is authoritative", () => {
   });
 });
 
+describe("default sidecar path (standard user data dir)", () => {
+  const norm = (p: string) => p.replace(/\\/g, "/");
+  const base = { exists: () => false, homeDir: "C:/home", cwd: "C:/work" };
+
+  test("defaults to ~/.local/share/modeltally/modeltally.db, not cwd/.data", () => {
+    const resolved = resolvePaths({ ...base, env: {} });
+    assert.equal(norm(resolved.sidecarDbPath), "C:/home/.local/share/modeltally/modeltally.db");
+  });
+
+  test("XDG_DATA_HOME prefixes the standard layout", () => {
+    const resolved = resolvePaths({ ...base, env: { XDG_DATA_HOME: "E:/xdg" } });
+    assert.equal(norm(resolved.sidecarDbPath), "E:/xdg/modeltally/modeltally.db");
+  });
+
+  test("MODELTALLY_DATA_DIR overrides the directory; legacy spelling still read", () => {
+    assert.equal(
+      norm(resolvePaths({ ...base, env: { MODELTALLY_DATA_DIR: "D:/data" } }).sidecarDbPath),
+      "D:/data/modeltally.db",
+    );
+    assert.equal(
+      norm(resolvePaths({ ...base, env: { MODELTTALLY_DATA_DIR: "D:/legacy" } }).sidecarDbPath),
+      "D:/legacy/modeltally.db",
+    );
+  });
+
+  test("MODELTALLY_DB beats legacy MODELTTALLY_DB and the default", () => {
+    assert.equal(
+      resolvePaths({ ...base, env: { MODELTALLY_DB: "C:/canon.db", MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath,
+      "C:/canon.db",
+    );
+    assert.equal(
+      resolvePaths({ ...base, env: { MODELTTALLY_DB: "C:/legacy.db" } }).sidecarDbPath,
+      "C:/legacy.db",
+    );
+  });
+});
+
 describe("catalog URL sanitization", () => {
   test("sanitizeRecordedUrl strips query, fragment and userinfo", () => {
     assert.equal(

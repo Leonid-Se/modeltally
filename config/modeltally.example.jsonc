@@ -5,7 +5,10 @@
     // Explicit OpenCode database path (highest priority, then
     // `opencode db path`, then OPENCODE_DB, then standard locations).
     "opencodeDb": null,
-    // Sidecar database path. Default: ./.data/modeltally.db in development.
+    // Sidecar database path. Default: ~/.local/share/modeltally/modeltally.db
+    // (or $XDG_DATA_HOME/modeltally/modeltally.db; MODELTALLY_DATA_DIR
+    // overrides the directory). A repo-local ./.data path applies only
+    // when set explicitly here or via --sidecar / MODELTALLY_DB.
     "sidecarDb": null
   },
   "catalogs": {
