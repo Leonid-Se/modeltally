@@ -59,6 +59,8 @@ interface FixtureState {
   failStatus?: number;
   hangEntry?: boolean;
   hangSynthetic?: boolean;
+  failSynthetic?: boolean;
+  syntheticAttempts: number;
   fetchDelay?: Promise<void>;
   putDelay?: Promise<void>;
   removeDelay?: Promise<void>;
@@ -89,6 +91,7 @@ async function setupFixture(
     synthetics,
     tools,
     percent: 10,
+    syntheticAttempts: 0,
     fetchCalls: 0,
     cleanup: () => {},
     restoreEnv: () => {},
@@ -135,6 +138,8 @@ async function setupFixture(
         return { dispose: async () => {} };
       },
       synthetic: async (input: { sessionID: string; text: string; description?: string; delivery?: string; resume?: boolean }) => {
+        state.syntheticAttempts += 1;
+        if (state.failSynthetic === true) throw new Error("synthetic admission refused");
         if (state.hangSynthetic === true) {
           await new Promise<never>(() => {});
         }
@@ -509,7 +514,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
-  test("observe and block modes send no synthetic notice", async () => {
+  test("observe mode and the block action send no synthetic notice", async () => {
     const observe = await setupFixture({ mode: "observe" });
     try {
       observe.percent = 97;
@@ -533,7 +538,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
-  test("a hung synthetic notice fails open within the hook budget", { timeout: 5000 }, async () => {
+  test("a hung synthetic notice fails open within the hook budget and is not retried (indeterminate)", { timeout: 5000 }, async () => {
     const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100 });
     try {
       fx.percent = 90;
@@ -542,6 +547,83 @@ describe("plugin gate wiring (fake ctx)", () => {
       assert.ok(scoped);
       await scoped.cb(fakeEvent());
       assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      // Timeout is indeterminate (the admission may still land), so the
+      // same state is not re-notified on the next step.
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a rejected synthetic notice is retried on the next identical step", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      fx.failSynthetic = true;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+      assert.equal(fx.synthetics.length, 0);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 2);
+      delete fx.failSynthetic;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 1);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 3);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a stale warn hook sends no notice after provider-switch removal intervened", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    const latePut = deferred();
+    const lateRemove = deferred();
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      const cleanup = fx.hooks.find((h) => h.opts === undefined);
+      assert.ok(hook && cleanup);
+      fx.percent = 90;
+      fx.putDelay = latePut.pending;
+      fx.removeDelay = lateRemove.pending;
+      const pending = hook.cb(fakeEvent());
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      // Provider switch removes the entry, but the removal itself hangs:
+      // the session state is still present (and cleared) when the stale
+      // warn hook resumes from its late put.
+      const cleanupPending = cleanup.cb(fakeEvent("ses_fixture", "anthropic", "claude"));
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      latePut.release();
+      await pending;
+      assert.equal(fx.synthetics.length, 0);
+      assert.equal(fx.syntheticAttempts, 0);
+      lateRemove.release();
+      await cleanupPending;
+      assert.equal(fx.entries.has("ses_fixture"), false);
+    } finally {
+      latePut.release();
+      lateRemove.release();
+      fx.cleanup();
+    }
+  });
+
+  test("block mode notifies at the warn threshold but not on the block action", async (t) => {
+    const fx = await setupFixture({ mode: "block", usageTtlSeconds: 10, usageHardStaleSeconds: 3600 });
+    try {
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 1);
+      now += 12_000;
+      fx.percent = 97;
+      await assert.rejects(scoped.cb(fakeEvent()));
+      assert.equal(fx.synthetics.length, 1);
     } finally {
       fx.cleanup();
     }

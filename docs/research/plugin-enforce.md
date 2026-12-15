@@ -491,7 +491,13 @@ the implementation commit message:
    model step in the same execution — the dedup key prevents a
    notice loop (probed: exactly one synthetic, two hook
    evaluations, then idle). `observe`/`off` never send notices;
-   block mode relies on its thrown error, not a notice.
+   in block mode the warn/blind transitions notify the same way,
+   only the block action itself relies on its thrown error. Dedup
+   is in-memory per plugin instance (a reload may repeat a notice
+   for the same state) and excludes observed/validity timestamps
+   (a new reset time does notify). A rejected admission retries
+   on the next step; a timed-out admission is treated as possibly
+   admitted and is not retried for the same state.
 2. **Block error presentation** in TUI (CLI-proven in spike).
 3. **Coverage**: tool-driven continuations still pass the context
    hook; a child/subagent session is gated identically; switching
