@@ -24,6 +24,7 @@ export type GoUsageErrorKind =
   | "invalid_url"
   | "invalid_payload"
   | "network"
+  | "timeout"
   | `http_${number}`;
 
 export class GoUsageError extends Error {
@@ -118,6 +119,12 @@ export type FetchFunction = (
   init?: { headers?: Record<string, string>; signal?: AbortSignal },
 ) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
+function usageTransportError(err: unknown, signal: AbortSignal | undefined, phase: string): GoUsageError {
+  const name = err instanceof Error ? err.name : "Error";
+  const kind = signal?.aborted || name === "AbortError" || name === "TimeoutError" ? "timeout" : "network";
+  return new GoUsageError(`go usage: ${phase} failed (${name})`, kind);
+}
+
 /**
  * The Bearer key must never travel over plaintext HTTP or to an
  * arbitrary origin by config accident: require https, with a loopback
@@ -164,8 +171,7 @@ export async function fetchGoUsage(input: {
       ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
   } catch (err) {
-    const name = err instanceof Error ? err.name : "Error";
-    throw new GoUsageError(`go usage: GET failed (${name})`, "network");
+    throw usageTransportError(err, input.signal, "GET");
   }
   if (res.status === 401) {
     throw new GoUsageError("go usage: unauthorized (401) — check the API key", "unauthorized");
@@ -179,9 +185,15 @@ export async function fetchGoUsage(input: {
   if (!res.ok) {
     throw new GoUsageError(`go usage: GET failed with HTTP ${res.status}`, `http_${res.status}`);
   }
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    throw usageTransportError(err, input.signal, "response body");
+  }
   let payload: unknown;
   try {
-    payload = JSON.parse(await res.text());
+    payload = JSON.parse(text);
   } catch {
     throw new GoUsageError("go usage: non-JSON payload", "invalid_payload");
   }

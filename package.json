@@ -22,10 +22,11 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint src tests packages/opencode-plugin/src",
     "test": "tsc -p tsconfig.json && node --test dist/tests/",
-    "verify": "npm run typecheck && npm run lint && npm run test && npm run build"
+    "verify": "npm run typecheck && npm run lint && npm run test && npm run build",
+    "verify:plugin-compiled": "node --input-type=module -e \"import assert from 'node:assert/strict'; import plugin from './dist/packages/opencode-plugin/src/index.js'; assert.equal(plugin.id, 'modeltally'); assert.equal(typeof plugin.setup, 'function');\""
   },
   "devDependencies": {
-    "@opencode/plugin": "^2.5.1",
+    "@opencode/plugin": "2.5.1",
     "@types/node": "^26.0.0",
     "eslint": "^9.0.0",
     "typescript": "^5.9.0",

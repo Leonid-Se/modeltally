@@ -7,6 +7,7 @@
 
 import {
   flooredPercentOf,
+  percentFloorScaled,
   type ProviderUsageSnapshot,
 } from "./reconcile.js";
 
@@ -22,6 +23,7 @@ export interface QuotaWindowPolicy {
 export interface QuotaSourcePolicy {
   readonly providerId: string;
   readonly windows: readonly QuotaWindowPolicy[];
+  readonly spendWindows: readonly string[];
 }
 
 /** v1 registers only Go: rolling/weekly required, monthly optional. */
@@ -32,6 +34,7 @@ export const GO_QUOTA_POLICY: QuotaSourcePolicy = {
     { key: "weekly", required: true },
     { key: "monthly", required: false },
   ],
+  spendWindows: ["rolling", "weekly", "monthly"],
 };
 
 export interface GateThresholds {
@@ -62,7 +65,7 @@ export interface UsageFetcherPort {
 }
 
 export interface UsageCachePort {
-  load(): Promise<UsageCacheEntry | undefined>;
+  load(identity: CacheIdentity, nowMs: number, ttlMs: number, negativeCacheMs: number): Promise<UsageCacheEntry | undefined>;
   save(entry: UsageCacheEntry): Promise<void>;
 }
 
@@ -73,28 +76,106 @@ export interface GateSnapshotResult {
   readonly errorKind?: string;
 }
 
-function identityEquals(a: CacheIdentity, b: CacheIdentity): boolean {
+export function cacheIdentityEquals(a: CacheIdentity, b: CacheIdentity): boolean {
   return (
     a.endpointUrl === b.endpointUrl &&
     a.keySource === b.keySource &&
-    (a.sourceDbPath ?? "") === (b.sourceDbPath ?? "") &&
-    (a.credentialLabel ?? "") === (b.credentialLabel ?? "")
+    a.sourceDbPath === b.sourceDbPath &&
+    a.credentialLabel === b.credentialLabel
   );
 }
 
-function validSnapshot(s: ProviderUsageSnapshot | undefined): s is ProviderUsageSnapshot {
-  if (s === undefined || !Number.isFinite(s.capturedAtMs)) return false;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function validTime(value: unknown): value is number {
+  return typeof value === "number" && value >= 0 && value <= 8_640_000_000_000_000;
+}
+
+function validCacheIdentity(identity: unknown): identity is CacheIdentity {
+  if (!isRecord(identity) || !isNonEmptyString(identity.endpointUrl) || !isNonEmptyString(identity.keySource) ||
+      (identity.sourceDbPath !== undefined && !isNonEmptyString(identity.sourceDbPath)) ||
+      (identity.credentialLabel !== undefined && typeof identity.credentialLabel !== "string")) {
+    return false;
+  }
+  try {
+    const url = new URL(identity.endpointUrl);
+    return (url.protocol === "https:" || url.protocol === "http:") &&
+      url.username === "" && url.password === "" && url.search === "" && url.hash === "";
+  } catch {
+    return false;
+  }
+}
+
+function isErrorKind(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value);
+}
+
+function validSnapshot(s: unknown): s is ProviderUsageSnapshot {
+  if (!isRecord(s) || !validTime(s.capturedAtMs)) return false;
   if (!Array.isArray(s.windows) || s.windows.length === 0) return false;
   return s.windows.every(
     (w) =>
-      typeof w.key === "string" &&
+      isRecord(w) &&
+      isNonEmptyString(w.key) &&
+      typeof w.status === "string" &&
       typeof w.percent === "number" &&
       Number.isFinite(w.percent) &&
       w.percent >= 0 &&
       w.percent <= 100 &&
-      (w.resetsAtMs === undefined ||
-        (Number.isFinite(w.resetsAtMs) && Math.abs(w.resetsAtMs) <= 8_640_000_000_000_000)),
+      (w.resetsAtMs === undefined || validTime(w.resetsAtMs)),
   );
+}
+
+export function validatedUsageCacheEntry(
+  entry: unknown, nowMs: number, identity?: CacheIdentity,
+): UsageCacheEntry | undefined {
+  if (!isRecord(entry) || !validCacheIdentity(entry.identity)) return undefined;
+  if (identity !== undefined && !cacheIdentityEquals(entry.identity, identity)) {
+    return undefined;
+  }
+  const { snapshot, fetchedAtMs, expiresAtMs, lastError } = entry;
+  if (fetchedAtMs !== undefined && !validTime(fetchedAtMs)) return undefined;
+  if (snapshot !== undefined &&
+      (!validSnapshot(snapshot) || (fetchedAtMs !== undefined && fetchedAtMs !== snapshot.capturedAtMs))) {
+    return undefined;
+  }
+  const capturedAtMs = fetchedAtMs ?? snapshot?.capturedAtMs;
+  if (capturedAtMs !== undefined && (!validTime(capturedAtMs) || capturedAtMs > nowMs + 60_000)) {
+    return undefined;
+  }
+  if (expiresAtMs !== undefined && !validTime(expiresAtMs)) return undefined;
+  if (lastError !== undefined &&
+      (!isRecord(lastError) || !isErrorKind(lastError.kind) ||
+        !validTime(lastError.atMs) || lastError.atMs > nowMs + 60_000)) {
+    return undefined;
+  }
+  if (snapshot === undefined && lastError === undefined) return undefined;
+  return entry as unknown as UsageCacheEntry;
+}
+
+/** Compare only entries already validated for the same identity. */
+export function compareUsageCacheEntries(a: UsageCacheEntry, b: UsageCacheEntry): number {
+  const observedAt = (entry: UsageCacheEntry) =>
+    entry.fetchedAtMs ?? entry.snapshot?.capturedAtMs ?? entry.lastError?.atMs ?? 0;
+  return observedAt(a) - observedAt(b) || (a.lastError?.atMs ?? 0) - (b.lastError?.atMs ?? 0);
+}
+
+export function isFreshUsageCacheEntry(entry: UsageCacheEntry | undefined, nowMs: number, ttlMs: number): boolean {
+  if (entry?.snapshot === undefined) return false;
+  const ageMs = nowMs - entry.snapshot.capturedAtMs;
+  return ageMs >= 0 && ageMs < ttlMs &&
+    !entry.snapshot.windows.some((w) => w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs);
+}
+
+export function isFreshUsageError(entry: UsageCacheEntry | undefined, nowMs: number, ttlMs: number): boolean {
+  const atMs = entry?.lastError?.atMs;
+  return atMs !== undefined && atMs <= nowMs && nowMs - atMs < ttlMs;
 }
 
 /**
@@ -106,24 +187,24 @@ export function snapshotFromCacheEntry(
   identity: CacheIdentity,
   nowMs: number,
   hardStaleMs: number,
+  ttlMs: number,
 ): GateSnapshotResult | undefined {
-  if (entry === undefined || !identityEquals(entry.identity, identity)) return undefined;
-  if (entry.snapshot === undefined || !validSnapshot(entry.snapshot)) return undefined;
-  const fetchedAtMs = entry.fetchedAtMs ?? entry.snapshot.capturedAtMs;
-  if (fetchedAtMs > nowMs + 60_000) return undefined;
-  const ageMs = nowMs - fetchedAtMs;
-  if (ageMs < 0 || ageMs > hardStaleMs) return undefined;
-  return {
-    snapshot: entry.snapshot,
-    staleAgeMs: ageMs,
-    ...(entry.lastError !== undefined ? { errorKind: entry.lastError.kind } : {}),
-  };
+  entry = validatedUsageCacheEntry(entry, nowMs, identity);
+  if (entry === undefined) return undefined;
+  const error = entry.lastError !== undefined && entry.lastError.atMs <= nowMs
+    ? { errorKind: entry.lastError.kind }
+    : undefined;
+  if (entry.snapshot === undefined) return error;
+  const ageMs = nowMs - entry.snapshot.capturedAtMs;
+  if (ageMs < 0 || ageMs > hardStaleMs) return error;
+  const staleAgeMs = isFreshUsageCacheEntry(entry, nowMs, ttlMs) ? 0 : ageMs;
+  return { snapshot: entry.snapshot, staleAgeMs, ...error };
 }
 
 function errorKindOf(err: unknown): string {
   if (err !== null && typeof err === "object") {
     const kind = (err as { kind?: unknown }).kind;
-    if (typeof kind === "string" && kind !== "") return kind;
+    if (isErrorKind(kind)) return kind;
     const name = (err as { name?: unknown }).name;
     if (name === "AbortError" || name === "TimeoutError") return "timeout";
   }
@@ -135,9 +216,7 @@ function errorKindOf(err: unknown): string {
  * with TTL, hard staleness, negative caching and monotonic saves.
  * Cache I/O is best-effort: a load/save failure never discards a
  * valid fetch and never throws out of this function for cache
- * reasons. Single-flight lives in the caller (plugin); the fetch
- * deadline (when given) is enforced here by race + abort, falling
- * back to a stale snapshot within hard staleness on timeout.
+ * reasons. The caller owns single-flight and enforces the deadline.
  */
 export async function getGateSnapshot(input: {
   readonly fetcher: UsageFetcherPort;
@@ -148,55 +227,36 @@ export async function getGateSnapshot(input: {
   readonly hardStaleMs: number;
   readonly negativeCacheMs: number;
   readonly signal?: AbortSignal;
-  readonly deadlineMs?: number;
 }): Promise<GateSnapshotResult> {
   const { nowMs, ttlMs, hardStaleMs, negativeCacheMs, identity } = input;
   let entry: UsageCacheEntry | undefined;
   try {
-    entry = await input.cache.load();
+    entry = validatedUsageCacheEntry(await input.cache.load(identity, nowMs, ttlMs, negativeCacheMs), nowMs, identity);
   } catch {
     entry = undefined;
   }
-  if (entry !== undefined && !identityEquals(entry.identity, identity)) {
-    entry = undefined;
-  }
-  if (entry !== undefined && entry.snapshot !== undefined && !validSnapshot(entry.snapshot)) {
-    entry = undefined;
-  }
-  const fetchedAtMs = entry?.fetchedAtMs ?? entry?.snapshot?.capturedAtMs;
-  // Clock guard: a future-dated entry is discarded, never timeless.
-  if (fetchedAtMs !== undefined && fetchedAtMs > nowMs + 60_000) {
-    entry = undefined;
-  }
   const snapshot = entry?.snapshot;
-  const ageMs =
-    snapshot !== undefined && fetchedAtMs !== undefined ? nowMs - fetchedAtMs : undefined;
+  const ageMs = snapshot === undefined ? undefined : nowMs - snapshot.capturedAtMs;
   // Freshness is age-based (stored expiresAtMs is advisory only and
   // never extends past hard staleness), and a snapshot whose window
   // already reset is never fresh (§5.2 rule 3) — refetch instead.
-  const resetExpired =
-    snapshot?.windows.some((w) => w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) ?? false;
   if (
     snapshot !== undefined &&
     ageMs !== undefined &&
-    ageMs >= 0 &&
-    ageMs < ttlMs &&
     ageMs <= hardStaleMs &&
-    !resetExpired
+    isFreshUsageCacheEntry(entry, nowMs, ttlMs)
   ) {
     return { snapshot, staleAgeMs: 0 };
   }
   const lastError = entry?.lastError;
-  const negativeFresh =
-    lastError !== undefined && nowMs - lastError.atMs >= 0 && nowMs - lastError.atMs < negativeCacheMs;
   const staleUsable =
     snapshot !== undefined && ageMs !== undefined && ageMs >= 0 && ageMs <= hardStaleMs
       ? snapshot
       : undefined;
-  if (negativeFresh) {
+  if (lastError !== undefined && isFreshUsageError(entry, nowMs, negativeCacheMs)) {
     return staleUsable !== undefined
-      ? { snapshot: staleUsable, staleAgeMs: ageMs ?? 0, errorKind: lastError?.kind }
-      : { errorKind: lastError?.kind ?? "fetch_failed" };
+      ? { snapshot: staleUsable, staleAgeMs: ageMs ?? 0, errorKind: lastError.kind }
+      : { errorKind: lastError.kind };
   }
   // Monotonic save: re-read at save time so a later-completing
   // older fetch cannot clobber a newer stored observation (the
@@ -205,42 +265,19 @@ export async function getGateSnapshot(input: {
   const saveMonotonic = async (candidate: UsageCacheEntry): Promise<void> => {
     let current: UsageCacheEntry | undefined;
     try {
-      current = await input.cache.load();
+      current = validatedUsageCacheEntry(await input.cache.load(identity, nowMs, ttlMs, negativeCacheMs), nowMs, identity);
     } catch {
       current = undefined;
     }
-    const currentFetched =
-      current !== undefined && identityEquals(current.identity, identity)
-        ? (current.fetchedAtMs ?? current.snapshot?.capturedAtMs)
-        : undefined;
-    const candidateFetched = candidate.fetchedAtMs ?? candidate.lastError?.atMs ?? 0;
-    if (currentFetched !== undefined && currentFetched > candidateFetched) return;
+    if (current !== undefined && compareUsageCacheEntries(current, candidate) > 0) return;
     await input.cache.save(candidate);
   };
   try {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const fetchPromise = input.fetcher.fetch({
+    const fresh = await input.fetcher.fetch({
       nowMs,
-      signal: input.signal ?? controller.signal,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
     });
-    let fresh: ProviderUsageSnapshot;
-    try {
-      if (input.deadlineMs !== undefined) {
-        const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            controller.abort();
-            reject(Object.assign(new Error("fetch deadline"), { kind: "timeout" }));
-          }, input.deadlineMs);
-        });
-        fresh = await Promise.race([fetchPromise, timeoutPromise]);
-      } else {
-        fresh = await fetchPromise;
-      }
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-    if (!validSnapshot(fresh)) {
+    if (!validSnapshot(fresh) || !validTime(nowMs) || fresh.capturedAtMs !== nowMs) {
       throw Object.assign(new Error("go usage: invalid snapshot"), { kind: "invalid_payload" });
     }
     const newEntry: UsageCacheEntry = {
@@ -290,8 +327,11 @@ export interface GateEvaluation {
   readonly staleAgeMs?: number;
 }
 
-function thresholdScaled(percent: number): bigint {
-  return BigInt(Math.round(percent * 1_000_000));
+function validGateThresholds(thresholds: unknown): thresholds is GateThresholds {
+  if (!isRecord(thresholds)) return false;
+  const { warnRemainingPercent: warn, blockRemainingPercent: block } = thresholds;
+  return typeof warn === "number" && warn > 0 && warn <= 100 &&
+    typeof block === "number" && block >= 0 && block < warn;
 }
 
 /**
@@ -313,6 +353,9 @@ export function evaluateUsageGate(input: {
   readonly staleAgeMs?: number;
 }): GateEvaluation {
   const { nowMs, thresholds, policy, ttlMs } = input;
+  if (!validGateThresholds(thresholds)) {
+    throw new RangeError("Invalid quota thresholds: require 0 ≤ block < warn ≤ 100");
+  }
   if (input.snapshot === undefined) {
     return {
       decision: "allow",
@@ -333,6 +376,7 @@ export function evaluateUsageGate(input: {
   const resetsAtByWindow: Record<string, number> = {};
   let partialBlind = false;
   for (const win of policy.windows) {
+    if (!policy.spendWindows.includes(win.key)) continue;
     const w = byKey.get(win.key);
     if (w === undefined) {
       windowStates[win.key] = win.required ? "blind" : "absent";
@@ -362,8 +406,8 @@ export function evaluateUsageGate(input: {
     }
     bounds[win.key] = flooredPercentOf(w.percent).remainingBoundScaled;
   }
-  const warnScaled = thresholdScaled(thresholds.warnRemainingPercent);
-  const blockScaled = thresholdScaled(thresholds.blockRemainingPercent);
+  const warnScaled = percentFloorScaled(thresholds.warnRemainingPercent);
+  const blockScaled = percentFloorScaled(thresholds.blockRemainingPercent);
   let tightestWindow: string | undefined;
   let tightestBound: bigint | undefined;
   let decision: GateDecision = "allow";
@@ -431,6 +475,25 @@ export interface GateEvaluationRecord {
   readonly windows: readonly GateEvaluationRecordWindow[];
   readonly partialBlind: boolean;
   readonly staleAgeMs?: number;
+}
+
+export function isGateEvaluationRecord(value: unknown): value is GateEvaluationRecord {
+  if (!isRecord(value) || value.v !== 1) return false;
+  const { atMs, mode, providerId, modelId, decision, reason, thresholds, windows, partialBlind, staleAgeMs } = value;
+  if (!validTime(atMs) || !isNonEmptyString(providerId) || !isNonEmptyString(modelId) ||
+      typeof partialBlind !== "boolean" || (staleAgeMs !== undefined && !validTime(staleAgeMs)) ||
+      !validGateThresholds(thresholds) || !Array.isArray(windows) ||
+      (mode !== "warn" && mode !== "block" && mode !== "observe" && mode !== "off") ||
+      (decision !== "allow" && decision !== "warn" && decision !== "block") ||
+      (reason !== "quota_unknown" && reason !== "block_threshold" && reason !== "warn_threshold" &&
+        reason !== "partial_blind" && reason !== "within_thresholds")) return false;
+  return windows.every((window: unknown) => {
+    if (!isRecord(window) || !isNonEmptyString(window.key)) return false;
+    const { state, remainingBoundScaled: bound } = window;
+    if (state === "blind" || state === "absent") return bound === undefined;
+    return (state === "usable" || state === "fresh_no_reset") &&
+      typeof bound === "string" && /^(0|[1-9]\d{0,8})$/.test(bound) && Number(bound) <= 100_000_000;
+  });
 }
 
 /**
@@ -512,12 +575,15 @@ export function summarizeGateEvaluations(
     { providerId: string; modelId: string; evaluations: number; warnDecisions: number; blockDecisions: number }
   >();
   const minBound = new Map<string, bigint>();
+  let total = 0;
   let blind = 0;
   let stale = 0;
   let unknown = 0;
   let firstAtMs: number | undefined;
   let lastAtMs: number | undefined;
   for (const r of records) {
+    if (!isGateEvaluationRecord(r)) continue;
+    total += 1;
     const md = `${r.mode}:${r.decision}`;
     byModeDecision[md] = (byModeDecision[md] ?? 0) + 1;
     byReason[r.reason] = (byReason[r.reason] ?? 0) + 1;
@@ -546,7 +612,6 @@ export function summarizeGateEvaluations(
     firstAtMs = firstAtMs === undefined ? r.atMs : Math.min(firstAtMs, r.atMs);
     lastAtMs = lastAtMs === undefined ? r.atMs : Math.max(lastAtMs, r.atMs);
   }
-  const total = records.length;
   const share = (n: number) => (total === 0 ? 0 : n / total);
   return {
     total,
@@ -571,12 +636,13 @@ export function replayWouldDecisions(
   records: readonly GateEvaluationRecord[],
   thresholds: GateThresholds,
 ): { readonly allow: number; readonly warn: number; readonly block: number } {
-  const warnScaled = thresholdScaled(thresholds.warnRemainingPercent);
-  const blockScaled = thresholdScaled(thresholds.blockRemainingPercent);
+  const warnScaled = percentFloorScaled(thresholds.warnRemainingPercent);
+  const blockScaled = percentFloorScaled(thresholds.blockRemainingPercent);
   let allow = 0;
   let warn = 0;
   let block = 0;
   for (const r of records) {
+    if (!isGateEvaluationRecord(r)) continue;
     let decision: GateDecision = "allow";
     for (const w of r.windows) {
       if (w.state !== "usable" && w.state !== "fresh_no_reset") continue;

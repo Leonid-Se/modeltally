@@ -49,8 +49,17 @@ export type RemainingBound = bigint;
 
 export const FULL_PERCENT_SCALED_VALUE = 100_000_000n;
 
+export function percentFloorScaled(percent: number): bigint {
+  const scale = Number(PERCENT_SCALE);
+  const scaled = Math.round(percent * scale);
+  // Compare before accepting an upward-rounded value; this also keeps
+  // exact scaled inputs whose multiplication lands slightly below an integer.
+  return BigInt(scaled / scale > percent ? scaled - 1 : scaled);
+}
+
 export function flooredPercentOf(percent: number): FlooredPercent {
-  const lowerScaled = BigInt(Math.round(percent * 1_000_000));
+  // Round used down, so rounding cannot understate the remaining upper bound.
+  const lowerScaled = percentFloorScaled(percent);
   const clampedLower =
     lowerScaled < 0n ? 0n : lowerScaled > FULL_PERCENT_SCALED_VALUE ? FULL_PERCENT_SCALED_VALUE : lowerScaled;
   return {

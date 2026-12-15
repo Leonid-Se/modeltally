@@ -141,6 +141,20 @@ describe("Go usage fetch", () => {
     );
   });
 
+  test("fetch and body aborts are timeouts; stream and JSON failures differ", async () => {
+    const options = { apiKey: "k", capturedAtMs: 1 };
+    const body = (text: () => Promise<string>) => async () => ({ ok: true, status: 200, text });
+    const abort = async () => { throw new DOMException("abort", "AbortError"); };
+    await assert.rejects(fetchGoUsage({ ...options, fetchFn: abort }), { kind: "timeout" });
+    await assert.rejects(fetchGoUsage({ ...options, fetchFn: body(abort) }), { kind: "timeout" });
+    await assert.rejects(fetchGoUsage({
+      ...options, fetchFn: body(async () => { throw new TypeError("stream error"); }),
+    }), { kind: "network" });
+    await assert.rejects(fetchGoUsage({
+      ...options, fetchFn: body(async () => "<html>"),
+    }), { kind: "invalid_payload" });
+  });
+
   test("extra payload windows are preserved; invalid extras dropped", async () => {
     const snap = await fetchGoUsage({
       apiKey: "k",

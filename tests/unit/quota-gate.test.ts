@@ -94,6 +94,25 @@ describe("evaluateUsageGate decision table", () => {
     assert.equal(ev.remainingBoundsByWindow["rolling"], 5_100_000n);
   });
 
+  test("less than one scaled unit above the threshold still does not block", () => {
+    const ev = evaluate(snap([win("rolling", 94.9999996), win("weekly", 10)]));
+    assert.equal(ev.decision, "warn");
+    assert.equal(ev.remainingBoundsByWindow["rolling"], 5_000_001n);
+    assert.equal(evaluate(snap([win("rolling", 95), win("weekly", 10)])).decision, "block");
+  });
+
+  test("invalid thresholds throw a clear error even without quota data", () => {
+    for (const [warnRemainingPercent, blockRemainingPercent] of [
+      [0, 0], [-1, 0], [101, 5], [NaN, 5], [Infinity, 5],
+      [20, -1], [20, 20], [20, 21], [20, NaN], [20, Infinity],
+    ]) {
+      assert.throws(() => evaluateUsageGate({
+        nowMs: NOW, policy: GO_QUOTA_POLICY, ttlMs: TTL,
+        thresholds: { warnRemainingPercent: warnRemainingPercent!, blockRemainingPercent: blockRemainingPercent! },
+      }), /quota thresholds/);
+    }
+  });
+
   test("missing optional monthly is absent, never blind", () => {
     const ev = evaluate(snap([win("rolling", 10), win("weekly", 20)]));
     assert.equal(ev.windowStates["monthly"], "absent");
@@ -159,6 +178,17 @@ describe("evaluateUsageGate decision table", () => {
     assert.deepEqual(ev.unhandledWindows, ["yearly"]);
     assert.equal(ev.decision, "allow");
     assert.equal(ev.remainingBoundsByWindow["yearly"], undefined);
+  });
+
+  test("a known quota window which this spend does not consume cannot block or cause blindness", () => {
+    const policy = { ...GO_QUOTA_POLICY, spendWindows: ["rolling"] };
+    const reset = win("weekly", 99);
+    for (const windows of [[win("rolling", 10), reset], [win("rolling", 10)]]) {
+      const evaluation = evaluateUsageGate({ snapshot: snap(windows), nowMs: NOW, thresholds, policy, ttlMs: TTL });
+      assert.equal(evaluation.decision, "allow");
+      assert.equal(evaluation.partialBlind, false);
+      assert.deepEqual(evaluation.unhandledWindows, []);
+    }
   });
 
   test("no snapshot is quota_unknown with allow decision", () => {
@@ -244,7 +274,7 @@ const baseInput = {
 
 describe("getGateSnapshot", () => {
   test("fresh cache hit performs no fetch", async () => {
-    const cached = snap([win("rolling", 10), win("weekly", 20)]);
+    const cached = snap([win("rolling", 10), win("weekly", 20)], NOW - 1000);
     const cache = new FakeCache({
       identity,
       snapshot: cached,
@@ -290,7 +320,7 @@ describe("getGateSnapshot", () => {
   });
 
   test("fetch failure serves stale within hard limit, labelled", async () => {
-    const cached = snap([win("rolling", 10), win("weekly", 20)]);
+    const cached = snap([win("rolling", 10), win("weekly", 20)], NOW - TTL - 5000);
     const cache = new FakeCache({
       identity,
       snapshot: cached,
@@ -358,6 +388,38 @@ describe("getGateSnapshot", () => {
     assert.equal(out.snapshot?.windows[0]?.percent, 44);
   });
 
+  test("invalid identity, timestamps and non-object windows are discarded before fetch", async () => {
+    const snapshot = snap([win("rolling", 10)]);
+    const valid = { identity, snapshot, fetchedAtMs: NOW };
+    for (const invalid of [
+      null,
+      { ...valid, identity: null },
+      { ...valid, identity: { ...identity, sourceDbPath: 123 } },
+      { ...valid, fetchedAtMs: Number.NaN },
+      { ...valid, expiresAtMs: Number.POSITIVE_INFINITY },
+      { ...valid, fetchedAtMs: NOW - 1 },
+      { ...valid, snapshot: { ...snapshot, capturedAtMs: NOW + 120_000 } },
+      { ...valid, snapshot: { ...snapshot, windows: [null] } },
+      { ...valid, snapshot: { ...snapshot, windows: [win("rolling", 10, 9e15)] } },
+    ]) {
+      const cache = new FakeCache(invalid as UsageCacheEntry);
+      const { fetcher, state } = fakeFetcher(snapshot);
+      assert.equal((await getGateSnapshot({ ...baseInput, cache, fetcher, nowMs: NOW })).snapshot, snapshot);
+      assert.equal(state.calls, 1, JSON.stringify(invalid));
+      assert.deepEqual(cache.entry?.snapshot, snapshot);
+    }
+  });
+
+  test("fresh snapshots must use the exact clock reading supplied to the fetcher", async () => {
+    for (const capture of [NOW - 1, NOW + 1, NOW + 120_000]) {
+      const cache = new FakeCache();
+      const { fetcher } = fakeFetcher(snap([win("rolling", 99)], capture));
+      const out = await getGateSnapshot({ ...baseInput, cache, fetcher, nowMs: NOW });
+      assert.deepEqual(out, { errorKind: "invalid_payload" });
+      assert.deepEqual(cache.entry?.lastError, { kind: "invalid_payload", atMs: NOW });
+    }
+  });
+
   test("cache save failure never discards a valid fetch", async () => {
     const cache = new FakeCache();
     cache.failSave = true;
@@ -378,7 +440,7 @@ describe("getGateSnapshot", () => {
   test("monotonic save: newer stored entry is not clobbered by older fetch", async () => {
     const cache = new FakeCache({
       identity,
-      snapshot: snap([win("rolling", 10), win("weekly", 20)]),
+      snapshot: snap([win("rolling", 10), win("weekly", 20)], NOW + 30_000),
       fetchedAtMs: NOW + 30_000,
       expiresAtMs: NOW - 1,
     });
@@ -400,7 +462,7 @@ describe("getGateSnapshot", () => {
     const slowCall = getGateSnapshot({ ...baseInput, cache, fetcher: slowFetcher, nowMs: NOW });
     const fast = await getGateSnapshot({
       ...baseInput, cache, nowMs: NOW + 5000,
-      fetcher: { fetch: async () => snap([win("rolling", 10), win("weekly", 10)]) },
+      fetcher: { fetch: async ({ nowMs }) => snap([win("rolling", 10), win("weekly", 10)], nowMs) },
     });
     assert.equal(fast.snapshot?.windows[0]?.percent, 10);
     release?.(snap([win("rolling", 90), win("weekly", 10)]));
@@ -447,24 +509,23 @@ describe("getGateSnapshot", () => {
     assert.equal(out.snapshot?.windows[0]?.percent, 3);
   });
 
-  test("deadline timeout falls back to stale snapshot with timeout kind", async () => {
+  test("passes the caller's signal through and falls back on abort", async () => {
     const cache = new FakeCache({
       identity,
-      snapshot: snap([win("rolling", 10), win("weekly", 20)]),
+      snapshot: snap([win("rolling", 10), win("weekly", 20)], NOW - TTL - 5000),
       fetchedAtMs: NOW - TTL - 5000,
       expiresAtMs: NOW - 5000,
     });
-    const hanging: UsageFetcherPort = {
-      fetch: ({ signal }) =>
-        new Promise((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            const err = new Error("aborted");
-            err.name = "AbortError";
-            reject(err);
-          });
-        }),
+    const controller = new AbortController();
+    const fetcher: UsageFetcherPort = {
+      fetch: async ({ signal }) => {
+        assert.equal(signal, controller.signal);
+        controller.abort();
+        signal?.throwIfAborted();
+        return snap([win("rolling", 99)]);
+      },
     };
-    const out = await getGateSnapshot({ ...baseInput, cache, fetcher: hanging, nowMs: NOW, deadlineMs: 50 });
+    const out = await getGateSnapshot({ ...baseInput, cache, fetcher, nowMs: NOW, signal: controller.signal });
     assert.equal(out.snapshot?.windows[0]?.percent, 10);
     assert.equal(out.errorKind, "timeout");
     assert.ok((out.staleAgeMs ?? 0) > TTL);
