@@ -242,6 +242,40 @@ Not probed here (needs interactive hosts): TUI slot rendering
 running app was not driven), web loading, TUI-part fs access,
 TSX entry loading for the TUI part. All are Phase-0 spikes (§6).
 
+### 2.4 S-GUI-1 partial probe (main session, 2026-12-16)
+
+Budget-side half of S-GUI-1 executed in Temp (`sgui1-probe-20261216`,
+owner-visible render half still pending):
+
+1. **Build works.** Minimal package (`src/gui.tsx` claiming
+   `ComposerPill` with label `MT-PROBE weekly 4%`, tone
+   `warning`, one static row, plus a `TitlebarItem`) built with
+   the SDK `gui()` Vite helper (Temp deps: `vite@^6`,
+   `vite-plugin-solid@^2`, `solid-js`, `@opencode/plugin@2.5.1`)
+   → `dist/gui-experimental.cjs`, 451 bytes, `require(
+   "@opencode/plugin/gui")` external as designed.
+2. **`Host.resolve` verified by execution.** `exports:
+   {".": "./src/index.ts", "./gui-experimental":
+   "./dist/gui-experimental.cjs"}` resolves both `server` and
+   `gui` entrypoints; `packageID` = package name.
+3. **Server serving works — with a server part.** An isolated
+   `opencode serve` (Temp XDG profile, project config pointing
+   at the package) loaded the plugin, and
+   `client.plugin.gui({id: "<packageID>"})` returned the bundle
+   (revision hash, code length matches the built file).
+   A **GUI-only package (no server entry) is not activatable**:
+   `plugin.gui` answered `PluginNotFoundError` until a minimal
+   server stub with the same `Plugin.define` id was added —
+   config-plugin GUI parts ride on an active server part.
+   `plugin.list` returned `[]` throughout despite loading.
+4. **Not yet probed:** actual desktop-app rendering (pill above
+   the composer, popover rows, cleanup on disable) and the
+   in-window RPC sub-probe. The Temp project is left prepared
+   for the owner's visual check: open
+   `Temp/opencode/sgui1-probe-20261216/project` in the desktop
+   app (its `opencode.jsonc` registers the probe package) and
+   look above the composer for `MT-PROBE weekly 4%`.
+
 ## 3. Surface inventory per host client
 
 ### 3.1 Terminal TUI
