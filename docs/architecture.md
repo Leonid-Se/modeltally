@@ -19,7 +19,7 @@ src/
   cli/          command line entry point
   index.ts      public API of the core
 packages/
-  opencode-plugin/   added when the plugin implementation appears
+  opencode-plugin/   OpenCode server plugin for the Go quota gate
 tests/
   unit/         domain rules, no filesystem or network in the domain
   integration/  generated SQLite databases (WAL, live writer, paths)
@@ -263,8 +263,8 @@ for `peak_multiplier` (separate decision, with partial pricing).
   first code commit. Linux support is guarded by CI, not yet a
   support promise. A nightly schema-check workflow
   (`.github/workflows/schema-nightly.yml`) diffs the latest
-  OpenCode database schema against the pinned snapshot; Plugin
-  API surface diffing does not exist yet (no plugin).
+  OpenCode database schema against the pinned snapshot. The plugin
+  pins the supported host version and reports version drift as inert.
 - Domain unit/golden tests touch no filesystem or network
   (enforced by an import lint rule); integration tests build
   temporary databases in code, including WAL, a live writer,
