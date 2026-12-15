@@ -108,18 +108,26 @@ export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
   if (latestDateRule !== undefined) {
     factor = Math.round((factor / 10_000) * latestDateRule.factorScaled);
   }
-  const day = WEEKDAY[new Date(atMs).getUTCDay()] as string;
+  const dayIdx = new Date(atMs).getUTCDay();
+  const day = WEEKDAY[dayIdx] as string;
+  const prevDay = WEEKDAY[(dayIdx + 6) % 7] as string;
   const minutes = minutesOfDayUtc(atMs);
   for (const rule of model.timeMultipliers) {
     const days = rule.utcDays.map((d) => WEEKDAY[d]);
-    if (!days.includes(day as (typeof WEEKDAY)[number])) continue;
     const inWindow = rule.utcWindows.some((w) => {
       const start = parseHhMm(w.start);
       const end = parseHhMm(w.end);
-      // Windows crossing midnight (e.g. 23:00–01:00) wrap around.
-      return start <= end
-        ? minutes >= start && minutes < end
-        : minutes >= start || minutes < end;
+      if (start <= end) {
+        return days.includes(day as (typeof WEEKDAY)[number]) && minutes >= start && minutes < end;
+      }
+      // Windows crossing midnight (e.g. Mon 23:00–01:00) belong to the
+      // START day: the post-midnight part applies on the NEXT day only
+      // when the previous day is listed, never on the listed day's own
+      // early morning (that spillover belongs to the previous day).
+      return (
+        (days.includes(day as (typeof WEEKDAY)[number]) && minutes >= start) ||
+        (days.includes(prevDay as (typeof WEEKDAY)[number]) && minutes < end)
+      );
     });
     if (inWindow) factor = Math.round((factor / 10_000) * rule.factorScaled);
   }
@@ -192,31 +200,35 @@ export function priceMessage(input: {
   }
   const latestMode = input.options.snapshotMode === "latest";
   const fallbackMode = input.options.sourceMode === "fallback_latest";
-  // Snapshot selection is per model and pinned to the billing
-  // provider's source unless fallback was explicitly requested:
-  // among eligible snapshots (newest first), the first one that
-  // resolves provider+model wins; a missing rate kind in the pinned
-  // catalog stays unknown instead of borrowing another catalog.
+  // Snapshot selection is pinned to the billing provider's source
+  // unless fallback was explicitly requested. Within each source the
+  // NEWEST eligible snapshot is the one in effect: if it no longer
+  // lists the model, the model is gone from that source — older
+  // same-source snapshots are NOT consulted, so a removed model can
+  // never be silently priced at_time from a stale snapshot. Fallback
+  // mode may still resolve in other sources (labelled assumption);
+  // a missing rate kind in the pinned catalog stays unknown instead
+  // of borrowing another catalog.
   const eligibleAll = [...input.snapshots]
     .filter((s) => latestMode || s.fetchedAtMs <= input.timestampMs)
     .sort((a, b) => b.fetchedAtMs - a.fetchedAtMs);
   const ownSource = sourceKindForProvider(input.providerId);
-  // Fallback still prefers the pinned source (newest first within
-  // each group); other sources are tried only after it.
-  const eligible = fallbackMode
-    ? [...eligibleAll.filter((s) => s.sourceKind === ownSource),
-       ...eligibleAll.filter((s) => s.sourceKind !== ownSource)]
-    : eligibleAll.filter((s) => s.sourceKind === ownSource);
+  const ownGroup = eligibleAll.filter((s) => s.sourceKind === ownSource);
+  const otherGroup = eligibleAll.filter((s) => s.sourceKind !== ownSource);
+  const eligible = fallbackMode ? [...ownGroup, ...otherGroup] : ownGroup;
   if (eligible.length === 0) {
     return { status: "unknown", reason: "before_first_snapshot" };
   }
   let snapshot: CatalogSnapshot | undefined;
   let model: ReturnType<typeof resolveCatalogModel>;
   const catalogProviderId = input.options.catalogProviderId ?? input.providerId;
-  for (const candidate of eligible) {
-    const resolved = resolveCatalogModel(candidate, catalogProviderId, input.modelId);
+  const groups = fallbackMode ? [ownGroup, otherGroup] : [ownGroup];
+  for (const group of groups) {
+    const newest = group[0];
+    if (newest === undefined) continue;
+    const resolved = resolveCatalogModel(newest, catalogProviderId, input.modelId);
     if (resolved !== undefined) {
-      snapshot = candidate;
+      snapshot = newest;
       model = resolved;
       break;
     }

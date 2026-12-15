@@ -308,6 +308,77 @@ describe("pricing engine", () => {
     if (result.status === "priced") assert.equal(result.snapshotId, zenSnap.id);
   });
 
+  test("model removed in the newest same-source snapshot is unknown, not stale at_time", () => {
+    const newer: CatalogSnapshot = {
+      ...snap,
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FEV"),
+      fetchedAtMs: FETCHED_AT + 10_000,
+      models: snap.models.filter((m) => m.modelId !== "glm-5.3"),
+    };
+    const removed = priceMessage({
+      counts: counts({ input: 100 }),
+      timestampMs: FETCHED_AT + 20_000,
+      providerId: "opencode-go", modelId: "glm-5.3",
+      snapshots: [snap, newer],
+      options: { reasoningUsesOutputRate: true },
+    });
+    assert.equal(removed.status, "unknown");
+    if (removed.status === "unknown") {
+      assert.equal(removed.reason, "unknown_model");
+      assert.equal(removed.snapshotId, newer.id);
+    }
+    // Explicit fallback may still resolve the model in another source,
+    // but only as a labelled assumption, never as at_time.
+    const mdSnap: CatalogSnapshot = {
+      ...newer,
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FEW"),
+      sourceKind: "modelsdev",
+      fetchedAtMs: FETCHED_AT + 5_000,
+      models: snap.models,
+    };
+    const viaFallback = priceMessage({
+      counts: counts({ input: 100 }),
+      timestampMs: FETCHED_AT + 20_000,
+      providerId: "opencode-go", modelId: "glm-5.3",
+      snapshots: [snap, newer, mdSnap],
+      options: { reasoningUsesOutputRate: true, sourceMode: "fallback_latest" },
+    });
+    assert.equal(viaFallback.status, "priced");
+    if (viaFallback.status === "priced") {
+      assert.equal(viaFallback.snapshotId, mdSnap.id);
+      assert.equal(viaFallback.pricingBasis, "fallback_assumption");
+    }
+  });
+
+  test("midnight-crossing time window belongs to its start day", () => {
+    const base = snap.models.find((m) => m.modelId === "deepseek-v4.1-flash");
+    assert.ok(base);
+    const model = {
+      ...base,
+      timeMultipliers: [{ factorScaled: 20_000, utcDays: [1], utcWindows: [{ start: "23:00", end: "01:00" }] }],
+    };
+    const at = (ms: number) =>
+      priceMessage({
+        counts: counts({ input: 100_000 }),
+        timestampMs: ms, providerId: "opencode-go", modelId: "deepseek-v4.1-flash",
+        snapshots: [{ ...snap, models: [model] }],
+        options: { reasoningUsesOutputRate: true },
+      });
+    const factorOf = (ms: number) => {
+      const r = at(ms);
+      assert.equal(r.status, "priced");
+      return r.status === "priced" ? r.lines[0]?.factorScaled : undefined;
+    };
+    // Monday 2026-01-05 00:30 UTC: spillover would belong to Sunday, not listed.
+    assert.equal(factorOf(Date.UTC(2026, 0, 5, 0, 30)), 10_000);
+    // Monday 23:30: inside the window start.
+    assert.equal(factorOf(Date.UTC(2026, 0, 5, 23, 30)), 20_000);
+    // Tuesday 00:30: Monday window spilling past midnight.
+    assert.equal(factorOf(Date.UTC(2026, 0, 6, 0, 30)), 20_000);
+    // Tuesday 23:30: Tuesday is not listed.
+    assert.equal(factorOf(Date.UTC(2026, 0, 6, 23, 30)), 10_000);
+  });
+
   test("fallback mode still prefers the pinned billing source", () => {
     const mkSnap = (id: string, sourceKind: "go" | "modelsdev", fetchedAtMs: number, price: number): CatalogSnapshot => ({
       id: asUlid(id),
