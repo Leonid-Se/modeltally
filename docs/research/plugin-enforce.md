@@ -299,14 +299,39 @@ Live enforce-mechanism results (each a minimal archived run):
   system line is model-facing context only.
 - **Observe (mode `observe`)**: evaluate exactly as above, but take
   **no session action** — no entry put/remove, no system push, no
-  throw — whatever the hypothetical decision. The plugin remembers
-  its last evaluation in memory only; the status tool reports the
-  would-be decision (`would_warn` / `would_block` / `allow` +
-  reason + window states). Permitted housekeeping is only `/usage`
-  reads through the normal cache (§5) and that in-memory record —
-  no session is mutated, marked, or cleaned up. This is the
-  calibration mode: run it to learn how often warn/block *would*
-  fire before arming either.
+  throw — whatever the hypothetical decision. No session is
+  mutated, marked, or cleaned up.
+  Instead, each evaluation appends one record to the **observe
+  journal**: a plugin-owned append-only JSONL at
+  `~/.local/state/modeltally/observe.jsonl` (XDG state dir, §6.3;
+  4 MB rotation to `.1`, the auto-compact pattern). It is plugin
+  state, **not** sidecar data (§6.4); the sidecar remains untouched
+  by every mode in v1.
+  **Write criteria (owner, 2026-12-15): record only what
+  (a) may later be used by the plugin itself, and (b) is not
+  already written to any store.** Known consumers of the journal
+  include: (1)
+  calibration counts — how often warn/block *would* have fired,
+  per model/window; (2) replay — re-deciding past episodes under
+  alternative thresholds from the frozen inputs (§6.1), without
+  refetching the provider; (3) data-quality shares — blind/stale/
+  unknown evaluations, without which calibration is meaningless.
+  Recorded, per evaluated primary call (§6.1 shape): evaluation
+  time, provider/model attempted, hypothetical decision + reason
+  code, thresholds in force, and per window only its key, window
+  state (§4.2), and remaining bound when usable; plus `partialBlind`
+  and stale age when served stale. That frozen decision input is
+  recorded **nowhere** today — the cache holds only the latest
+  snapshot, overwritten. Explicitly **not** recorded: raw window
+  percent/`resetsAt`/status strings (snapshot domain — cache and
+  `residual_observation`; the bound is the sufficient, non-
+  duplicating input for replay), token counts/costs/outcomes/
+  signals (sidecar facts), prompts/message/tool text, credentials
+  or error payloads, and **sessionID** (no later plugin use
+  identified for it in the consumers above; omitted by
+  minimisation — design choice, revisited if a use appears). The status tool aggregates the
+  journal via the core summarizer (§6.1); a journal write failure
+  is best-effort, swallowed, and never affects the hook.
 - **Allow**: remove a stale warn/block-blind entry for the session
   if one is present (§4.2 lifecycle), then proceed silently.
 - **No tool-level or prompt-level enforcement in v1** (rejected
@@ -588,8 +613,19 @@ The port keeps a future swap cheap.
   `unknown` data ⇒ decision `allow` with reason `quota_unknown`
   (the plugin layers the §4.3 blind-entry behaviour by mode). The
   pure decision vocabulary is unchanged by mode; the `observe`
-  mapping (hypothetical decision retained for the status tool,
-  session action suppressed) lives in the plugin (§4.1).
+  mapping (hypothetical decision journalled, session action
+  suppressed) lives in the plugin (§4.1).
+- `GateEvaluationRecord` (core type, journal `v: 1`): exactly the
+  §4.1 field set — nothing more. A pure builder stamps it from an
+  evaluation result; the plugin's file writer only serialises it.
+  `summarizeGateEvaluations(records)` (pure, status tool consumer):
+  counts by decision/reason, per-(provider, model) would-warn /
+  would-block counts, minimum remaining bound per window,
+  blind/stale/unknown shares, first/last timestamps.
+  `replayWouldDecisions(records, {warn, block})` (pure): reapplies
+  alternative thresholds to each record's stored bounds/states —
+  window states are historical facts of the evaluation moment and
+  replay varies thresholds only; no fetch, no sidecar read.
 - Exported via `src/index.ts`. No Plugin-API types anywhere in
   `src/core`/`src/domain` (invariant test §9).
 
@@ -641,7 +677,13 @@ targeted Savant old-session check).
 No schema/layout change; no new sidecar tables; plugin writes
 **nothing** to sidecar in v1 (including no `decision_journal`
 events and no residual observations — a future
-`recordEnforcementDecision` core use-case is out of scope, Q5);
+`recordEnforcementDecision` core use-case is out of scope, Q5).
+The observe journal (§4.1) is a plugin-owned state file, not
+sidecar data: no layout change, deletable without consequence,
+and its record shape/aggregator live in core (§6.1) while IO
+stays in the plugin. Journal contents obey the §4.1 write
+criteria — plugin-consumable evaluation inputs nowhere else
+persisted, never a copy of sidecar/cache contents;
 no config-file (`modeltally.jsonc`) changes required (plugin
 options live in OpenCode config, §7); thresholds are options, and
 changing shipped defaults later follows the project rule
@@ -752,7 +794,8 @@ The two alternatives, exactly as they would ship:
 
 - **(C) Observe (added by owner request, 2026-12-15)** — no actions
   at all in the session: the gate evaluates every primary Go call
-  and remembers the hypothetical decision, but never writes an
+  and journals the hypothetical decision (plugin state only,
+  §4.1 write criteria), but never writes an
   entry, never prompts the model, and never throws. The status
   tool shows what *would* have fired. Intended use: calibrate
   thresholds/visibility on real usage before arming (B) or (A);
@@ -808,6 +851,12 @@ Pure/core (no OpenCode process):
    `src/core` or `src/domain` (source scan test).
 6. Sidecar untouched: gate path with a temp sidecar present/absent
    creates/writes nothing (file hash/mtime + read-only open proof).
+6a. Observe journal core: `GateEvaluationRecord` shape pinned to
+   exactly the §4.1 fields (no sessionID, no percent/`resetsAt`/
+   status strings, no token counts, no text fields);
+   `summarizeGateEvaluations` counts/minima/shares;
+   `replayWouldDecisions` under shifted thresholds incl. blind
+   records (replay varies thresholds only).
 
 Plugin wiring (fake ctx, no server):
 
@@ -824,15 +873,18 @@ Plugin wiring (fake ctx, no server):
    entries**; unknown in block mode ⇒ blind entry + no throw;
    internal port exception ⇒ caught, logged (kind-only), allowed;
    **`observe` mode ⇒ no entry put/remove, no system push, no
-   throw at any hypothetical decision** (would-be decision visible
-   via item 9 only); **hung fetcher ⇒ deadline race proceeds
+   throw at any hypothetical decision** (one journal record
+   appended per §4.1; journal write failure swallowed, hook
+   unaffected); **hung fetcher ⇒ deadline race proceeds
    fail-open** and a late
    completion cannot regress the cache (rule 7).
 9. Status tool returns quota snapshot + recommend groups (or
    `unknown`/`sidecar unavailable`) and writes nothing; in
-   `observe` mode it additionally returns the last hypothetical
-   decision (`would_warn`/`would_block`/`allow` + reason), or a
-   fresh evaluation when none is remembered.
+   `observe` mode it additionally returns the journal summary
+   (`summarizeGateEvaluations`: would-warn/block counts per model,
+   minimum remaining bounds, blind/stale shares) plus the last
+   hypothetical decision, or a fresh evaluation when the journal
+   is empty.
 
 Manual smoke (implementation session, Temp worktree only, archived
 sessions): **clean build → configure the plugin by its installed
