@@ -78,6 +78,27 @@ export type FetchFunction = (
   init?: { headers?: Record<string, string> },
 ) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
+/**
+ * The Bearer key must never travel over plaintext HTTP or to an
+ * arbitrary origin by config accident: require https, with a loopback
+ * exception for local development/testing. Error messages carry only
+ * scheme+host, never query/userinfo.
+ */
+export function assertSafeGoUsageUrl(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new GoUsageError("go usage: invalid url");
+  }
+  const loopback = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
+    throw new GoUsageError(
+      `go usage: url must use https (got ${parsed.protocol}//${parsed.hostname})`,
+    );
+  }
+}
+
 export async function fetchGoUsage(input: {
   readonly apiKey: string;
   readonly url?: string;
@@ -88,6 +109,7 @@ export async function fetchGoUsage(input: {
     throw new GoUsageError("go usage: API key is empty");
   }
   const url = input.url ?? DEFAULT_GO_USAGE_URL;
+  assertSafeGoUsageUrl(url);
   const fetchFn = input.fetchFn ?? (fetch as unknown as FetchFunction);
   const res = await fetchFn(url, {
     headers: {

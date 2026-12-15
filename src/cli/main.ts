@@ -953,10 +953,12 @@ async function main(): Promise<void> {
             break;
           }
         }
-        apiKey ??=
-          sourceDbPath !== undefined
-            ? readOpencodeGoAccessToken(sourceDbPath)
-            : undefined;
+        // The credential-store token is scoped to the default official
+        // endpoint: a custom goUrl requires an explicitly configured
+        // key env, never the auto-read store token.
+        if (apiKey === undefined && config.usage?.goUrl === undefined && sourceDbPath !== undefined) {
+          apiKey = readOpencodeGoAccessToken(sourceDbPath);
+        }
         if (apiKey !== undefined && apiKey !== "") {
           provider = await fetchGoUsage({
             apiKey,

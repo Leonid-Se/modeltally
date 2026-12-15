@@ -7,6 +7,43 @@ import { fetchCatalogSnapshot } from "../../src/adapters/catalog/fetch.js";
 import { sanitizeRecordedUrl } from "../../src/core/catalog.js";
 
 describe("Go usage fetch", () => {
+  test("rejects non-HTTPS and non-loopback URLs without calling fetch", async () => {
+    let called = false;
+    const fetchFn = async () => {
+      called = true;
+      return { ok: true, status: 200, text: async () => "{}" };
+    };
+    await assert.rejects(
+      fetchGoUsage({ apiKey: "test-key", url: "http://example.com/usage?api_key=SECRET", capturedAtMs: 1000, fetchFn }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /must use https/);
+        assert.equal(err.message.includes("SECRET"), false);
+        return true;
+      },
+    );
+    await assert.rejects(
+      fetchGoUsage({ apiKey: "test-key", url: "ftp://127.0.0.1/usage", capturedAtMs: 1000, fetchFn }),
+      /must use https/,
+    );
+    assert.equal(called, false);
+  });
+
+  test("allows HTTPS and loopback HTTP URLs", async () => {
+    const payload = JSON.stringify({
+      usage: { rolling: { percent: 10 }, weekly: { percent: 20 }, monthly: { percent: 30 } },
+    });
+    const fetchFn = async () => ({ ok: true, status: 200, text: async () => payload });
+    const https = await fetchGoUsage({
+      apiKey: "test-key", url: "https://example.com/usage", capturedAtMs: 1000, fetchFn,
+    });
+    assert.equal(https.windows.length, 3);
+    const loopback = await fetchGoUsage({
+      apiKey: "test-key", url: "http://127.0.0.1:4096/usage", capturedAtMs: 1000, fetchFn,
+    });
+    assert.equal(loopback.windows.length, 3);
+  });
+
   test("sends User-Agent and surfaces 429 distinctly", async () => {
     let seenHeaders: Record<string, string> | undefined;
     await assert.rejects(
