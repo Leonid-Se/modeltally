@@ -1,9 +1,10 @@
 // SQLite sidecar adapter: implements SidecarStoragePort (driver port)
-// and the core store ports. Schema v1 is created with
-// CREATE TABLE IF NOT EXISTS and pinned by meta.schema_version; a
-// mismatch fails explicitly (export first, then rebuild) instead of
-// migrating silently. Scaled-integer money columns are TEXT so sums
-// stay exact beyond 64-bit in JS bigint arithmetic.
+// and the core store ports. The storage layout is the single current
+// one, pinned by meta.layout; a mismatch fails explicitly (rebuild
+// from source) — there are no schema migrations. Pricing/norm
+// generations are data stamps inside the layout, not schema versions.
+// Scaled-integer money columns are TEXT so sums stay exact beyond
+// 64-bit in JS bigint arithmetic.
 
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
@@ -45,13 +46,16 @@ import type {
   SqlValue,
   StorageTransaction,
 } from "../../storage/port.js";
-import { PRICE_ALGO_VERSION } from "../../core/pricing.js";
-import { GO_TOKEN_NORM_VERSION } from "../../core/token-shape-go.js";
+import { PRICE_GENERATION } from "../../core/pricing.js";
+import { NORM_GENERATION } from "../../core/token-shape-go.js";
 
 /** The one and only supported storage schema: current. There are no
  * schema versions to migrate between — incompatible sidecars are
- * rebuilt from the source. */
-export const SIDECAR_SCHEMA_VERSION = "current";
+ * rebuilt from the source. This is about the SCHEMA only: pricing/
+ * norm generations inside the data are a different thing (useful,
+ * immutable tariff-era stamps — see PRICE_GENERATION) and are
+ * never deleted or rewritten by opening the sidecar. */
+export const SIDECAR_LAYOUT = "current";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -393,7 +397,7 @@ export class SqliteSidecar implements SidecarStorePort {
        LEFT JOIN revision_norm rn
          ON rn.revision_id = r.revision_id AND rn.norm_version = ?
        WHERE r.revision_id > ? ORDER BY r.revision_id ASC LIMIT ?`,
-      [GO_TOKEN_NORM_VERSION, afterRevisionId, limit],
+      [NORM_GENERATION, afterRevisionId, limit],
     );
     const out: StoredRevision[] = [];
     for (const row of rows) {
@@ -401,7 +405,7 @@ export class SqliteSidecar implements SidecarStorePort {
       const tcs = this.all(
         tx,
         "SELECT kind, unit, count FROM token_count WHERE revision_id = ? AND norm_version = ?",
-        [revisionId, GO_TOKEN_NORM_VERSION],
+        [revisionId, NORM_GENERATION],
       );
       out.push({
         revisionId,
@@ -482,7 +486,7 @@ export class SqliteSidecar implements SidecarStorePort {
          SELECT 1 FROM msg_cost c
          WHERE c.revision_id = r.revision_id
            AND c.algo_version = ? AND c.norm_version = ?)`,
-      [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+      [PRICE_GENERATION, NORM_GENERATION],
     );
     return Number(row?.["c"] ?? 0);
   }
@@ -507,7 +511,7 @@ export class SqliteSidecar implements SidecarStorePort {
              AND p.algo_version = ? AND p.norm_version = ?)
        GROUP BY provider_id, reason
        ORDER BY n DESC`,
-      [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+      [PRICE_GENERATION, NORM_GENERATION],
     );
     return rows.map((r) => ({
       providerId: String(r["provider_id"] ?? ""),
@@ -526,12 +530,12 @@ export class SqliteSidecar implements SidecarStorePort {
         ? this.one(
             tx,
             "SELECT COUNT(*) AS c FROM pricing_attempt WHERE algo_version = ? AND norm_version = ?",
-            [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+            [PRICE_GENERATION, NORM_GENERATION],
           )
         : this.one(
             tx,
             "SELECT COUNT(*) AS c FROM msg_cost WHERE algo_version = ? AND norm_version = ?",
-            [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+            [PRICE_GENERATION, NORM_GENERATION],
           );
     return Number(row?.["c"] ?? 0);
   }
@@ -925,7 +929,7 @@ export class SqliteSidecar implements SidecarStorePort {
        )
        WHERE rn = 1
        ORDER BY time_created ASC`,
-      [PRICE_ALGO_VERSION, GO_TOKEN_NORM_VERSION],
+      [PRICE_GENERATION, NORM_GENERATION],
     );
     return rows.map((r) => ({
       revisionId: String(r["revision_id"]) as EntityId,
@@ -1120,7 +1124,7 @@ export class SqliteSidecar implements SidecarStorePort {
         tx,
         `SELECT revision_id, kind, unit, count FROM token_count
          WHERE norm_version = ? AND revision_id IN (${placeholders})`,
-        [GO_TOKEN_NORM_VERSION, ...chunk],
+        [NORM_GENERATION, ...chunk],
       );
       for (const r of rows) {
         out.push({
@@ -1277,7 +1281,7 @@ export class SqliteSidecar implements SidecarStorePort {
     // leave the local database; revision identity rows are included
     // (without raw_data) so token_count/msg_cost references resolve.
     const out: Record<string, unknown[]> = {
-      meta: this.all(tx, "SELECT key, value FROM meta WHERE key = 'schema_version'"),
+      meta: this.all(tx, "SELECT key, value FROM meta WHERE key = 'layout'"),
       // Sanitized session identity only (no title/directory): needed
       // so the fork guard keeps working after import on another device.
       src_session: this.all(
@@ -1337,7 +1341,7 @@ export class SqliteSidecar implements SidecarStorePort {
     // revisions by (device_id, message_id, raw_hash); child rows are
     // rewritten to local ids. Conflicting content under the same
     // natural key is an explicit error, never silent OR IGNORE.
-    // meta is never imported (schema_version/device_id are local).
+    // meta is never imported (layout/device_id are local).
     // Imported revisions carry raw_data='' (sanitized exports never
     // contain raw payloads by design) — derived facts are restored,
     // raw messages are not.
@@ -1837,7 +1841,7 @@ function hasTable(db: DatabaseSync, table: string): boolean {
 function readSchemaVersion(db: DatabaseSync): string | undefined {
   if (!hasTable(db, "meta")) return undefined;
   const row = db
-    .prepare("SELECT value FROM meta WHERE key = 'schema_version'")
+    .prepare("SELECT value FROM meta WHERE key = 'layout'")
     .get() as { value: string } | undefined;
   return row?.value;
 }
@@ -1876,9 +1880,9 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
     // (all sidecar content is derived except snapshots/plans/outcomes,
     // which live in the current schema going forward).
     const existingVersion = readSchemaVersion(db);
-    if (existingVersion !== undefined && existingVersion !== SIDECAR_SCHEMA_VERSION) {
+    if (existingVersion !== undefined && existingVersion !== SIDECAR_LAYOUT) {
       throw new Error(
-        `sidecar: unsupported schema_version ${existingVersion}; rebuild the sidecar from source`,
+        `sidecar: unsupported layout ${existingVersion}; rebuild the sidecar from source`,
       );
     }
     if (!options.create && existingVersion === undefined) {
@@ -1893,9 +1897,9 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
         // concurrent initializer may have inserted the schema version
         // while we waited for the lock.
         const freshVersion = readSchemaVersion(db) ?? existingVersion;
-        if (freshVersion !== undefined && freshVersion !== SIDECAR_SCHEMA_VERSION) {
+        if (freshVersion !== undefined && freshVersion !== SIDECAR_LAYOUT) {
           throw new Error(
-            `sidecar: unsupported schema_version ${freshVersion}; rebuild the sidecar from source`,
+            `sidecar: unsupported layout ${freshVersion}; rebuild the sidecar from source`,
           );
         }
         db.exec(SCHEMA);
@@ -1906,8 +1910,8 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
         // and current-generation views filter by stamp instead.
         // A generation bump appends new rows; old rows stay.
         if (freshVersion === undefined) {
-          db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(
-            SIDECAR_SCHEMA_VERSION,
+          db.prepare("INSERT INTO meta(key, value) VALUES ('layout', ?)").run(
+            SIDECAR_LAYOUT,
           );
         }
         db.exec("COMMIT");

@@ -9,7 +9,7 @@ import {
   type TokenKind,
 } from "../domain/tokens.js";
 
-export const GO_TOKEN_NORM_VERSION = "go-tokens-v2";
+export const NORM_GENERATION = "normgen-2";
 
 export class TokenNormError extends Error {
   constructor(message: string) {

@@ -203,6 +203,28 @@ snapshots, or as a future ×2 expiry of a discount; both are
 captured by snapshot eras. Supporting ×0 needs a constraint
 migration of `peak_multiplier`.
 
+## Раскладка против поколений расчёта (различение)
+
+- **Раскладка хранения (layout) — одна, текущая.** У базы нет
+  версий раскладки, миграций и legacy-совместимости;
+  несовместимая база не мигрирует, а пересобирается из
+  источника. Раскладка — всегда только текущая, пока владелец
+  не скажет, что была другая установка.
+- **Поколения расчётов (`pricegen-*`, `normgen-*`) — полезная
+  вещь, это не раскладка.** Строка цены/нормы — неизменяемый
+  исторический факт со штампом поколения, посчитавшего её.
+  Разные тарифные системы и периоды провайдеров legitimately
+  считаются разными поколениями; факт отображается системой
+  своего периода, поколения можно сравнивать и сопоставлять
+  между собой. Смена алгоритма не удаляет и не переписывает
+  старые строки: новые строки пишутся рядом с новым штампом.
+- **Env-имена — только `MODELTALLY_*`.** Двойная «Т»
+  (`MODELTTALLY_*`) больше нигде не читается: установок не было,
+  обратной совместимости не существует.
+- **История коммитов — не источник эпох и не хранилище.**
+  Эпохи тарифов живут в снимках каталогов и штампах строк
+  самой базы, а не в датах коммитов кода.
+
 ## Invariants
 
 - Four different "dollars" stay separate: subscription price per
@@ -216,6 +238,10 @@ migration of `peak_multiplier`.
 - Sidecar writes go through core use-cases (ingest, pricing, plans,
   signals, journal/outcome, import); a future plugin calls
   use-cases and never writes directly.
+- Derived pricing/norm rows are immutable per generation
+  (pricegen/normgen stamps): opening a sidecar never deletes
+  generations, and views display a fact under its own period's
+  system (see «Раскладка против поколений расчёта» above).
 - The core has no OpenCode Plugin API imports; adapters and the
   plugin depend on the core, not the reverse.
 - Recommendations never write the user's OpenCode configuration;

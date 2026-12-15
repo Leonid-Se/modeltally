@@ -1,4 +1,4 @@
-// Per-billing-provider pricing policy registry (minimal, versioned).
+// Per-billing-provider pricing policy registry (minimal).
 // Rules that are confirmed only for Go (reasoning at output rate,
 // context-tier definition, peak multipliers) must not silently become
 // global facts for every provider: unconfirmed rules produce labelled
@@ -19,13 +19,6 @@ export interface ProviderPricingPolicy {
   readonly contextTierDefinition: string;
   readonly peakAppliesToListUsd: boolean;
 }
-
-/**
- * Policy semantics version, embedded in PRICE_ALGO_VERSION. Any
- * change to reasoning/tier/peak/source-pinning semantics MUST bump
- * this so old cost rows are not silently reused under new rules.
- */
-export const POLICY_VERSION = "policy2";
 
 export const DEFAULT_POLICY: ProviderPricingPolicy = {
   providerId: "*",

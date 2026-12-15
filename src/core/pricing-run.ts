@@ -8,8 +8,8 @@
 import type { TokenCount } from "../domain/tokens.js";
 import { planVersionAt, type Plan } from "../domain/plans.js";
 import type { SidecarDatabase } from "../storage/port.js";
-import { PRICE_ALGO_VERSION, priceMessage, type PricingBasis } from "./pricing.js";
-import { GO_TOKEN_NORM_VERSION } from "./token-shape-go.js";
+import { PRICE_GENERATION, priceMessage, type PricingBasis } from "./pricing.js";
+import { NORM_GENERATION } from "./token-shape-go.js";
 import { policyForProvider } from "./policy.js";
 import type { SidecarStorePort } from "./ports.js";
 import type { CatalogSnapshot } from "./catalog.js";
@@ -56,7 +56,7 @@ export function runPricing(input: {
         ? ["at_time", "retroactive_estimate"]
         : ["at_time"];
   const already = input.database.transaction((tx) =>
-    input.store.pricedRevisionKeys(tx, GO_TOKEN_NORM_VERSION, PRICE_ALGO_VERSION, acceptableBasis),
+    input.store.pricedRevisionKeys(tx, NORM_GENERATION, PRICE_GENERATION, acceptableBasis),
   );
 
   let after = "";
@@ -90,8 +90,8 @@ export function runPricing(input: {
         if (rev.normStatus === "error") {
           const inserted = input.store.insertPricingAttempt(tx, {
             revisionId: rev.revisionId,
-            normVersion: GO_TOKEN_NORM_VERSION,
-            algoVersion: PRICE_ALGO_VERSION,
+            normVersion: NORM_GENERATION,
+            algoVersion: PRICE_GENERATION,
             pricingBasis: runBasis,
             reason: "unknown_token_semantics",
           });
@@ -131,8 +131,8 @@ export function runPricing(input: {
         if (result.status === "priced") {
           const inserted = input.store.insertCostRow(tx, {
             revisionId: rev.revisionId,
-            normVersion: GO_TOKEN_NORM_VERSION,
-            algoVersion: PRICE_ALGO_VERSION,
+            normVersion: NORM_GENERATION,
+            algoVersion: PRICE_GENERATION,
             ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
             ...planFields,
             exactScaledUsd: result.exactScaledUsd,
@@ -151,8 +151,8 @@ export function runPricing(input: {
         } else {
           const inserted = input.store.insertPricingAttempt(tx, {
             revisionId: rev.revisionId,
-            normVersion: GO_TOKEN_NORM_VERSION,
-            algoVersion: PRICE_ALGO_VERSION,
+            normVersion: NORM_GENERATION,
+            algoVersion: PRICE_GENERATION,
             ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
             pricingBasis: runBasis,
             reason: result.reason,

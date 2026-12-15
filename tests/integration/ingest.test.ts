@@ -18,8 +18,8 @@ import {
 import { runIngest } from "../../src/core/ingest.js";
 import { runPricing } from "../../src/core/pricing-run.js";
 import { snapshotInEffectAt } from "../../src/core/catalog.js";
-import { PRICE_ALGO_VERSION } from "../../src/core/pricing.js";
-import { GO_TOKEN_NORM_VERSION } from "../../src/core/token-shape-go.js";
+import { PRICE_GENERATION } from "../../src/core/pricing.js";
+import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
 import {
   createSourceDb,
   insertMessage,
@@ -146,7 +146,7 @@ describe("absent tokens semantics", () => {
         sourceType: "assistant", seq: 1, timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
         providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: raw,
         rawHash: createHash("sha256").update(raw).digest("hex"),
-        normVersion: "go-tokens-v1", normStatus: "ok", tokenCounts: [],
+        normVersion: "normgen-1", normStatus: "ok", tokenCounts: [],
       }));
       const before = runPricing({ database: sidecar.database, store: sidecar.store, snapshots: [] });
       assert.equal(before.unknown, 1);
@@ -467,7 +467,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           deviceId: DEVICE, messageId: "m-basis", srcRowid: 1, sessionId: "s1",
           sourceType: "assistant", seq: 1, timeCreatedMs: 1000, timeUpdatedMs: 1000,
           providerId: "opencode-go", modelId: "glm-5.3",
-          rawDataJson: "{}", rawHash: "hb", normVersion: GO_TOKEN_NORM_VERSION,
+          rawDataJson: "{}", rawHash: "hb", normVersion: NORM_GENERATION,
           normStatus: "ok", tokenCounts: [],
         });
         const factsStart = sidecar.store.listRevisionsForPricing(tx, "", 10);
@@ -480,8 +480,8 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           ["at_time", 100n],
         ] as const) {
           sidecar.store.insertCostRow(tx, {
-            revisionId, normVersion: GO_TOKEN_NORM_VERSION,
-            algoVersion: PRICE_ALGO_VERSION,
+            revisionId, normVersion: NORM_GENERATION,
+            algoVersion: PRICE_GENERATION,
             exactScaledUsd: amount, pricingBasis: basis,
           });
         }
@@ -498,7 +498,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           deviceId: DEVICE, messageId: "m-basis", srcRowid: 1, sessionId: "s1",
           sourceType: "assistant", seq: 1, timeCreatedMs: 1000, timeUpdatedMs: 2000,
           providerId: "opencode-go", modelId: "glm-5.3",
-          rawDataJson: "{}", rawHash: "h2", normVersion: GO_TOKEN_NORM_VERSION,
+          rawDataJson: "{}", rawHash: "h2", normVersion: NORM_GENERATION,
           normStatus: "ok", tokenCounts: [],
         });
         return sidecar.store.listRevisionsForPricing(tx, "", 10)
@@ -506,8 +506,8 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       });
       sidecar.database.transaction((tx) =>
         sidecar.store.insertCostRow(tx, {
-          revisionId: rev2, normVersion: GO_TOKEN_NORM_VERSION,
-          algoVersion: PRICE_ALGO_VERSION,
+          revisionId: rev2, normVersion: NORM_GENERATION,
+          algoVersion: PRICE_GENERATION,
           exactScaledUsd: 200n, pricingBasis: "at_time",
         }),
       );
@@ -536,7 +536,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           sourceType: "assistant", seq: 1, timeCreatedMs: 1000, timeUpdatedMs: 1000,
           providerId: "opencode-go", modelId: "glm-5.3",
           rawDataJson: JSON.stringify({ secret: "must-not-export" }),
-          rawHash: "hx", normVersion: GO_TOKEN_NORM_VERSION, normStatus: "ok",
+          rawHash: "hx", normVersion: NORM_GENERATION, normStatus: "ok",
           tokenCounts: [{ kind: "input", unit: "tokens", count: 10n }],
         });
       });
@@ -545,8 +545,8 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       )[0]?.revisionId as never;
       source.database.transaction((tx) =>
         source.store.insertCostRow(tx, {
-          revisionId: revId, normVersion: GO_TOKEN_NORM_VERSION,
-          algoVersion: PRICE_ALGO_VERSION,
+          revisionId: revId, normVersion: NORM_GENERATION,
+          algoVersion: PRICE_GENERATION,
           exactScaledUsd: 100n, pricingBasis: "at_time",
         }),
       );
@@ -694,7 +694,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const old = new DatabaseSync(path);
     old.exec(`
       CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      INSERT INTO meta VALUES ('schema_version', '1');
+      INSERT INTO meta VALUES ('layout', 'old-layout');
       CREATE TABLE msg_cost (revision_id TEXT NOT NULL, norm_version TEXT NOT NULL,
         algo_version TEXT NOT NULL, snapshot_id TEXT, plan_version_id TEXT,
         status TEXT NOT NULL, unknown_reason TEXT, exact_scaled_usd TEXT,
@@ -705,13 +705,13 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     old.close();
     assert.throws(
       () => openSidecar(path, { create: false }),
-      /unsupported schema_version 1; rebuild the sidecar from source/,
+      /unsupported layout old-layout; rebuild the sidecar from source/,
     );
     // No migrations: create=true rejects old schemas too, file untouched.
     const before = createHash("sha256").update(readFileSync(path)).digest("hex");
     assert.throws(
       () => openSidecar(path, { create: true }),
-      /unsupported schema_version 1; rebuild the sidecar from source/,
+      /unsupported layout old-layout; rebuild the sidecar from source/,
     );
     assert.equal(createHash("sha256").update(readFileSync(path)).digest("hex"), before);
   });
@@ -727,7 +727,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
           deviceId: DEVICE, messageId: "purge-1", srcRowid: 1, sessionId: "s",
           sourceType: "assistant", seq: 0, timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
           providerId: "opencode-go", modelId: "glm-5.3", rawDataJson: "{}", rawHash: "purge-hash",
-          normVersion: GO_TOKEN_NORM_VERSION, normStatus: "ok",
+          normVersion: NORM_GENERATION, normStatus: "ok",
           tokenCounts: [{ kind: "input", unit: "tokens", count: 5n }],
         });
         const rows = tx.query(
@@ -737,7 +737,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         revisionId = rows[0] ?? "";
         tx.execute(
           "INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          [revisionId, GO_TOKEN_NORM_VERSION, PRICE_ALGO_VERSION, "snap", "100", "at_time", FETCHED_AT],
+          [revisionId, NORM_GENERATION, PRICE_GENERATION, "snap", "100", "at_time", FETCHED_AT],
         );
       });
     } finally {
@@ -752,7 +752,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     raw.prepare("INSERT INTO pricing_attempt VALUES (?, 'old-norm', 'old-algo', 'snap', 'at_time', 'unknown_model', ?)")
       .run(revisionId, FETCHED_AT);
     raw.prepare("INSERT INTO pricing_attempt VALUES (?, ?, ?, 'snap', 'at_time', 'unknown_model', ?)")
-      .run(revisionId, GO_TOKEN_NORM_VERSION, PRICE_ALGO_VERSION, FETCHED_AT);
+      .run(revisionId, NORM_GENERATION, PRICE_GENERATION, FETCHED_AT);
     raw.close();
     const reopened = openSidecar(path, { create: true });
     reopened.database.close();
@@ -760,7 +760,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const counts = check.prepare(
       `SELECT
         (SELECT COUNT(*) FROM token_count) tokens,
-        (SELECT COUNT(*) FROM token_count WHERE norm_version = '${GO_TOKEN_NORM_VERSION}') tokensCurrent,
+        (SELECT COUNT(*) FROM token_count WHERE norm_version = '${NORM_GENERATION}') tokensCurrent,
         (SELECT COUNT(*) FROM revision_norm) norms,
         (SELECT COUNT(*) FROM msg_cost) costs,
         (SELECT COUNT(*) FROM pricing_attempt) attempts`,
@@ -1254,7 +1254,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         deviceId, messageId, srcRowid, sessionId: "s", sourceType: "assistant", seq: 0,
         timeCreatedMs: FETCHED_AT, timeUpdatedMs: FETCHED_AT,
         providerId: "opencode-go", modelId: "glm-5.3",
-        rawDataJson: "{}", rawHash, normVersion: GO_TOKEN_NORM_VERSION,
+        rawDataJson: "{}", rawHash, normVersion: NORM_GENERATION,
         normStatus: "ok" as const, tokenCounts: [],
       });
       sidecar.database.transaction((tx) => {
@@ -1629,7 +1629,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const old = new DatabaseSync(outdatedPath);
     old.exec(`
       CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      INSERT INTO meta VALUES ('schema_version', '1');
+      INSERT INTO meta VALUES ('layout', 'old-layout');
     `);
     old.close();
     const hashBefore = createHash("sha256").update(readFileSync(outdatedPath)).digest("hex");

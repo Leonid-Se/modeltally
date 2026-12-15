@@ -30,8 +30,10 @@ Live `/usage` reconciliation needs a Go API key in
   units, list prices per token and balance dollars are stored
   separately and never silently converted into each other.
 - Prices are historical facts: every computed cost references the
-  catalog snapshot, algorithm version and plan version in effect at
-  message time. Recomputation appends new rows, never rewrites them.
+  catalog snapshot, pricing generation (`pricegen-*`) and plan
+  version in effect at message time. Recomputation appends new
+  rows, never rewrites them. (The storage layout itself has exactly
+  one current form — no schema versions or migrations.)
 - Missing data stays visibly missing: unknown models, unknown prices
   and estimated (non-observed) subscription remainders are labelled
   as such instead of becoming zeroes.

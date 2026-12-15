@@ -18,9 +18,19 @@ import {
   type CatalogSnapshot,
   type RateEntry,
 } from "./catalog.js";
-import { POLICY_VERSION, sourceKindForProvider } from "./policy.js";
+import { sourceKindForProvider } from "./policy.js";
 
-export const PRICE_ALGO_VERSION = `pricing-v1+${POLICY_VERSION}`;
+/**
+ * Generation stamp, NOT a schema version. Price rows are immutable
+ * historical facts stamped with the algo/norm generation that
+ * produced them: different tariff eras/providers may legitimately
+ * carry different generations, facts display under their own
+ * period's system, and generations are comparable. Bumping this
+ * stamp appends new-generation rows; old rows are never deleted
+ * or rewritten. (The storage schema itself has exactly one
+ * current version — see SIDECAR_LAYOUT.)
+ */
+export const PRICE_GENERATION = "pricegen-policy2";
 
 export interface PricedLine {
   readonly kind: TokenKind;

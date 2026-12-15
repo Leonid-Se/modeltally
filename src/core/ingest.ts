@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { DeviceId } from "../domain/identity.js";
 import type { SidecarDatabase } from "../storage/port.js";
 import {
-  GO_TOKEN_NORM_VERSION,
+  NORM_GENERATION,
   TokenNormError,
   normalizeGoTokens,
 } from "./token-shape-go.js";
@@ -122,7 +122,7 @@ function parseRow(row: SourceMessageRow): ParsedRow {
       ...(storedCostText !== undefined ? { storedCostText } : {}),
       rawDataJson: row.dataJson,
       rawHash,
-      normVersion: GO_TOKEN_NORM_VERSION,
+      normVersion: NORM_GENERATION,
       normStatus,
       tokenCounts,
     },
