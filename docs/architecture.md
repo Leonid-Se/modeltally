@@ -103,7 +103,13 @@ committed.
    pending calibration) computed from HMAC-only user-message
    features and final-state tool parts — raw user text never
    enters the sidecar, and a manual mark supersedes automatic
-   outcomes for the same message.
+   outcomes for the same message. Automatic signals carry no task
+   class yet: obtaining one (classifier or another source) is a
+   later owner decision, so until then untagged automatic failures
+   are surfaced as a separate per-(provider, model, variant)
+   aggregate and are never silently dropped by a task-class
+   filter; by themselves they do not create per-class advise
+   groups.
 
 Exports are versioned envelopes (schema version, device id,
 cursor, timestamp, checksum) with idempotent import and
@@ -252,9 +258,14 @@ for `peak_multiplier` (separate decision, with partial pricing).
 - Recommendations never write the user's OpenCode configuration;
   applying one is an explicit owner action.
 - Privacy is a managed model attribute (training use, retention,
-  region): hard-deny per task class is configurable like any
-  other attribute. The local database may hold session titles and
-  paths; exports and fixtures are sanitized.
+  region): hard-deny per task class is configurable by the owner
+  like any other attribute, and is a core eligibility rule — a
+  model denied for a task class must not be presented as a
+  candidate or an advise result for that class. (Catalog snapshots
+  already carry training/ZDR/region attributes; the eligibility
+  seam consumes them, it does not re-decide them.) The local
+  database may hold session titles and paths; exports and fixtures
+  are sanitized.
 
 ## Platforms, tests, release
 
