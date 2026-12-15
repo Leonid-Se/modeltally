@@ -291,6 +291,24 @@ owner-visible render half still pending):
    the desktop app). Web therefore cannot be the probe vehicle
    for S-GUI-1 rendering; the Electron desktop path remains
    the only render gate (§6).
+6. **Desktop observation + Terra diagnosis (2026-12-16).** The
+   owner opened the Temp project in the desktop app: pill and
+   titlebar item not visible. Desktop server log has zero
+   `sgui1-probe` mentions. Terra diagnostic (fresh
+   `gpt-6.1-terra#high`, read-only; inspected the installed
+   desktop `app.asar` host): **S-GUI-1 is inconclusive, not
+   failed** — no pill-code defect explains both absences
+   (probe `rows` are valid but do not prove the planned custom
+   `menu` or RPC sub-probe; tone colours the icon, which the
+   probe omits). Strongest lead: the desktop host enumerates
+   plugins via **unscoped `plugin.list`** and fetches bundles
+   only for listed IDs, while this probe's serve returned
+   `[]` from `plugin.list` despite direct `plugin.gui`
+   serving — discovery scope, not rendering, is the open
+   question. Restart necessity is unproven: the diagnostic
+   sequence is normal session in the exact project → window
+   reload → full restart → unscoped-vs-scoped list comparison
+   on the desktop's own server (§6).
 
 ## 3. Surface inventory per host client
 
@@ -376,7 +394,7 @@ from `BaseContext`, `dist/gui/core.d.ts`):
 | Contribution | What it renders | Fit for quota |
 |---|---|---|
 | `ComposerPill` | "A pill in the row **above** a session's composer, beside the app's background work and todo pills. Pills float over the timeline, so showing or hiding one never resizes the composer… The host does not show pills in a subagent's session." `show(input) → ComposerPillView {label, icon?, tone? ("success"\|"warning"\|"danger"), title?, rows?, run?}` or `menu?(input) → JSX` for a full popover whose interior is plugin JSX. Reactive: re-run when read state changes. | **Best fit.** Digits = `label` (+ `title` as accessible name); warn/block = `tone` + label text (tone must never be the sole carrier, §7); per-window detail + resets = `rows` or a `menu` popover. A dynamic ring cannot be the pill face (only icon+label+tone), but an SVG ring inside the `menu` popover is ordinary JSX — Phase 3b option. |
-| `TitlebarItem` | Titlebar pill: `{id, label, title?, icon?, busy?, pressed?, run?}`. | Viable alternative/second spot (always visible even on Home). Label-only, like the pill face. |
+| `TitlebarItem` | Titlebar-or-tabs-footer pill: `{id, label, title?, icon?, busy?, pressed?, run?}`; label may show only on hover, default download-arrow icon when none specified. | Viable alternative/second spot; probe by hovering the icon, label is not always printed. Label-only, like the pill face. |
 | `Slot` | Closed `SlotMap`: `window.bottom` (full-width strip above toasts), `session.header {screen, session, active, compact}` (timeline title row; `compact` asks for the compact form when the title needs the room), `session.location.menu`, `session.panel.end`. Arbitrary JSX via `render`. | `window.bottom` or `session.header` could host a richer widget (digits + ring SVG), at the cost of layout presence the pill avoids ("never resizes the composer" is a real ergonomic advantage). |
 | `Panel` | Side-region tab (`region: "side"`, `list`/`render(props)`) with narrow-screen `MobileView`. | Detail view (journal summary, per-window table) — a destination the pill/popover can open, not the ambient indicator itself. |
 | `SettingsPage`, `Command` (+slash), `MenuItem` | Settings page/rows; palette commands; host-menu items. | Settings toggles for display options (§5d); a command to refresh/show status. Not ambient display. |
@@ -691,8 +709,9 @@ Design:
   (`ctx.app.version === "2.5.1"` in all three SDKs) and, on
   mismatch, contributes nothing (server: existing behaviour; TUI:
   no slot claim; GUI: no `ctx.add`). GUI additionally fails safe
-  if the host rejects the bundle (pill simply absent — verified
-  in S-GUI-1 failure logging). Bumping the pin is one commit
+  if the host rejects the bundle (pill simply absent; the
+  rejection-logging path itself is a diagnostic still to
+  establish — §6 S-GUI-1 step 3). Bumping the pin is one commit
   touching all parts + re-running §6 smokes, mirroring
   plugin-enforce §6.4. Threshold *default* changes remain a
   separate commit (project rule).
@@ -744,7 +763,7 @@ separate commit.
 | **S-RPC-1** (done 2026-12-16, §2.3) | `Host.resolve` on real+fakes; `opencode serve` + probe plugin `ctx.rpc.register`; external `OpenCode.make` client call+event; `experimental.usage.limits` shape | — | **Passed** (method+event+location rules recorded). Re-confirm once at Phase 2 live smoke only. |
 | **S-TUI-1** terminal slot render | Temp worktree; minimal package copy with `./tui` entry claiming `{append: "prompt.footer.status", render}` a static `MT-PROBE` text + 1 s reactive counter signal; install by path in Temp config; run terminal TUI 2.5.1 interactively (owner machine terminal); switch sessions/models; narrow the terminal; disable plugin | Text visible in the footer status area beside host content; counter ticks without layout break at narrow width; switching session keeps/clears correctly; slot removed on disable/reload; no console errors breaking the TUI | Claim suppressed/misplaced (ancestor-degraded where?) or render throws → record host diagnostics; fallback spots to try in same spike: `prompt.footer` append, `session.composer.top`, `sidebar.footer`. **Sub-probes in same spike:** (a) `ctx.client.rpc(probeDef).ping` + event receipt from inside the TUI part (reuse S-RPC-1 server stub); (b) `ctx.storage.store` set/get across a TUI restart (informational; not load-bearing for design A). |
 | **S-TUI-2** TUI fs/identity (only if fallback B is wanted) | TUI part attempts `node:fs` read of a Temp-written cache-shaped JSON; derive identity from option strings only | Read succeeds with core validators; identity derivation documented | Import denied/throws → B dropped permanently; A/C remain. |
-| **S-GUI-1** desktop bundle load | Temp minimal `src/gui.tsx` (ComposerPill `show` → static label + icon; `menu` → popover text; TitlebarItem static) built via `gui()` vite helper from `@opencode/plugin/gui/vite`; exports `"./gui-experimental"` → built `.cjs`; install by absolute path in a Temp-project config entry; launch desktop app 2.5.1; open a session | Pill visible above composer with label; popover opens with content; contribution gone on disable/remove entry; app log/console clean; **sub-probe:** `ctx.client.rpc(probeDef).ping` + `events.on` receipt from window part | Bundle rejected/not evaluated, pill absent, or window errors → capture app log lines; try `main`-less minimal again (already minimal). A fail here kills Phase 3 GUI (TUI path unaffected). |
+| **S-GUI-1** desktop bundle load | Temp minimal `src/gui.tsx` (ComposerPill `show` → static label + icon; `menu` → popover text; TitlebarItem static) built via `gui()` vite helper from `@opencode/plugin/gui/vite`; exports `"./gui-experimental"` → built `.cjs`; install by absolute path in a Temp-project config entry; launch desktop app 2.5.1; open a **normal top-level session in that exact project** (pill is per-session; subagent sessions never show it). Steps: (1) composer mounted → look above it + titlebar/tabs-footer icon hover; (2) check desktop diagnostics for `plugin listing failed` / `plugin bundle read failed` and renderer console for bundle fetch+evaluation; (3) window reload, repeat; (4) full restart, repeat; (5) compare unscoped vs scoped `plugin.list` + direct `plugin.gui` on the desktop's own server (IDs/status/revision only). Test static `rows` and custom `menu` separately | Pill visible above composer with label; popover opens with content; contribution gone on disable/remove entry; titlebar icon hover shows label; diagnostics clean; **sub-probe:** `ctx.client.rpc(probeDef).ping` + `events.on` receipt from window part | Absent pill before discovery is established = **inconclusive**, not failed: distinguish discovery → fetch → evaluation → setup → rendering and record which stage stopped. Only a proven discovery/render failure after steps 1–5 kills the GUI phase (TUI path unaffected). |
 | **S-GUI-2** web load (only if owner uses web) | Serve the web UI from the same Temp server; open in browser; same bundle | Pill renders identically; RPC path works | Record which of the §3.3 contradictions held; design proceeds desktop-only for GUI. |
 
 ### Phase 1 — Core indicator model + tests (no host)
@@ -820,7 +839,7 @@ import under `src/core` (existing guard) covers the new file.
 // packages/opencode-plugin/package.json exports
 { ".": "./src/index.ts",
   "./tui": "./src/tui.tsx",                       // Phase 2 (TS entry; fallback: compiled JS per plugin-enforce §7 if loader misbehaves — S-TUI-1 decides)
-  "./gui-experimental": "./dist/gui-experimental.cjs" }  // Phase 3, built artifact
+  "./gui-experimental": "./dist/gui-experimental.cjs" }  // built artifact; build wiring + exports + GUI tests land in Phase 2 per decision D1 (GUI first)
 ```
 
 One install entry remains the whole story (same
@@ -828,7 +847,9 @@ One install entry remains the whole story (same
 host capability — a server-only host simply never loads tui/gui
 entries (resolution rules §2.3.1), and a TUI-only workflow never
 loads the bundle. Acceptance: clean build → install by package
-path → `opencode plugin list` + per-surface smokes above →
+path → per-surface smokes above (never `plugin.list` alone —
+the desktop host discovers via its own unscoped listing; test
+that path explicitly, §2.4) →
 `npm.cmd run verify`. Docs: install notes gain the display
 options + per-surface limits (§3.5 table); README gains one
 indicator paragraph. Rollback unchanged: remove entry / `-modeltally`;
