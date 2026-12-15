@@ -103,7 +103,20 @@ committed.
    pending calibration) computed from HMAC-only user-message
    features and final-state tool parts — raw user text never
    enters the sidecar, and a manual mark supersedes automatic
-   outcomes for the same message.
+   outcomes for the same message. Automatic signals carry no task
+   class yet: obtaining one (classifier or another source) is a
+   later owner decision. Until then untagged automatic outcomes
+   are surfaced as a separate per-(provider, model, variant)
+   aggregate (failures, successes and total are counted; computed
+   regardless of the task-class filter; empty under
+   --manual-only). Without a task-class filter, untagged outcomes
+   (manual and automatic) also form the ordinary untagged group
+   in the ranked groups; the ranking rule alone can mark it
+   advise, subject to the privacy eligibility rule below. With a
+   filter, untagged outcomes are absent from the groups while the
+   aggregate remains. By themselves untagged automatic outcomes do
+   not create per-class advise groups; the aggregate is diagnostic,
+   not an advise result.
 
 Exports are versioned envelopes (schema version, device id,
 cursor, timestamp, checksum) with idempotent import and
@@ -252,9 +265,24 @@ for `peak_multiplier` (separate decision, with partial pricing).
 - Recommendations never write the user's OpenCode configuration;
   applying one is an explicit owner action.
 - Privacy is a managed model attribute (training use, retention,
-  region): hard-deny per task class is configurable like any
-  other attribute. The local database may hold session titles and
-  paths; exports and fixtures are sanitized.
+  region): hard-deny per task class is configurable by the owner
+  like any other attribute, and is a core eligibility rule — a
+  model denied for a task class must not be presented as a
+  candidate or an advise result for that class. Catalog snapshots
+  carry training/ZDR/limited-region flags only where the
+  Go/OpenAI-style normalizer finds a model's `go` block (currently
+  Go); models.dev and other sources may omit them. The eligibility
+  seam reads the snapshot attributes and applies the owner's
+  per-class deny policy; it does not re-fetch or reinterpret the
+  catalog facts, and it treats a missing attribute as
+  unknown/denied, never as permission (retention is the boolean ZDR
+  flag; "region" is the boolean limited-region flag). An untagged
+  group has no task class to evaluate against: it must not advise
+  unless an explicit default privacy policy provides the applicable
+  rules (missing attributes remain unknown/denied). The untagged
+  aggregate remains diagnostic and is not an advise result. The
+  local database may hold session titles and paths; exports and
+  fixtures are sanitized.
 
 ## Platforms, tests, release
 
