@@ -17,7 +17,8 @@ paid subscription comparison via `compare`), versioned export
 envelope and a CLI
 (`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
 Live `/usage` reconciliation needs a Go API key in
-`MODELTTALLY_GO_API_KEY`. No plugin or UI yet.
+`MODELTALLY_GO_API_KEY` (legacy `MODELTTALLY_GO_API_KEY` still read
+until v1.0). No plugin or UI yet.
 
 ## Principles
 

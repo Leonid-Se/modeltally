@@ -80,7 +80,10 @@ export function resolvePaths(input: ResolverInputs): ResolvedPaths {
           ...(input.env["APPDATA"] !== undefined ? { appData: input.env["APPDATA"] } : {}),
         });
   const sourceDbPath = pickExistingDbPath(candidates, input.exists);
-  const explicitSidecar = input.explicitSidecarPath ?? input.env["MODELTTALLY_DB"];
+  const explicitSidecar =
+    input.explicitSidecarPath ??
+    input.env["MODELTALLY_DB"] ??
+    input.env["MODELTTALLY_DB"]; // legacy double-T spelling, remove at v1.0
   const sidecarDbPath =
     explicitSidecar !== undefined && explicitSidecar !== ""
       ? explicitSidecar

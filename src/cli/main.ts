@@ -142,7 +142,11 @@ function openCli(args: Args): {
   config: ModeltallyConfig;
   staleMs: number;
 } {
-  const config = loadConfig(flag(args, "config") ?? process.env["MODELTTALLY_CONFIG"]);
+  const config = loadConfig(
+    flag(args, "config") ??
+      process.env["MODELTALLY_CONFIG"] ??
+      process.env["MODELTTALLY_CONFIG"], // legacy double-T spelling, remove at v1.0
+  );
   if (config.providerAliases !== undefined) {
     for (const key of Object.keys(CATALOG_PROVIDER_ALIASES)) {
       delete CATALOG_PROVIDER_ALIASES[key];
@@ -504,9 +508,10 @@ Commands:
   delete-all --confirm
   version
 
-Key resolution for /usage: MODELTTALLY_GO_API_KEY env (or config
-usage.apiKeyEnv), else the local OpenCode credential store.
-Config: --config <file> or MODELTTALLY_CONFIG env (see
+Key resolution for /usage: MODELTALLY_GO_API_KEY env (or config
+usage.apiKeyEnv; legacy MODELTTALLY_* spellings still read until v1.0),
+else the local OpenCode credential store.
+Config: --config <file> or MODELTALLY_CONFIG env (see
 config/modeltally.example.jsonc).`;
 
 async function main(): Promise<void> {
@@ -557,7 +562,11 @@ async function main(): Promise<void> {
       print({
         sourceDbPath: sourceDbPath ?? null,
         fingerprint,
-        sidecarDbPath: flag(args, "sidecar") ?? process.env["MODELTTALLY_DB"] ?? null,
+        sidecarDbPath:
+          flag(args, "sidecar") ??
+          process.env["MODELTALLY_DB"] ??
+          process.env["MODELTTALLY_DB"] ??
+          null,
         deviceId,
         counts,
       });
@@ -903,9 +912,13 @@ async function main(): Promise<void> {
       } else {
         // Key resolution: explicit env first, then the owner's local
         // OpenCode credential store. The token is never printed.
-        const apiKeyEnv = config.usage?.apiKeyEnv ?? "MODELTTALLY_GO_API_KEY";
+        const apiKeyEnv = config.usage?.apiKeyEnv ?? "MODELTALLY_GO_API_KEY";
         const apiKey =
           process.env[apiKeyEnv] ??
+          // Legacy double-T spelling (pre-rename configs), remove at v1.0.
+          (apiKeyEnv === "MODELTTALLY_GO_API_KEY"
+            ? process.env["MODELTALLY_GO_API_KEY"]
+            : undefined) ??
           (sourceDbPath !== undefined
             ? readOpencodeGoAccessToken(sourceDbPath)
             : undefined);

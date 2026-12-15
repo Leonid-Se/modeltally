@@ -730,7 +730,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const stdout = execFileSync(
       process.execPath,
       [cliPath, "sync", "--db", sourcePath, "--sidecar", sidecarPath, "--usage-file", usageFile],
-      { encoding: "utf8", env: { ...process.env, MODELTTALLY_GO_API_KEY: "" } },
+      { encoding: "utf8", env: { ...process.env, MODELTALLY_GO_API_KEY: "", MODELTTALLY_GO_API_KEY: "" } },
     );
     const out = JSON.parse(stdout) as {
       basis: string;
@@ -838,7 +838,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       JSON.parse(
         execFileSync(process.execPath, [cliPath, ...args], {
           encoding: "utf8",
-          env: { ...process.env, MODELTTALLY_GO_API_KEY: "" },
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "", MODELTTALLY_GO_API_KEY: "" },
         }),
       ) as Record<string, unknown>;
     const iso = (ms: number) => new Date(ms).toISOString();
@@ -937,7 +937,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       JSON.parse(
         execFileSync(process.execPath, [cliPath, ...args, "--sidecar", sidecarPath], {
           encoding: "utf8",
-          env: { ...process.env, MODELTTALLY_GO_API_KEY: "" },
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "", MODELTTALLY_GO_API_KEY: "" },
         }),
       ) as Record<string, unknown>;
     const recorded = run([
@@ -1407,7 +1407,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       JSON.parse(
         execFileSync(process.execPath, [cliPath, ...args], {
           encoding: "utf8",
-          env: { ...process.env, MODELTTALLY_GO_API_KEY: "" },
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "", MODELTTALLY_GO_API_KEY: "" },
         }),
       ) as Record<string, unknown>;
     run(["ingest", "--db", sourcePath, "--sidecar", sidecarPath]);
