@@ -130,6 +130,52 @@ describe("malformed source JSON becomes a norm error, never a zero price", () =>
   });
 });
 
+describe("absent tokens semantics", () => {
+  test("non-error assistant without tokens is a norm error; error turns and compaction stay no-usage", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-tokens", FETCHED_AT);
+    const noTokens = (extra: Record<string, unknown>) =>
+      JSON.stringify({
+        model: { providerID: "opencode-go", id: "glm-5.3" },
+        ...extra,
+      });
+    insertRawMessage(db, {
+      id: "msg-no-tokens-ok", sessionId: "sess-tokens", type: "assistant",
+      timeMs: FETCHED_AT + 1000, data: noTokens({ finish: "stop" }),
+    });
+    insertRawMessage(db, {
+      id: "msg-no-tokens-error", sessionId: "sess-tokens", type: "assistant",
+      timeMs: FETCHED_AT + 2000, data: noTokens({ finish: "error", error: { name: "AbortError" } }),
+    });
+    insertRawMessage(db, {
+      id: "msg-compaction-no-tokens", sessionId: "sess-tokens", type: "compaction",
+      timeMs: FETCHED_AT + 3000, data: noTokens({}),
+    });
+    db.close();
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const report = runIngest({
+        reader: new OpencodeDbReader(sourcePath),
+        database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+      });
+      assert.equal(report.normErrors, 1);
+      const snapshot = loadFixtureSnapshot();
+      sidecar.database.transaction((tx) => sidecar.store.saveSnapshot(tx, snapshot));
+      const pricing = runPricing({
+        database: sidecar.database, store: sidecar.store, snapshots: [snapshot],
+      });
+      // Error turn + compaction price as exact zero usage; the
+      // non-error no-tokens row stays unknown, never a silent zero.
+      assert.equal(pricing.priced, 2);
+      assert.equal(pricing.unknown, 1);
+    } finally {
+      sidecar.database.close();
+    }
+  });
+});
+
 describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () => {
   test("ingests usage rows, is idempotent, tail update appends a revision", () => {
     const root = tmpRoot();
@@ -638,6 +684,72 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       assert.equal(sidecar.database.transaction((tx) => sidecar.store.countRevisions(tx)), 1);
     } finally {
       sidecar.database.close();
+    }
+  });
+
+  test("crash mid-resync keeps the old source identity so the revoke audit reruns", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "opencode.db");
+    const db = createSourceDb(sourcePath);
+    insertSession(db, "sess-crash", FETCHED_AT);
+    for (const [i, id] of ["msg-keep", "msg-third", "msg-delete"].entries()) {
+      insertMessage(db, {
+        id, sessionId: "sess-crash", providerId: "opencode-go",
+        modelId: "glm-5.3", timeCreatedMs: FETCHED_AT + 1000 * (i + 1), tokens: { input: 10 },
+      });
+    }
+    const sidecar = openSidecar(join(root, "sidecar.db"), { create: true });
+    const reader = new OpencodeDbReader(sourcePath);
+    try {
+      runIngest({ reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE });
+      // Simulate a replaced source file: tamper the stored identity,
+      // then delete one source row so the audit has work to do.
+      const staleIdentity = JSON.stringify({
+        schemaHash: "stale-old", userVersion: 0, headerSchemaCookie: 0, fileInode: 0,
+      });
+      sidecar.database.transaction((tx) => {
+        const st = sidecar.store.getIngestState(tx, DEVICE);
+        assert.ok(st);
+        sidecar.store.setIngestState(tx, DEVICE, { ...st, identityJson: staleIdentity });
+      });
+      db.prepare("DELETE FROM session_message WHERE id = 'msg-delete'").run();
+      // Crash after the first chunk commit of the resync.
+      let inserts = 0;
+      const crashing = new Proxy(sidecar.store, {
+        get(target, prop) {
+          if (prop === "insertRevision") {
+            return (...args: unknown[]) => {
+              inserts++;
+              if (inserts > 1) throw new Error("simulated crash");
+              return (target.insertRevision as (...a: unknown[]) => unknown)(...args);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      assert.throws(
+        () => runIngest({
+          reader, database: sidecar.database, store: crashing as typeof sidecar.store,
+          deviceId: DEVICE, options: { chunkSize: 1 },
+        }),
+        /simulated crash/,
+      );
+      // Identity must still be the stale one: the resync did not
+      // silently mark itself complete before the revoke audit.
+      const afterCrash = sidecar.database.transaction((tx) =>
+        sidecar.store.getIngestState(tx, DEVICE),
+      );
+      assert.equal(afterCrash?.identityJson, staleIdentity);
+      // The next clean run re-detects the change and revokes.
+      const audit = runIngest({
+        reader, database: sidecar.database, store: sidecar.store, deviceId: DEVICE,
+      });
+      assert.equal(audit.fingerprintChanged, true);
+      assert.equal(audit.revokedRevisions, 1);
+    } finally {
+      sidecar.database.close();
+      db.close();
     }
   });
 

@@ -74,8 +74,8 @@ function parseRow(row: SourceMessageRow): ParsedRow {
   let tokenCounts: MessageRevisionInput["tokenCounts"] = [];
   // Malformed JSON is a norm error (never a silent zero-priced row).
   let normStatus: "ok" | "error" = jsonMalformed ? "error" : "ok";
+  const rawTokens = data["tokens"];
   try {
-    const rawTokens = data["tokens"];
     if (rawTokens !== undefined && rawTokens !== null) {
       tokenCounts = normalizeGoTokens(rawTokens).map((t) => ({
         kind: t.kind,
@@ -89,6 +89,19 @@ function parseRow(row: SourceMessageRow): ParsedRow {
     } else {
       throw err;
     }
+  }
+  // Absent tokens on a non-error assistant row is unknown semantics,
+  // never a silent zero: a billed generation records usage, so a
+  // missing field means the shape changed or the row is incomplete.
+  // Error turns legitimately carry no usage, and compaction rows
+  // routinely lack tokens in the source — both stay ok/no-usage.
+  if (
+    (rawTokens === undefined || rawTokens === null) &&
+    row.type === "assistant" &&
+    data["error"] == null &&
+    normStatus === "ok"
+  ) {
+    normStatus = "error";
   }
   const rawHash = createHash("sha256").update(row.dataJson).digest("hex");
   return {
@@ -208,6 +221,14 @@ export function runIngest(input: {
     // from the previous watermark, not the one advanced by new rows
     // read in this run (otherwise older in-place updates are missed).
     const watermarkBefore = watermark;
+    // Crash safety for the revoke audit: while a fingerprint-changed
+    // resync is in flight, chunk commits must NOT overwrite the stored
+    // identity with the new one. If the process dies mid-resync, the
+    // next run still sees the old identity, re-detects the change and
+    // re-runs the full pass including the revoke audit. The new
+    // identity is persisted only by the post-audit transaction below.
+    const preservedIdentityJson =
+      fingerprintChanged && state !== undefined ? state.identityJson : undefined;
 
     let messagesRead = 0;
     let revisionsInserted = 0;
@@ -262,7 +283,7 @@ export function runIngest(input: {
         input.store.setIngestState(tx, input.deviceId, {
           cursorRowid: newCursor,
           updatedWatermarkMs: watermark,
-          identityJson: identityJsonOf(fingerprint),
+          identityJson: preservedIdentityJson ?? identityJsonOf(fingerprint),
           changeJson: changeJsonOf(fingerprint),
         });
       });
