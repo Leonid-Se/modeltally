@@ -916,11 +916,10 @@ async function main(): Promise<void> {
         // Legacy double-T spelling (pre-rename configs), remove at v1.0:
         // either spelling falls back to the other, empty counts as unset.
         const apiKeyNames =
-          apiKeyEnv === "MODELTALLY_GO_API_KEY"
+          apiKeyEnv === "MODELTALLY_GO_API_KEY" ||
+          apiKeyEnv === "MODELTTALLY_GO_API_KEY"
             ? ["MODELTALLY_GO_API_KEY", "MODELTTALLY_GO_API_KEY"]
-            : apiKeyEnv === "MODELTTALLY_GO_API_KEY"
-              ? ["MODELTTALLY_GO_API_KEY", "MODELTALLY_GO_API_KEY"]
-              : [apiKeyEnv];
+            : [apiKeyEnv];
         let apiKey: string | undefined;
         for (const name of apiKeyNames) {
           const value = process.env[name];
