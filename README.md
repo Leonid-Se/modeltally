@@ -128,7 +128,8 @@ removing the entry or adding `"-modeltally"`. Tested host:
 OpenCode **2.5.1** — on any other version the plugin loads inert
 (status tool reports the drift, calls are unaffected).
 
-Modes: `warn` (default; keyed session entry + model-facing note),
+Modes: `warn` (default; keyed session entry + model-facing note +
+one synthetic transcript notice per distinct warning state),
 `block` (opt-in; aborts the call before dispatch at the block
 threshold), `observe` (no session actions), `off`. Warn, block,
 and observe all journal evaluations. Unknown quota data always fails open.

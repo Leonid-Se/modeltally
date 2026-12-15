@@ -53,10 +53,14 @@ interface FixtureState {
   readonly hooks: CapturedHook[];
   readonly entries: Map<string, string>;
   readonly removed: string[];
+  readonly synthetics: Array<{ sessionID: string; text: string; description?: string; delivery?: string; resume?: boolean }>;
   readonly tools: Map<string, FakeToolDef>;
   percent: number;
   failStatus?: number;
   hangEntry?: boolean;
+  hangSynthetic?: boolean;
+  failSynthetic?: boolean;
+  syntheticAttempts: number;
   fetchDelay?: Promise<void>;
   putDelay?: Promise<void>;
   removeDelay?: Promise<void>;
@@ -76,6 +80,7 @@ async function setupFixture(
   const hooks: CapturedHook[] = [];
   const entries = new Map<string, string>();
   const removed: string[] = [];
+  const synthetics: FixtureState["synthetics"] = [];
   const tools = new Map<string, FakeToolDef>();
   const state: FixtureState = {
     dir,
@@ -83,8 +88,10 @@ async function setupFixture(
     hooks,
     entries,
     removed,
+    synthetics,
     tools,
     percent: 10,
+    syntheticAttempts: 0,
     fetchCalls: 0,
     cleanup: () => {},
     restoreEnv: () => {},
@@ -129,6 +136,15 @@ async function setupFixture(
         }
         hooks.push({ name, cb, ...(opts !== undefined ? { opts } : {}) });
         return { dispose: async () => {} };
+      },
+      synthetic: async (input: { sessionID: string; text: string; description?: string; delivery?: string; resume?: boolean }) => {
+        state.syntheticAttempts += 1;
+        if (state.failSynthetic === true) throw new Error("synthetic admission refused");
+        if (state.hangSynthetic === true) {
+          await new Promise<never>(() => {});
+        }
+        synthetics.push(input);
+        return {};
       },
       instructions: {
         entry: {
@@ -456,6 +472,158 @@ describe("plugin gate wiring (fake ctx)", () => {
       assert.match(fx.entries.get("ses_fixture") ?? "", /block threshold \(5%\).*warn mode allows/);
       assert.match(event.system[0]?.text ?? "", /block threshold \(5%\)/);
       assert.equal(journalRecords(fx.stateDir)[0]?.["decision"], "warn");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("warn transition sends one synthetic notice; repeats do not resend, bound change does, recovery re-arms", async (t) => {
+    const fx = await setupFixture({ mode: "warn", usageTtlSeconds: 10, usageHardStaleSeconds: 3600 });
+    try {
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 1);
+      assert.match(fx.synthetics[0]?.text ?? "", /quota warning/);
+      assert.equal(fx.synthetics[0]?.delivery, "queue");
+      assert.equal(fx.synthetics[0]?.resume, false);
+      // Same warning state on the next step: entry updates in place, no new notice.
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 1);
+      // Bound tightens past the block threshold: a new distinct notice.
+      now += 12_000;
+      fx.percent = 97;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 2);
+      assert.match(fx.synthetics[1]?.text ?? "", /block threshold \(5%\).*warn mode allows/);
+      // Recovery removes the entry and re-arms the notice.
+      now += 12_000;
+      fx.percent = 10;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entries.size, 0);
+      assert.equal(fx.synthetics.length, 2);
+      now += 12_000;
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 3);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("observe mode and the block action send no synthetic notice", async () => {
+    const observe = await setupFixture({ mode: "observe" });
+    try {
+      observe.percent = 97;
+      const scoped = observe.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(observe.synthetics.length, 0);
+      assert.equal(observe.entries.size, 0);
+    } finally {
+      observe.cleanup();
+    }
+    const block = await setupFixture({ mode: "block" });
+    try {
+      block.percent = 97;
+      const scoped = block.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await assert.rejects(scoped.cb(fakeEvent()));
+      assert.equal(block.synthetics.length, 0);
+    } finally {
+      block.cleanup();
+    }
+  });
+
+  test("a hung synthetic notice fails open within the hook budget and is not retried (indeterminate)", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100 });
+    try {
+      fx.percent = 90;
+      fx.hangSynthetic = true;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      // Timeout is indeterminate (the admission may still land), so the
+      // same state is not re-notified on the next step.
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a rejected synthetic notice is retried on the next identical step", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      fx.failSynthetic = true;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+      assert.equal(fx.synthetics.length, 0);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 2);
+      delete fx.failSynthetic;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 1);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 3);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a stale warn hook sends no notice after provider-switch removal intervened", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    const latePut = deferred();
+    const lateRemove = deferred();
+    try {
+      const hook = fx.hooks.find((h) => h.opts !== undefined);
+      const cleanup = fx.hooks.find((h) => h.opts === undefined);
+      assert.ok(hook && cleanup);
+      fx.percent = 90;
+      fx.putDelay = latePut.pending;
+      fx.removeDelay = lateRemove.pending;
+      const pending = hook.cb(fakeEvent());
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      // Provider switch removes the entry, but the removal itself hangs:
+      // the session state is still present (and cleared) when the stale
+      // warn hook resumes from its late put.
+      const cleanupPending = cleanup.cb(fakeEvent("ses_fixture", "anthropic", "claude"));
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      latePut.release();
+      await pending;
+      assert.equal(fx.synthetics.length, 0);
+      assert.equal(fx.syntheticAttempts, 0);
+      lateRemove.release();
+      await cleanupPending;
+      assert.equal(fx.entries.has("ses_fixture"), false);
+    } finally {
+      latePut.release();
+      lateRemove.release();
+      fx.cleanup();
+    }
+  });
+
+  test("block mode notifies at the warn threshold but not on the block action", async (t) => {
+    const fx = await setupFixture({ mode: "block", usageTtlSeconds: 10, usageHardStaleSeconds: 3600 });
+    try {
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.synthetics.length, 1);
+      now += 12_000;
+      fx.percent = 97;
+      await assert.rejects(scoped.cb(fakeEvent()));
+      assert.equal(fx.synthetics.length, 1);
     } finally {
       fx.cleanup();
     }

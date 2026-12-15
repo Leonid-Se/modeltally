@@ -270,7 +270,7 @@ export default Plugin.define({
 
     const cache = new FileUsageCache(join(stateDir, "usage-cache.json"));
     const journal = new GateJournal(join(stateDir, "gate-evaluations.jsonl"));
-    type EntryState = { generation: number; value: string | undefined; pending: number; warned: boolean };
+    type EntryState = { generation: number; value: string | undefined; pending: number; warned: boolean; notifiedKey: string | undefined };
     const entries = new Map<string, EntryState>();
     let disposed = false;
 
@@ -402,12 +402,65 @@ export default Plugin.define({
     }
 
     function boundedEntry(sessionID: string, value: string | undefined, budget: HookDeadline, warned = false) {
-      const state = entries.get(sessionID) ?? { generation: 0, value: undefined, pending: 0, warned: false };
+      const state = entries.get(sessionID) ?? { generation: 0, value: undefined, pending: 0, warned: false, notifiedKey: undefined };
       state.generation += 1;
       state.value = value;
       state.warned = value !== undefined && (warned || state.warned);
+      if (value === undefined) state.notifiedKey = undefined;
       entries.set(sessionID, state);
       return budget.wait(writeEntry(sessionID, state));
+    }
+
+    // User-facing surface (§4.4 fallback): a synthetic notice lands in
+    // the transcript as a synthetic message, unlike the keyed entry
+    // which the host only announces. Sent once per distinct warning
+    // state per session; the admitted notice wakes one extra model
+    // step in the same execution (probed 2026-12-16), and the dedup
+    // key prevents a notice loop. Failures and timeouts are
+    // best-effort and never change the gate outcome.
+    // Distinct-state key: reset time counts (a rolled window is new
+    // information); observed/validity timestamps are excluded because
+    // they change on every fetch and would re-notify every step.
+    function noticeKeyFor(ev: GateEvaluation): string {
+      const bound = ev.tightestWindow !== undefined ? ev.remainingBoundsByWindow[ev.tightestWindow] : undefined;
+      const reset = ev.tightestWindow !== undefined ? ev.resetsAtByWindow[ev.tightestWindow] : undefined;
+      return [ev.decision, ev.reason, ev.tightestWindow ?? "", bound?.toString() ?? "", reset?.toString() ?? "", ev.partialBlind ? "1" : "0"].join("\u0000");
+    }
+
+    type NoticeOutcome = "admitted" | "failed" | "timeout" | "unavailable";
+
+    async function boundedNotice(sessionID: string, text: string, budget: HookDeadline): Promise<NoticeOutcome> {
+      try {
+        const synthetic = (ctx.session as { synthetic?: unknown }).synthetic;
+        if (typeof synthetic !== "function") return "unavailable";
+        const operation = Promise.resolve().then(() => (synthetic as (input: unknown) => Promise<unknown>).call(ctx.session, {
+          sessionID,
+          text,
+          description: "ModelTally quota notice",
+          delivery: "queue",
+          resume: false,
+        }));
+        const admitted = await budget.wait(operation.then(() => "admitted" as const));
+        return admitted ?? "timeout";
+      } catch {
+        return "failed";
+      }
+    }
+
+    async function notifyOnce(sessionID: string, ev: GateEvaluation, text: string, budget: HookDeadline, generation: number): Promise<void> {
+      const state = entries.get(sessionID);
+      if (state === undefined || state.generation !== generation || disposed) return;
+      const key = noticeKeyFor(ev);
+      if (state.notifiedKey === key) return;
+      const outcome = await boundedNotice(sessionID, text, budget);
+      // The entry wait may have raced a recovery, provider switch or
+      // disposal; only the hook that owns the current generation may
+      // mark the notice sent. Admitted and timed-out admissions count
+      // as sent (a timeout may still land); failed/unavailable ones
+      // are retried on the next step.
+      const current = entries.get(sessionID);
+      if (current === undefined || current !== state || current.generation !== generation || disposed) return;
+      if (outcome === "admitted" || outcome === "timeout") current.notifiedKey = key;
     }
 
     const registrations: Array<{ dispose?: () => Promise<void> | void }> = [];
@@ -443,7 +496,11 @@ export default Plugin.define({
                   throw blockError;
                 }
                 if (action === "warn") {
-                  await boundedEntry(event.sessionID, warnText(evaluation, config), budget, true);
+                  const text = warnText(evaluation, config);
+                  const entryWait = boundedEntry(event.sessionID, text, budget, true);
+                  const generation = entries.get(event.sessionID)?.generation ?? -1;
+                  await entryWait;
+                  await notifyOnce(event.sessionID, evaluation, text, budget, generation);
                   event.system.push({
                     type: "text",
                     text: `ModelTally quota warning: ${evaluation.tightestWindow ?? "?"} is at or below the ${warnThresholdText(evaluation, config)}. See the modeltally-quota context entry.`,
@@ -453,7 +510,11 @@ export default Plugin.define({
                 const marked = entries.get(event.sessionID);
                 if (evaluation.reason === "partial_blind" ||
                     (evaluation.reason === "quota_unknown" && (config.mode === "block" || marked?.warned))) {
-                  await boundedEntry(event.sessionID, blindText(evaluation, config.hardStaleMs), budget);
+                  const text = blindText(evaluation, config.hardStaleMs);
+                  const entryWait = boundedEntry(event.sessionID, text, budget);
+                  const generation = entries.get(event.sessionID)?.generation ?? -1;
+                  await entryWait;
+                  await notifyOnce(event.sessionID, evaluation, text, budget, generation);
                   return;
                 }
                 if (marked?.value !== undefined) {
