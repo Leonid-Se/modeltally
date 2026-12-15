@@ -6,9 +6,13 @@ worktree under `Temp/opencode/`; no spike code lands in `main`.
 Fresh-reviewer gate (Terra, §10): **NEEDS FIXES** — all nine
 findings verified by the main session against code/doc and folded
 into this revision (§§4–9 amendments cited per finding in §10).
-**Stop-point before implementation:** the owner must choose one
-human alternative — **block or warn-only** (§8, Q1). No plugin code
-is written in `main` before that word.
+**Stop-point disposition:** the owner delegated Q1 to the main
+session (2026-12-15: "decide yourself"). **Decision: warn-first** —
+the install-time default mode is warn-only; block remains an
+explicit opt-in (`mode: "block"` in plugin options), not the
+default. Rationale in §8. Implementation follows in a separate
+session strictly per this document, including the §4.4
+pre-activation prerequisites.
 
 Terminology follows `AGENTS.md`: storage layout is the single current
 one; `pricegen-*`/`normgen-*` are calculation generation stamps, not
@@ -724,8 +728,21 @@ The two alternatives, exactly as they would ship:
 
 Recommendation recorded for the gate to challenge: ship (B) first
 with the status tool, gather real threshold experience, then enable
-(A) by config if the owner wants teeth. But the choice is the
-owner's, once, in human terms — Q1.
+(A) by config if teeth are wanted.
+
+**Decision (Q1, resolved 2026-12-15):** the owner delegated this
+choice to the main session. **Chosen: (B) warn-only as the default
+install mode; (A) block retained as opt-in config.** Grounds:
+(a) block's blow-up is irreversible mid-task while warn visibility
+is being verified (§4.4) — a wrong threshold in block mode stops
+work until manual intervention; (b) fail-open-on-unknown (§4.3)
+already limits block's teeth exactly when data is bad, so the
+default buys little hard protection for its risk; (c) warn-first
+collects real threshold/visibility experience on the owner's own
+clients, after which enabling block is a one-line config change
+with evidence. Block-mode machinery is still designed and tested
+in the implementation session (§9) — it is simply not armed by
+default.
 
 ## 9. Tests the implementation session must add
 
@@ -835,9 +852,8 @@ the worktree. Nothing from the spike is committed.
 
 ## 11. Open questions
 
-- **Q1 (STOP, owner): block or warn-only?** (§8.) Implementation
-  waits for this word; the plugin's install-time default proposed
-  here is `warn` regardless, with `block` opt-in by config.
+- **Q1 (RESOLVED 2026-12-15 by main session under owner
+  delegation): warn-first default; block opt-in by config.** (§8.)
 - **Q2 (thresholds):** defaults warn ≤20% / block ≤5% *remaining
   bound* (§4.2) — owner-tunable options; confirm or adjust at install.
 - **Q3 (cache):** TTL 300 s / hard staleness 3600 s / negative
