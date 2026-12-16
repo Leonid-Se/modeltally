@@ -604,6 +604,58 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("a notice suppressed by a deadline expiring inside wait() is retried, not marked sent", { timeout: 5000 }, async () => {
+    // Large REAL budget: the real timer must not fire during the
+    // test; only the patched performance.now jump expires it.
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 30_000 });
+    const realNow = performance.now.bind(performance);
+    let fakeNow = realNow();
+    const gate = deferred();
+    try {
+      fx.percent = 90;
+      // Signal deterministically when the entry write is actually
+      // in flight (putDelay is read at put() entry).
+      let putEntered = false;
+      Object.defineProperty(fx, "putDelay", {
+        configurable: true,
+        get: () => {
+          putEntered = true;
+          return gate.pending;
+        },
+      });
+      // Controlled clock: the budget is created against fakeNow.
+      // Jumping fakeNow past the deadline after the entry write is
+      // in flight makes wait() inside boundedNotice expire
+      // synchronously (abort) before the scheduled microtask runs:
+      // the notice is suppressed pre-call and must come back as
+      // retryable "failed", never indeterminate "timeout".
+      performance.now = () => fakeNow;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      const hookPromise = scoped.cb(fakeEvent());
+      const deadline = Date.now() + 5000;
+      while (!putEntered) {
+        assert.ok(Date.now() < deadline, "entry put was never entered");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      fakeNow += 10_000_000;
+      gate.release();
+      await hookPromise;
+      assert.equal(fx.syntheticAttempts, 0);
+      assert.equal(fx.synthetics.length, 0);
+      performance.now = realNow;
+      delete fx.putDelay;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+      assert.equal(fx.synthetics.length, 1);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+    } finally {
+      performance.now = realNow;
+      fx.cleanup();
+    }
+  });
+
   test("a rejected synthetic notice is retried on the next identical step", async () => {
     const fx = await setupFixture({ mode: "warn" });
     try {

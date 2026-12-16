@@ -349,8 +349,16 @@ export default Plugin.define({
         // between them. An abort after the call keeps the existing
         // indeterminate-timeout semantics.
         if (budget.signal.aborted) return "failed";
+        // `invoked` separates suppressed-before-call (retry next
+        // step) from called-but-unsettled (indeterminate timeout):
+        // when the deadline expires inside wait() before the
+        // microtask runs, the elapsed side wins the race and the
+        // suppressed call must not be reported as a timeout, or
+        // notifyOnce would mark a never-sent notice as sent.
+        let invoked = false;
         const operation = Promise.resolve().then(() => {
           if (budget.signal.aborted) throw new Error("hook budget exhausted before synthetic notice");
+          invoked = true;
           return (synthetic as (input: unknown) => Promise<unknown>).call(ctx.session, {
           sessionID,
           text,
@@ -360,7 +368,7 @@ export default Plugin.define({
           });
         });
         const admitted = await budget.wait(operation.then(() => "admitted" as const));
-        return admitted ?? "timeout";
+        return admitted ?? (invoked ? "timeout" : "failed");
       } catch {
         return "failed";
       }
