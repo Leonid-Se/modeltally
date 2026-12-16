@@ -279,13 +279,58 @@ for `peak_multiplier` (separate decision, with partial pricing).
   per-class deny policy; it does not re-fetch or reinterpret the
   catalog facts, and it treats a missing attribute as
   unknown/denied, never as permission (retention is the boolean ZDR
-  flag; "region" is the boolean limited-region flag). An untagged
+  flag today; "region" is the boolean limited-region flag). An untagged
   group has no task class to evaluate against: it must not advise
   unless an explicit default privacy policy provides the applicable
   rules (missing attributes remain unknown/denied). The untagged
   aggregate remains diagnostic and is not an advise result. The
   local database may hold session titles and paths; exports and
   fixtures are sanitized.
+- Host restrictions come first; ModelTally never duplicates them.
+  OpenCode already restricts which models a recommendation may
+  even consider, at several levels (owner decision, 2026-12-16):
+  workspace Privacy settings in the Console (owner/admin toggles
+  for training endpoints — paid and free separately — and for
+  regions incl. Global/China placement; defaults block
+  training-on-data paid endpoints and limit regions to Europe &
+  US), per-user app settings (per-model enable/disable plus the
+  same training/region toggles), `OPENCODE_DISABLE_FREE_MODELS`
+  and the enterprise free-tier policy (paid-only catalogs),
+  `provider.use` policies (whole providers denied; managed/
+  Console policy outranks project config), and per-model
+  `disabled: true`. ModelTally eligibility applies only within
+  the host-allowed set: sources are the OpenCode docs — Go
+  restricted models and Go privacy tables
+  (https://opencode.ai/docs/console/go/), Models incl. free
+  models and availability rules (https://opencode.ai/docs/models/),
+  Policies (https://opencode.ai/docs/policies/), Enterprise
+  free-model blocking (https://opencode.ai/docs/enterprise/), and
+  config locations/precedence (https://opencode.ai/docs/config/).
+- Privacy groups (owner decision, 2026-12-16) classify each model
+  by two axes — retention and training use — with our own short
+  labels (not industry terms; ZDR alone covers retention only):
+  `ZDR+` (retained 0 days, does not train), `ZDR<n>` (retained
+  n days, does not train; needs a retention-days attribute the
+  catalogs do not carry yet — today only the boolean exists),
+  `ZDR-` (retained, does not train, period unknown), `TRN`
+  (trains on request data; retention as the provider states,
+  e.g. "Not ZDR" contributor tiers), `UNK` (attributes unknown;
+  the model.dev/Zen majority today). Region placement stays a
+  separate attribute already gated upstream by the host. The
+  owner configures, per group, whether models may be advised,
+  only shown, or denied — scoped global default → project/
+  workspace → session, with task class as an additional dimension
+  once a classifier exists; unset settings fall back to the
+  policy of the most numerous group (the host restrictions above
+  remain the hard backstop a conservative user sets there, not
+  here). Today advise ranks only models from the owner's own
+  used history; recommending never-used models is a separate
+  candidate mechanism (catalog/price/prior inputs), designed
+  later — the two must not be conflated. Price is orthogonal to
+  grouping: a model's zero-price state is a dated snapshot fact
+  (free under its provider subscription at snapshot time; a model
+  free today may be paid tomorrow), always evaluated as of the
+  snapshot/fact date, never as current-state truth.
 
 ## Platforms, tests, release
 
