@@ -469,6 +469,9 @@ export default Plugin.define({
         };
       }
     }
+    // Last indicator-triggered recovery fetch (rate limit only ever
+    // gates recovery attempts, never the cache path itself).
+    let lastIndicatorRecoveryMs = 0;
     async function buildIndicatorFromCache(nowMs: number): Promise<QuotaIndicatorState> {
       const thresholds = config !== undefined
         ? { warnRemainingPercent: config.warnRemainingPercent, blockRemainingPercent: config.blockRemainingPercent }
@@ -488,7 +491,52 @@ export default Plugin.define({
         return unavailableIndicator("registration_failed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }
       try {
-        const { evaluation } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
+        const { evaluation, result } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
+        if (result?.snapshot === undefined) {
+          // No usable cached snapshot (missing or hard-stale): an
+          // idle window would otherwise show "quota ?" until the
+          // next Go model call. Run one bounded recovery fetch via
+          // the shared single-flight gate path (rate-limited so a
+          // down provider is not hammered by GUI polls), publish
+          // it, and answer from it. No journal record: this is not
+          // a gate decision for a real call.
+          const recoveryNow = Date.now();
+          if (recoveryNow - lastIndicatorRecoveryMs >= 60_000) {
+            lastIndicatorRecoveryMs = recoveryNow;
+            const budget = hookDeadline(config.hookBudgetMs);
+            try {
+              const recovered = await getSnapshotOnce(recoveryNow, budget, config);
+              if (recovered.snapshot !== undefined) {
+                const recoveredEvaluation = evaluateUsageGate({
+                  snapshot: recovered.snapshot,
+                  nowMs: recoveryNow,
+                  thresholds,
+                  policy: GO_QUOTA_POLICY,
+                  ttlMs: config.ttlMs,
+                  ...(recovered.staleAgeMs !== undefined ? { staleAgeMs: recovered.staleAgeMs } : {}),
+                });
+                publishIndicator(indicatorFromEvaluation(recoveredEvaluation, {
+                  mode: config.mode,
+                  thresholds,
+                  ttlMs: config.ttlMs,
+                  hardStaleMs: config.hardStaleMs,
+                  publishedAtMs: Date.now(),
+                }));
+                return indicatorFromEvaluation(recoveredEvaluation, {
+                  mode: config.mode,
+                  thresholds,
+                  ttlMs: config.ttlMs,
+                  hardStaleMs: config.hardStaleMs,
+                  publishedAtMs: Date.now(),
+                });
+              }
+            } catch {
+              // Fall through to the cache-only evaluation below.
+            } finally {
+              budget.close();
+            }
+          }
+        }
         return indicatorFromEvaluation(evaluation, {
           mode: config.mode,
           thresholds,

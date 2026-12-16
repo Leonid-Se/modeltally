@@ -755,6 +755,48 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("indicator handler recovers from an empty cache with one bounded fetch, then stays cache-only", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      fx.percent = 97;
+      // No gate evaluation has run (idle window, cold cache): the
+      // handler must recover via one fetch instead of answering
+      // quota-unknown forever.
+      const state = (await handler({})) as {
+        decision?: string;
+        windows?: Array<{ key: string; state: string; remainingBoundScaled?: string }>;
+      };
+      assert.equal(fx.fetchCalls, 1);
+      assert.equal(state.decision, "block");
+      assert.ok((state.windows ?? []).some((w) => w.key === "weekly" && w.state === "usable"));
+      // Recovery publishes like a normal evaluation.
+      assert.equal(fx.rpcEmitted.length, 1);
+      // Second poll: fresh cache serves, no further fetch.
+      await handler({});
+      assert.equal(fx.fetchCalls, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("indicator recovery fetch is rate-limited while the provider is down", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      fx.failStatus = 500;
+      const first = (await handler({})) as { reason?: string };
+      assert.equal(first.reason, "quota_unknown");
+      assert.equal(fx.fetchCalls, 1);
+      await handler({});
+      assert.equal(fx.fetchCalls, 1); // rate-limited: no hammering
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("indicator RPC registration failure is swallowed, gate works, status shows it", async () => {
     const fx = await setupFixture({ mode: "warn" }, "2.5.1", { failRpc: true });
     try {
