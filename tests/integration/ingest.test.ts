@@ -1563,6 +1563,30 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("modelId/alias collision survives storage round-trip (Terra re-check 3)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-collision-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "a", canonicalId: "canonical", aliases: ["alias2"], privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "z", aliases: ["a"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "a").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "alias2").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "z").group, "TRN");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical")?.modelId, "a");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "alias2")?.modelId, "a");
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("CLI recommend on a missing sidecar fails without creating it", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "missing-sidecar.db");

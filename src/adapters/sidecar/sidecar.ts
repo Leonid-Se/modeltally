@@ -904,18 +904,17 @@ export class SqliteSidecar implements SidecarStorePort {
       const usageRows = this.all(tx, "SELECT * FROM go_monthly_usage WHERE snapshot_id = ?", [snapshotId]);
       const multRows = this.all(tx, "SELECT * FROM peak_multiplier WHERE snapshot_id = ?", [snapshotId]);
       const privRows = this.all(tx, "SELECT * FROM model_privacy WHERE snapshot_id = ?", [snapshotId]);
-      const aliasMap = new Map<string, string>();
-      for (const a of aliasRows) aliasMap.set(`${a["provider_id"]}\u0000${a["alias"]}`, String(a["canonical_model_id"]));
       const key = (p: unknown, m: unknown) => `${p}\u0000${m}`;
       const modelMap = new Map<string, CatalogModel>();
       const ensure = (providerId: string, modelId: string): CatalogModel => {
         const k = key(providerId, modelId);
         let existing = modelMap.get(k);
         if (existing === undefined) {
-          const canonicalId = aliasMap.get(k);
+          // canonicalId is assigned after all rows are built (see
+          // below): a single alias->target map would overwrite it
+          // when one model's id is also another model's alias.
           existing = {
             providerId, modelId,
-            ...(canonicalId !== undefined && canonicalId !== modelId ? { canonicalId } : {}),
             aliases: [],
             rates: [],
             timeMultipliers: [],
@@ -986,6 +985,32 @@ export class SqliteSidecar implements SidecarStorePort {
               : {}),
           },
         });
+      }
+      // Assign canonicalId per entry from the alias rows pointing
+      // AT its modelId. A row (alias=X, canonical=C) is generated
+      // both by X's own canonicalId=C and by another entry listing
+      // X as an alias, so provenance is ambiguous when several
+      // targets exist: prefer the sole target with no entry of its
+      // own (the classic alias-entry pattern), else the sole
+      // target overall, else leave canonicalId unset (strict
+      // resolvers then classify UNK instead of guessing).
+      const targetsByAlias = new Map<string, Set<string>>();
+      for (const a of aliasRows) {
+        const k = key(a["provider_id"], a["alias"]);
+        const set = targetsByAlias.get(k) ?? new Set<string>();
+        set.add(String(a["canonical_model_id"]));
+        targetsByAlias.set(k, set);
+      }
+      for (const model of [...modelMap.values()]) {
+        const cands = [...(targetsByAlias.get(key(model.providerId, model.modelId)) ?? [])]
+          .filter((c) => c !== model.modelId);
+        if (cands.length === 0) continue;
+        const absent = cands.filter((c) => !modelMap.has(key(model.providerId, c)));
+        const chosen = absent.length === 1 ? absent[0] : cands.length === 1 ? cands[0] : undefined;
+        if (chosen !== undefined) {
+          const k = key(model.providerId, model.modelId);
+          modelMap.set(k, { ...modelMap.get(k)!, canonicalId: chosen });
+        }
       }
       // Reattach alias ids to the model entry they resolve to:
       // the canonical entry when it exists, otherwise every entry
