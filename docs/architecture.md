@@ -285,8 +285,12 @@ for `peak_multiplier` (separate decision, with partial pricing).
   seam reads the snapshot attributes and applies the owner's
   per-class deny policy; it does not re-fetch or reinterpret the
   catalog facts, and it treats a missing attribute as
-  unknown/denied, never as permission (retention is the boolean ZDR
-  flag today; "region" is the boolean limited-region flag). An untagged
+  unknown/denied by default, never as permission, unless the owner
+  explicitly sets that group's level otherwise (retention is the
+  boolean ZDR flag today; "region" is the boolean limited-region
+  flag, surfaced on groups but not yet an eligibility selector, and
+  per-task-class policy keys do not exist yet — layers are
+  default/groups only). An untagged
   group has no task class to evaluate against: it must not advise
   unless an explicit owner privacy setting (a per-group level or
   the default) provides the applicable rules (missing attributes
@@ -314,6 +318,9 @@ for `peak_multiplier` (separate decision, with partial pricing).
   Policies (https://opencode.ai/docs/policies/), Enterprise
   free-model blocking (https://opencode.ai/docs/enterprise/), and
   config locations/precedence (https://opencode.ai/docs/config/).
+  Today recommend inputs do not carry that host-allowed set
+  explicitly; eligibility relies on upstream host enforcement plus
+  manual application.
 - Privacy groups (owner decision, 2026-12-16) classify each model
   by two axes — retention and training use — with our own short
   labels (not industry terms; ZDR alone covers retention only):
