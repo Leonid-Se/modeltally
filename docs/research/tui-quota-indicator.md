@@ -1,7 +1,8 @@
 # TUI/GUI quota indicator — spike + design
 
-Status: **analysis + plan only** (no code changed; this document is the
-sole deliverable). Written against branch `feat/plugin-synthetic-notice`
+Status: **analysis + plan, partially implemented** — Phase 2 (desktop
+GUI pill) shipped in PR #8 (`4213bc8`) with DeepSeek follow-ups in
+PR #10; TUI surface remains Phase 3. Written against branch `feat/plugin-synthetic-notice`
 HEAD `2887c40`, host OpenCode `2.5.1`, `@opencode/plugin` `2.5.1` as
 installed in `node_modules/@opencode/plugin/dist`. Companion to
 `docs/research/plugin-enforce.md` (the gate design; cited below as
@@ -76,7 +77,8 @@ changeable/rebuildable later without touching the gate.
    as a fabricated 0%/100%. §§4–5.
 5. **Verdicts per surface:** terminal TUI — feasible by types,
    render runtime **probe-needed** (S-TUI-1); desktop GUI pill —
-   feasible by types, bundle loading **probe-needed** (S-GUI-1);
+   feasible by types, bundle loading **PASS** via global-config
+   registration + server restart (§2.4);
    web GUI — **uncertain** (types contradict each other, S-GUI-2);
    CLI print — not feasible by design (status tool only); RPC data
    bridge — **feasible, probe-proven**. Decisions for the owner are
@@ -338,7 +340,7 @@ owner-visible render half still pending):
    window reloads did not refresh it. Restarting only the
    server child process forced a fresh resolve — the server
    then subscribed the bundle file, the host fetched and
-   evaluated it, and the real pill (`weekly ≤4.0%`, digits
+   evaluated it, and the real pill (`5h ≤100% · weekly ≤4.0%`, digits
    format) renders above the composer (owner screenshot +
    agent window capture). Lesson for §6: GUI activation for
    a plugin whose gui export was added after the server
@@ -423,8 +425,10 @@ an appended footer claim is **unverified** (S-TUI-1 checks it).
 
 Sources: `dist/gui/{plugin,context,core,registries,host-apis,
 main,declarations,vite}.d.ts`. Confidence: shapes **Types-high**;
-config-plugin bundle loading in the 2.5.1 desktop app **Unverified**
-(S-GUI-1). The desktop app does **not** honour TUI slots: it has its
+config-plugin bundle loading in the 2.5.1 desktop app **PASS**
+(S-GUI-1, §2.4: global-config registration; a server started
+before the gui export existed needs a server restart to
+re-resolve). The desktop app does **not** honour TUI slots: it has its
 own Solid DOM host with its own closed `SlotMap` and registry
 system. The owner's screenshot row (agent selector + model selector
 in the composer footer) belongs to the host's composer chrome; no
@@ -533,7 +537,7 @@ still defines what a future CLI surface would consume.
 | Client | Ambient spot for indicator | Arbitrary JSX? | Data path (§4) | Confidence |
 |---|---|---|---|---|
 | Terminal TUI | slot `prompt.footer.status` (append) | Yes — `@opentui/solid` text cells | A (RPC) primary; B/C fallback | Types-high; render **unverified** S-TUI-1 |
-| Desktop GUI | `ComposerPill` above composer; alternatives `TitlebarItem`, `window.bottom`, `session.header` | Pill face: label/icon/tone only; pill `menu`, slots, panels: full JSX | A (RPC via `ctx.client`) | Types-high; bundle load **unverified** S-GUI-1 |
+| Desktop GUI | `ComposerPill` above composer; alternatives `TitlebarItem`, `window.bottom`, `session.header` | Pill face: label/icon/tone only; pill `menu`, slots, panels: full JSX | A (RPC via `ctx.client`) | Types-high; bundle load **PASS** S-GUI-1 (global config; server restart if started before the gui export) |
 | Web | same GUI window contributions, if loaded at all | as GUI | A | **Uncertain** — declarations vs bundle-serving contradiction, S-GUI-2 |
 | CLI print / serve | none (status tool on demand) | — | server only (exists) | High (probed §4.4) |
 
@@ -598,14 +602,14 @@ semantics untouched), exported via `src/index.ts`:
   thresholds, ttlMs, hardStaleMs, publishedAtMs})` — the server
   path; and `indicatorFromLimits(info, nowMs)` — source C only:
   maps each present Go meter to a window with
-  `remainingBound = floor-down(100 − percent)` scaled (display-
-  only approximation, `source: "host-limits"`, `decision` computed
-  **only** against the *published* thresholds if the caller
-  supplies them — otherwise `decision` stays `allow` with reason
-  `quota_unknown` … no: for C the honest shape is windows present,
-  `decision: "allow"`, `reason: "host_limits_unjudged"` — a new
+  remaining bound from the floored used percent (display-only
+  approximation, `source: "host-limits"`, `limited` ⇒ bound 0).
+  For C the honest shape is windows present, `decision: "allow"`,
+  `action: "observe"`, `reason: "host_limits_unjudged"` — a new
   reason code confined to source C; the gate's reason set is not
-  polluted). Validator `isQuotaIndicatorState` (strict, cf.
+  polluted. `observedAtMs` is the client's answer instant (the
+  host schema carries no observation time); TTL/hard-stale come
+  from config when supplied, else 300s/3600s defaults. Validator `isQuotaIndicatorState` (strict, cf.
   `isGateEvaluationRecord`): malformed or `v > 1` ⇒ `undefined` ⇒
   UI renders unknown. Future payload versions degrade to unknown,
   never to a guess.
@@ -667,8 +671,10 @@ interface IndicatorSource {
 
 Selection policy (in each UI part, identical code path via the
 shared source module): use A whenever it answers — including an
-explicit `{mode:"off"}`/inert payload (D2); else C; else B; else
-`undefined` (render unknown/hidden per D3). A→C downgrade is
+explicit `{mode:"off"}`/inert payload (D2); else C; else
+`undefined` (render unknown/hidden per D3). Source B is deferred
+(not in the v1 policy; TUI-only escape hatch behind S-TUI-2).
+A→C downgrade is
 sticky per UI session (no flapping between sources on transient
 RPC errors; a successful A answer switches back immediately —
 A is strictly more truthful).
@@ -751,7 +757,12 @@ Design:
 - **Inert-on-drift per part.** Each part checks its host version
   (`ctx.app.version === "2.5.1"` in all three SDKs) and, on
   mismatch, contributes nothing (server: existing behaviour; TUI:
-  no slot claim; GUI: no `ctx.add`). GUI additionally fails safe
+  no slot claim; GUI: no `ctx.add`). The split implemented in
+  PR #10: on an unsupported host the server registers **no**
+  indicator RPC at all; on a supported host, `off`/invalid
+  configurations still publish their explicit off/inert payloads
+  (D2), and an RPC registration failure is surfaced kind-only in
+  `modeltally_status` (`rpcRegistrationError`). GUI additionally fails safe
   if the host rejects the bundle (pill simply absent; the
   rejection-logging path itself is a diagnostic still to
   establish — §6 S-GUI-1 step 3). Bumping the pin is one commit
@@ -830,7 +841,7 @@ validator pins (malformed, `v:2`, missing thresholds ⇒
 `undefined`). Invariant test extension: no `@opencode/plugin`
 import under `src/core` (existing guard) covers the new file.
 
-### Phase 2 — First surface adapter (whichever of S-TUI-1/S-GUI-1 passes first; owner decision D1 puts the desktop GUI pill first)
+### Phase 2 — First surface adapter (DONE for GUI in PR #8 `4213bc8` + follow-ups PR #10; owner decision D1 put the desktop GUI pill first)
 
 - Extract shared pure options validator (§5d) — behaviour-
   preserving; existing option pins green.
@@ -1003,6 +1014,14 @@ beyond the pinned host `2.5.1`.
 Implementation must not arm the new surfaces for the owner beyond
 Temp smoke until the relevant Phase-0 spike + Phase-2/3 live smoke
 pass (§6), mirroring plugin-enforce §4.4 activation discipline.
+
+**Implementation status (2026-12-16):** Phase 2 GUI shipped in
+PR #8 (`4213bc8`) with DeepSeek follow-ups in PR #10; S-GUI-1
+passed via global-config registration + server restart (§2.4).
+Remaining: Phase 3 TUI surface (S-TUI-1 pending), ring rendering
+behind `indicatorStyle` (validator currently accepts only
+`digits`/`off`), GUI disable-cleanup check, and §4.4 block
+presentation before any warn/block activation.
 
 ## References
 
