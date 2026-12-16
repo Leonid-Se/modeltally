@@ -140,8 +140,24 @@ export default Plugin.define({
                   : w.state,
           };
         });
+        // Label shows the two headline windows (5h rolling +
+        // weekly) when present; tone still follows the tightest.
+        const headline = (current?.windows ?? [])
+          .filter(
+            (w) =>
+              (w.key === "rolling" || w.key === "weekly") &&
+              w.remainingBoundScaled !== undefined &&
+              (w.state === "usable" || w.state === "fresh_no_reset") &&
+              (w.resetsAtMs === undefined || w.resetsAtMs > now) &&
+              !(w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs),
+          )
+          .sort((a, b) => (a.key === "rolling" ? -1 : b.key === "rolling" ? 1 : 0))
+          .map((w) => `${w.key === "rolling" ? "5h" : "weekly"} ≤${formatBoundPercent(BigInt(w.remainingBoundScaled!))}`)
+          .join(" · ");
+        const suffix = view.kind === "partial" ? " · partial" : view.kind === "stale" ? " · stale" : "";
+        const label = headline !== "" ? `${current?.source === "host-limits" ? "host " : ""}${headline}${suffix}` : view.textLabel;
         return {
-          label: view.textLabel,
+          label,
           title: view.textLabel,
           ...(tone !== undefined ? { tone } : {}),
           ...(rows.length > 0 ? { rows } : {}),
