@@ -1928,6 +1928,40 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.deepEqual(report.residual, []);
   });
 
+  test("report tier comes from the Go provider's plan, never another provider's later plan", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const now = Date.now();
+    // Another provider's plan is effective MORE recently than the Go
+    // plan; report must still resolve the Go tier (its denominators
+    // and reconcile scope are Go), not the other provider's.
+    run([
+      "plan", "set", "--provider", "some-other-provider", "--tier", "other-tier",
+      "--anchor", iso(now - 2000), "--effective-from", iso(now - 2000),
+      "--sidecar", sidecarPath,
+    ]);
+    const beforeGo = run(["report", "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
+    assert.equal(beforeGo.tier, "go");
+    assert.equal(beforeGo.tierAssumed, true);
+    run([
+      "plan", "set", "--provider", "opencode-go", "--tier", "go-plus",
+      "--anchor", iso(now - 10_000), "--effective-from", iso(now - 10_000),
+      "--sidecar", sidecarPath,
+    ]);
+    const afterGo = run(["report", "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
+    assert.equal(afterGo.tier, "go-plus");
+    assert.equal(afterGo.tierAssumed, undefined);
+  });
+
   test("plan set rejects a nonzero price for free_period via CLI", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

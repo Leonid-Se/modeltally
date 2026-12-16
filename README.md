@@ -97,9 +97,11 @@ when a source database path is available. An OpenCode plugin (quota gate) is in
 - Automatic signals are failure-only in v1 (repeat request,
   rework marker, majority tool errors; auto_steps deferred pending
   calibration) and carry no task class yet; untagged automatic
-  failures are surfaced separately (`untaggedFailures` in
-  `recommend` output) instead of being silently dropped by a
-  `--task-class` filter, and they never enable `advise`. Per-class
+  outcomes are surfaced separately (`untaggedFailures` in
+  `recommend` output, counting failures, successes and total)
+  instead of being silently dropped by a `--task-class` filter,
+  and by themselves they do not create per-class `advise` groups
+  (the aggregate is diagnostic). Per-class
   blocking by automatic signals is not claimed until they carry a
   real task class (owner decision).
 - Entitlement eras (free period vs paid): record episodes with

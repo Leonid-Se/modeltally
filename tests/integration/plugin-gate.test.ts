@@ -579,6 +579,31 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("a synthetic notice is not even attempted once the hook budget is exhausted, and is retried later", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100 });
+    try {
+      fx.percent = 90;
+      // The entry write hangs past the 100 ms budget, so notifyOnce
+      // runs with an already-aborted budget signal. The notice must
+      // not be attempted at all (no side-effect after timeout), and
+      // must not be marked sent: the next step retries it.
+      fx.hangEntry = true;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 0);
+      assert.equal(fx.synthetics.length, 0);
+      delete fx.hangEntry;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+      assert.equal(fx.synthetics.length, 1);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("a rejected synthetic notice is retried on the next identical step", async () => {
     const fx = await setupFixture({ mode: "warn" });
     try {

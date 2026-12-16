@@ -937,9 +937,12 @@ async function main(): Promise<void> {
         unpricedByProvider: opened.store.countUnpricedByProvider(tx),
         partialByProvider: opened.store.countPartialByProvider(tx),
       }));
-      // Latest plan version effective now across all stored plans.
+      // Latest plan version effective now for the Go provider:
+      // report denominators/reconcile are Go-scoped, so another
+      // provider's more recent plan must never supply the tier.
       let version: Plan["versions"][number] | undefined;
       for (const p of data.plans) {
+        if (p.providerId !== "opencode-go") continue;
         const v = planVersionAt(p, now);
         if (v !== undefined && (version === undefined || v.effectiveFromMs > version.effectiveFromMs)) {
           version = v;

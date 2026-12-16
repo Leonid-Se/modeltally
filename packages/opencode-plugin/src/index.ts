@@ -340,13 +340,25 @@ export default Plugin.define({
       try {
         const synthetic = (ctx.session as { synthetic?: unknown }).synthetic;
         if (typeof synthetic !== "function") return "unavailable";
-        const operation = Promise.resolve().then(() => (synthetic as (input: unknown) => Promise<unknown>).call(ctx.session, {
+        // Never even attempt the side-effect once the hook budget is
+        // exhausted (the entry wait may have consumed it): the call
+        // is retried on the next step instead of landing after the
+        // hook already timed out. The re-check inside the then()
+        // covers an abort between scheduling and the microtask run;
+        // check-and-call are synchronous, so no abort can slip
+        // between them. An abort after the call keeps the existing
+        // indeterminate-timeout semantics.
+        if (budget.signal.aborted) return "failed";
+        const operation = Promise.resolve().then(() => {
+          if (budget.signal.aborted) throw new Error("hook budget exhausted before synthetic notice");
+          return (synthetic as (input: unknown) => Promise<unknown>).call(ctx.session, {
           sessionID,
           text,
           description: "ModelTally quota notice",
           delivery: "queue",
           resume: false,
-        }));
+          });
+        });
         const admitted = await budget.wait(operation.then(() => "admitted" as const));
         return admitted ?? "timeout";
       } catch {
