@@ -331,6 +331,19 @@ owner-visible render half still pending):
    staged sequence in §6 remains the diagnostic ladder for
    future surfaces; the first step for GUI is now known:
    register in global config, then reload/new session.
+   **Resolution for the real package (2026-12-16):** the
+   long-lived desktop server process (started 2026-12-15,
+   before the gui export existed) kept a stale plugin
+   resolution without `features.gui`; config toggles and
+   window reloads did not refresh it. Restarting only the
+   server child process forced a fresh resolve — the server
+   then subscribed the bundle file, the host fetched and
+   evaluated it, and the real pill (`weekly ≤4.0%`, digits
+   format) renders above the composer (owner screenshot +
+   agent window capture). Lesson for §6: GUI activation for
+   a plugin whose gui export was added after the server
+   started requires a server restart (or full app restart),
+   not just a config toggle.
    Beam's follow-up research (same day, reading the installed
    desktop host code) confirms the mechanism: the host calls
    `plugin.list` with no location, filters reserved/builtin
