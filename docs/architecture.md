@@ -60,7 +60,9 @@ committed.
    fingerprint (schema, file identity, header counters,
    `data_version`); append-only raw revisions, rowid cursor with
    tail recheck, full resync when the fingerprint changes.
-4. **Normalize** — per-provider token adapters with a norm version.
+4. **Normalize** — one OpenCode V2 token-shape adapter applied to
+   all providers, with a norm version; provider differences live in
+   pricing policy.
    Canonical token counts live in a child table
    `token_count(message_id, kind, count, unit)` so text, image,
    audio, PDF and tool-output kinds with different units
@@ -259,10 +261,15 @@ for `peak_multiplier` (separate decision, with partial pricing).
 - Sidecar writes go through core use-cases (ingest, pricing, plans,
   signals, journal/outcome, import); a future plugin calls
   use-cases and never writes directly.
-- Derived pricing/norm rows are immutable per generation
-  (pricegen/normgen stamps): opening a sidecar never deletes
-  generations, and views display a fact under its own period's
-  system (see «Раскладка против поколений расчёта» above).
+- Derived pricing/norm rows are immutable per generation in normal
+  operation (`pricegen`/`normgen` stamps): opening a sidecar never
+  deletes generations, and views display a fact under its own
+  period's system (see «Раскладка против поколений расчёта» above).
+  The owner-approved one-time dev-DB conversion described in
+  `docs/research/generation-package.md` may convert/re-stamp known
+  legacy formats only while preserving historical prices, tariffs,
+  periods and provenance; it is not routine backfill or general
+  compatibility.
 - The core has no OpenCode Plugin API imports; adapters and the
   plugin depend on the core, not the reverse.
 - Recommendations never write the user's OpenCode configuration;

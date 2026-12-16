@@ -1,8 +1,8 @@
 // Canonical token counts, stored per (kind, unit) rather than as fixed
 // columns, so multimodal kinds with different units are representable
 // from day one. Counts of different units are never summed together.
-// Provider-specific token shapes normalize into these counts later
-// (per-provider adapters get their own norm version).
+// OpenCode V2 token shapes normalize into these counts later; provider
+// differences are handled by pricing policy, not shape adapters.
 
 export const TOKEN_KINDS = [
   "input",

@@ -61,8 +61,13 @@ export interface SourceSnapshotReader {
     afterRowid: number,
     limit: number,
   ): SourceMessageRow[];
-  /** (message_id, rowid) of every usage-bearing source row (full audit). */
+  /** (message_id, rowid) of every usage-bearing source row for reconciliation. */
   readUsageKeys(): ReadonlyArray<{ readonly messageId: string; readonly srcRowid: number }>;
+  /** Active-content cutoff for staged session reverts in this snapshot. */
+  readRevertBoundaries(): ReadonlyArray<{
+    readonly sessionId: string;
+    readonly boundarySeq: number;
+  }>;
   readSession(id: string): SourceSessionRow | undefined;
   maxRowid(): number;
   /** User-typed rows after a rowid cursor (auto-signals source facts). */
@@ -136,10 +141,11 @@ export interface IngestStorePort {
   upsertSession(tx: StorageTransaction, deviceId: DeviceId, session: SourceSessionRow): void;
   countRevisions(tx: StorageTransaction): number;
   countRevokedRevisions(tx: StorageTransaction): number;
+  countActiveRevisions(tx: StorageTransaction, deviceId: DeviceId): number;
   /**
    * Mark THIS device's revisions whose source rows no longer exist
-   * (full audit). Revisions of other devices (e.g. imported history)
-   * are never revoked by another device's audit.
+   * (ingest reconciliation). Revisions of other devices (e.g. imported history)
+   * are never revoked by another device's reconciliation.
    */
   revokeMissingRevisions(
     tx: StorageTransaction,
@@ -322,8 +328,7 @@ export interface SidecarStorePort
   /**
    * Full reconciliation of signal features for one device: upsert
    * the given rows, delete stored facts whose message is no longer
-   * a valid user message in the source (deleted or emptied prompts
-   * must retract their signals on the next compute).
+   * present in the active source (including staged-revert tails).
    */
   reconcileUserMessages(
     tx: StorageTransaction,
@@ -340,7 +345,7 @@ export interface SidecarStorePort
     messageIds: readonly string[],
   ): number;
   listUserMessages(tx: StorageTransaction, deviceId: DeviceId): UserMessageFact[];
-  /** Latest assistant/compaction revision per message, for signal attribution. */
+  /** Latest assistant/compaction revision per message, for attribution and retraction scope. */
   listAssistantMessagesForSignals(
     tx: StorageTransaction,
     deviceId: DeviceId,
@@ -450,6 +455,8 @@ export interface UserMessageFact extends UserMessageFactInput {
 export interface AssistantSignalFact {
   readonly messageId: string;
   readonly sessionId: string;
+  readonly sourceType: string;
+  readonly revoked: boolean;
   readonly seq: number;
   readonly timeCreatedMs: number;
   readonly providerId?: string;

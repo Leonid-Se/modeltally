@@ -29,6 +29,38 @@ describe("Go token shape normalization", () => {
     assert.equal(totalTokenCount(counts, "cache_read", "tokens"), 0n);
   });
 
+  test("accepts only known token keys and reports unknown-key paths", () => {
+    assert.throws(
+      () => normalizeGoTokens({ input: 10, thinking: 500 }),
+      (error: unknown) =>
+        error instanceof TokenNormError && error.message.includes("tokens.thinking"),
+    );
+    assert.throws(
+      () => normalizeGoTokens({ cache: { read: 5, write_5m: 7 } }),
+      (error: unknown) =>
+        error instanceof TokenNormError && error.message.includes("tokens.cache.write_5m"),
+    );
+  });
+
+  test("accepts missing/null cache, nullish counts and explicit zero", () => {
+    assert.deepEqual(normalizeGoTokens({ input: null, output: undefined }), []);
+    assert.deepEqual(normalizeGoTokens({ input: 0, cache: null }), []);
+    assert.deepEqual(normalizeGoTokens({ cache: { read: null, write: 0 } }), []);
+    assert.deepEqual(normalizeGoTokens({ input: 12n }), [
+      { kind: "input", unit: "tokens", count: 12n },
+    ]);
+  });
+
+  test("rejects cache values that are not plain objects", () => {
+    for (const cache of [[], 1, "cache", false]) {
+      assert.throws(
+        () => normalizeGoTokens({ cache }),
+        (error: unknown) =>
+          error instanceof TokenNormError && error.message.includes("tokens.cache"),
+      );
+    }
+  });
+
   test("fails explicitly on negative, fractional or wrong-typed counts", () => {
     assert.throws(() => normalizeGoTokens({ input: -1 }), TokenNormError);
     assert.throws(() => normalizeGoTokens({ input: 1.5 }), TokenNormError);

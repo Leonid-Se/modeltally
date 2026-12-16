@@ -9,7 +9,7 @@ import {
   type TokenKind,
 } from "../domain/tokens.js";
 
-export const NORM_GENERATION = "normgen-2";
+export const NORM_GENERATION = "normgen-3";
 
 export class TokenNormError extends Error {
   constructor(message: string) {
@@ -57,11 +57,38 @@ const SHAPE: ReadonlyArray<{ path: string; get: (t: unknown) => bigint; kind: To
   },
 ];
 
-function cacheOf(tokens: unknown): unknown {
-  if (tokens === null || typeof tokens !== "object") {
-    throw new TokenNormError("go tokens: tokens is not an object");
+const TOKEN_KEYS = new Set(["input", "output", "reasoning", "cache"]);
+const CACHE_KEYS = new Set(["read", "write"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function assertKnownKeys(
+  value: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  path: string,
+): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw new TokenNormError(`go tokens: unknown key ${path}.${key}`);
+    }
   }
-  return (tokens as Record<string, unknown>)["cache"] ?? {};
+}
+
+function cacheOf(tokens: unknown): unknown {
+  if (!isPlainObject(tokens)) {
+    throw new TokenNormError("go tokens: tokens is not a plain object");
+  }
+  const cache = tokens["cache"];
+  if (cache === undefined || cache === null) return {};
+  if (!isPlainObject(cache)) {
+    throw new TokenNormError("go tokens: tokens.cache is not a plain object");
+  }
+  assertKnownKeys(cache, CACHE_KEYS, "tokens.cache");
+  return cache;
 }
 
 /**
@@ -71,9 +98,10 @@ function cacheOf(tokens: unknown): unknown {
  * the output price for Go.
  */
 export function normalizeGoTokens(rawTokens: unknown): readonly TokenCount[] {
-  if (rawTokens === null || typeof rawTokens !== "object" || Array.isArray(rawTokens)) {
-    throw new TokenNormError("go tokens: tokens is not an object");
+  if (!isPlainObject(rawTokens)) {
+    throw new TokenNormError("go tokens: tokens is not a plain object");
   }
+  assertKnownKeys(rawTokens, TOKEN_KEYS, "tokens");
   const out: TokenCount[] = [];
   for (const row of SHAPE) {
     const count = row.get(rawTokens);

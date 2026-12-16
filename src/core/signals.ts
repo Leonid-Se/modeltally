@@ -167,7 +167,7 @@ export function computeAutoSignals(input: {
     bySession.set(u.sessionId, list);
   }
   for (const a of input.assistantMessages) {
-    if (a.preForkCopy) continue;
+    if (a.preForkCopy || a.revoked || a.sourceType !== "assistant") continue;
     const list = bySession.get(a.sessionId) ?? { users: [], assistants: [] };
     list.assistants.push(a);
     bySession.set(a.sessionId, list);

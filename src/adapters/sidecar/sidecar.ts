@@ -369,7 +369,7 @@ export class SqliteSidecar implements SidecarStorePort {
     revokedAtMs: number,
   ): number {
     tx.execute(
-      "CREATE TEMP TABLE IF NOT EXISTS revocation_keys(message_id TEXT NOT NULL, src_rowid INTEGER NOT NULL)",
+      "CREATE TEMP TABLE IF NOT EXISTS revocation_keys(message_id TEXT NOT NULL, src_rowid INTEGER NOT NULL, PRIMARY KEY(message_id, src_rowid)) WITHOUT ROWID",
     );
     tx.execute("DELETE FROM revocation_keys");
     try {
@@ -445,6 +445,15 @@ export class SqliteSidecar implements SidecarStorePort {
     const row = this.one(
       tx,
       "SELECT COUNT(*) AS c FROM src_message_revision WHERE revoked_at IS NOT NULL",
+    );
+    return Number(row?.["c"] ?? 0);
+  }
+
+  countActiveRevisions(tx: StorageTransaction, deviceId: DeviceId): number {
+    const row = this.one(
+      tx,
+      "SELECT COUNT(*) AS c FROM src_message_revision WHERE device_id = ? AND revoked_at IS NULL",
+      [deviceId],
     );
     return Number(row?.["c"] ?? 0);
   }
@@ -990,18 +999,26 @@ export class SqliteSidecar implements SidecarStorePort {
       // Alias rows are owner-stamped: (owner, alias, canonical).
       // The row with alias == owner carries the owner's
       // canonicalId; every other row adds the alias to the
-      // owner's aliases. Entries are only updated in place —
-      // never created here — so pricing keeps returning the
-      // rate-carrying entry, an alias claimed by two owners
-      // stays ambiguous for strict resolvers, and an alias of a
-      // TRN entry can never migrate to a separate canonical
-      // entry. Rows exported before owner stamping have no
-      // owner_model_id; fall back to the canonical target.
+      // owner's aliases. An owner-stamped row whose owner has no
+      // other attributes still materializes a minimal entry for
+      // that owner (no invented rates/privacy/usage/multiplier):
+      // dropping it would let an alias shared with an
+      // attribute-less model resolve unambiguously to the other
+      // owner. Ownerless rows never create a model from the
+      // canonical target. Existing owners are updated in place, so
+      // pricing keeps returning the rate-carrying entry and a
+      // canonicalId target is never materialized as a separate
+      // model.
       for (const a of aliasRows) {
-        const ownerId = String(a["owner_model_id"] ?? a["canonical_model_id"]);
-        const ownerKey = key(a["provider_id"], ownerId);
-        const owner = modelMap.get(ownerKey);
-        if (owner === undefined) continue;
+        const stampedOwner = a["owner_model_id"];
+        const ownerId = String(stampedOwner ?? a["canonical_model_id"]);
+        const providerId = String(a["provider_id"]);
+        const ownerKey = key(providerId, ownerId);
+        let owner = modelMap.get(ownerKey);
+        if (owner === undefined) {
+          if (stampedOwner === undefined || stampedOwner === null) continue;
+          owner = ensure(providerId, ownerId);
+        }
         const alias = String(a["alias"]);
         if (alias === owner.modelId) {
           const canonicalId = String(a["canonical_model_id"]);
@@ -1541,7 +1558,8 @@ export class SqliteSidecar implements SidecarStorePort {
   ): AssistantSignalFact[] {
     const rows = this.all(
       tx,
-      `SELECT r.message_id, r.session_id, r.seq, r.time_created, r.provider_id, r.model_id, r.variant,
+      `SELECT r.message_id, r.session_id, r.source_type, r.revoked_at,
+              r.seq, r.time_created, r.provider_id, r.model_id, r.variant,
               CASE WHEN s.fork_session_id IS NOT NULL AND r.time_created < s.time_created
                    THEN 1 ELSE 0 END AS pre_fork
        FROM (
@@ -1558,6 +1576,8 @@ export class SqliteSidecar implements SidecarStorePort {
     return rows.map((r) => ({
       messageId: String(r["message_id"]),
       sessionId: String(r["session_id"]),
+      sourceType: String(r["source_type"]),
+      revoked: r["revoked_at"] != null,
       seq: Number(r["seq"]),
       timeCreatedMs: Number(r["time_created"]),
       ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),

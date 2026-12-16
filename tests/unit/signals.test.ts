@@ -53,6 +53,8 @@ function mkAssistant(
   return {
     messageId,
     sessionId: "sess",
+    sourceType: "assistant",
+    revoked: false,
     seq,
     timeCreatedMs,
     providerId: "opencode-go",
@@ -194,6 +196,29 @@ describe("auto signals (v1 rules)", () => {
       toolStatsByMessage: new Map(),
     });
     assert.equal(drafts.length, 0);
+  });
+
+  test("compaction and revoked assistants cannot become turn targets or tool-error signals", () => {
+    const result = computeAutoSignals({
+      deviceId: DEVICE,
+      userMessages: [
+        mkUser("u1", 1, T0, LONG_A),
+        mkUser("u2", 4, T0 + 120_000, LONG_A),
+      ],
+      assistantMessages: [
+        mkAssistant("a1", 2, T0 + 30_000),
+        mkAssistant("c1", 3, T0 + 60_000, { sourceType: "compaction" }),
+        mkAssistant("revoked", 5, T0 + 180_000, { revoked: true }),
+      ],
+      toolStatsByMessage: new Map([
+        ["c1", { completed: 0, errors: 3 }],
+        ["revoked", { completed: 0, errors: 3 }],
+      ]),
+    });
+    assert.deepEqual(
+      result.drafts.map((draft) => [draft.signal, draft.messageId]),
+      [["auto_repeat_request", "a1"]],
+    );
   });
 
   test("normalization and HMAC: variants hash equal, secret matters, no bare sha256", () => {
