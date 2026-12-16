@@ -2187,9 +2187,12 @@ export class SqliteSidecar implements SidecarStorePort {
         rows = rows.filter((r) => r["owner_model_id"] !== undefined);
         const seenCanonical = new Map<string, string>();
         for (const row of rows) {
-          // Per exported snapshot: the same alias may legitimately
-          // point at a different canonical in another snapshot.
-          const k = `${row["snapshot_id"]}\u0000${row["provider_id"]}\u0000${row["owner_model_id"]}\u0000${row["alias"]}`;
+          // Per REMAPPED snapshot: the same alias may legitimately
+          // point at a different canonical in another snapshot,
+          // but two exported ids mapping to one local snapshot
+          // (same natural key) must not smuggle a conflict past.
+          const mappedSnapshotId = snapId(row["snapshot_id"]);
+          const k = `${mappedSnapshotId}\u0000${row["provider_id"]}\u0000${row["owner_model_id"]}\u0000${row["alias"]}`;
           const canonical = String(row["canonical_model_id"]);
           const prev = seenCanonical.get(k);
           if (prev !== undefined && prev !== canonical) {
@@ -2198,6 +2201,16 @@ export class SqliteSidecar implements SidecarStorePort {
             );
           }
           seenCanonical.set(k, canonical);
+          const existing = this.one(
+            tx,
+            "SELECT canonical_model_id FROM model_alias WHERE snapshot_id = ? AND provider_id = ? AND owner_model_id = ? AND alias = ?",
+            [mappedSnapshotId, String(row["provider_id"]), String(row["owner_model_id"]), String(row["alias"])],
+          );
+          if (existing !== undefined && String(existing["canonical_model_id"]) !== canonical) {
+            throw new Error(
+              `import: conflicting model_alias rows for ${String(row["provider_id"])}/${String(row["owner_model_id"])}/${String(row["alias"])} (${String(existing["canonical_model_id"])} vs ${canonical})`,
+            );
+          }
         }
       }
       insertAll(table, rows, (row) => ({

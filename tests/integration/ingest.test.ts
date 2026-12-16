@@ -1717,6 +1717,36 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("conflicting aliases via remapped duplicate snapshot ids are rejected (Terra re-check 7)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-remap-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      fetchedAtMs: Date.now() - 100_000,
+      models: [{ providerId: "opencode-go", modelId: "payload", canonicalId: "first", privacy: { training: false, zdr: true } }],
+    });
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      fetchedAtMs: Date.now() - 1_000,
+      models: [{ providerId: "opencode-go", modelId: "payload", canonicalId: "second", privacy: { training: false, zdr: false } }],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    const snaps = payload["price_snapshot"] ?? [];
+    assert.equal(snaps.length, 2);
+    snaps[1]!["content_hash"] = snaps[0]!["content_hash"];
+    const target = openSidecar(join(root, "alias-remap-target.db"), { create: true });
+    try {
+      assert.throws(
+        () => target.database.transaction((tx) => target.store.importTables(tx, payload)),
+        /conflicting model_alias rows/,
+      );
+    } finally {
+      target.database.close();
+    }
+  });
+
   test("CLI recommend on a missing sidecar fails without creating it", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "missing-sidecar.db");
