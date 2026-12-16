@@ -25,7 +25,8 @@ default — one exception: the legacy double-T spelling
 canonical name and never read as-is). If that variable is unset or empty, the OpenCode
 credential store is tried, but only for the default endpoint and
 when a source database path is available. An OpenCode plugin (quota gate) is in
-`packages/opencode-plugin/` — see the Plugin section below. No UI yet.
+`packages/opencode-plugin/` — see the Plugin section below. A desktop
+GUI quota pill is included; a TUI surface is not yet implemented.
 
 ## Principles
 
@@ -47,7 +48,7 @@ when a source database path is available. An OpenCode plugin (quota gate) is in
   as such instead of becoming zeroes.
 - Recommendations are read-only by default. ModelTally does not write
   to the user's OpenCode configuration; applying a recommendation is
-  an explicit owner action (a future plugin may assist, with consent).
+  an explicit owner action (the plugin does not apply them either).
 - Quality profiles start small: external benchmarks are only priors;
   the owner's verified outcomes per task class are the main signal.
   Learning starts at 2 verified outcomes per key (shadow/advise

@@ -911,7 +911,7 @@ import under `src/core` (existing guard) covers the new file.
 ```jsonc
 // packages/opencode-plugin/package.json exports
 { ".": "./src/index.ts",
-  "./tui": "./src/tui.tsx",                       // Phase 2 (TS entry; fallback: compiled JS per plugin-enforce §7 if loader misbehaves — S-TUI-1 decides)
+  "./tui": "./src/tui.tsx",                       // Phase 3, pending (TS entry; fallback: compiled JS per plugin-enforce §7 if loader misbehaves — S-TUI-1 decides)
   "./gui-experimental": "./dist/gui-experimental.cjs" }  // built artifact; build wiring + exports + GUI tests land in Phase 2 per decision D1 (GUI first)
 ```
 
