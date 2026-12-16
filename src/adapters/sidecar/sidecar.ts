@@ -369,7 +369,7 @@ export class SqliteSidecar implements SidecarStorePort {
     revokedAtMs: number,
   ): number {
     tx.execute(
-      "CREATE TEMP TABLE IF NOT EXISTS revocation_keys(message_id TEXT NOT NULL, src_rowid INTEGER NOT NULL)",
+      "CREATE TEMP TABLE IF NOT EXISTS revocation_keys(message_id TEXT NOT NULL, src_rowid INTEGER NOT NULL, PRIMARY KEY(message_id, src_rowid)) WITHOUT ROWID",
     );
     tx.execute("DELETE FROM revocation_keys");
     try {
@@ -445,6 +445,15 @@ export class SqliteSidecar implements SidecarStorePort {
     const row = this.one(
       tx,
       "SELECT COUNT(*) AS c FROM src_message_revision WHERE revoked_at IS NOT NULL",
+    );
+    return Number(row?.["c"] ?? 0);
+  }
+
+  countActiveRevisions(tx: StorageTransaction, deviceId: DeviceId): number {
+    const row = this.one(
+      tx,
+      "SELECT COUNT(*) AS c FROM src_message_revision WHERE device_id = ? AND revoked_at IS NULL",
+      [deviceId],
     );
     return Number(row?.["c"] ?? 0);
   }
@@ -1541,7 +1550,8 @@ export class SqliteSidecar implements SidecarStorePort {
   ): AssistantSignalFact[] {
     const rows = this.all(
       tx,
-      `SELECT r.message_id, r.session_id, r.seq, r.time_created, r.provider_id, r.model_id, r.variant,
+      `SELECT r.message_id, r.session_id, r.source_type, r.revoked_at,
+              r.seq, r.time_created, r.provider_id, r.model_id, r.variant,
               CASE WHEN s.fork_session_id IS NOT NULL AND r.time_created < s.time_created
                    THEN 1 ELSE 0 END AS pre_fork
        FROM (
@@ -1558,6 +1568,8 @@ export class SqliteSidecar implements SidecarStorePort {
     return rows.map((r) => ({
       messageId: String(r["message_id"]),
       sessionId: String(r["session_id"]),
+      sourceType: String(r["source_type"]),
+      revoked: r["revoked_at"] != null,
       seq: Number(r["seq"]),
       timeCreatedMs: Number(r["time_created"]),
       ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),

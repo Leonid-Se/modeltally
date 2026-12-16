@@ -87,10 +87,12 @@ when a source database path is available. An OpenCode plugin (quota gate) is in
   service tier and grounding charges are not recorded in the source
   database; interactive local messages are assumed non-batch /
   standard tier.
-- Deleted source rows are revoked only on full-audit runs
-  (`sync --full-audit` / identity resync); session reverts are not
-  detected. Revoked rows stay in quota facts because the provider
-  already billed them — revocation marks active-content divergence.
+- Deleted source usage rows are revoked on every non-dry-run ingest;
+  an empty-source guard prevents accidental mass revocation. Staged
+  session reverts mask their inactive tail from signal attribution
+  without setting `revoked_at`; if commit deletes those source rows,
+  the next ingest revokes them. Revoked usage stays in quota facts
+  because the provider already billed it.
 - Custom provider endpoints whose ID differs from the catalog key
   price as unknown until an explicit alias is configured
   (`providerAliases` in the config file).
@@ -101,9 +103,12 @@ when a source database path is available. An OpenCode plugin (quota gate) is in
   `recommend` output, counting failures, successes and total)
   instead of being silently dropped by a `--task-class` filter,
   and by themselves they do not create per-class `advise` groups
-  (the aggregate is diagnostic). Per-class
-  blocking by automatic signals is not claimed until they carry a
-  real task class (owner decision).
+  (the aggregate is diagnostic). Compaction and revoked assistants
+  are excluded from attribution, while old automatic outcomes on
+  them are retracted; every user row remains a turn boundary, with
+  empty/malformed text represented by empty features and counted as
+  an anomaly. Per-class blocking by automatic signals is not claimed
+  until they carry a real task class (owner decision).
 - Recommendations apply privacy eligibility on top of the host's
   own model restrictions (workspace/app settings, policies —
   never duplicated here): each used model is classified from its

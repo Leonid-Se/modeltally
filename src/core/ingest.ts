@@ -40,6 +40,7 @@ export interface IngestReport {
   readonly sessionsUpserted: number;
   readonly normErrors: number;
   readonly revokedRevisions: number;
+  readonly revocationWarning?: string;
   readonly cursorRowid: number;
   readonly fingerprint: SourceFingerprint;
 }
@@ -353,18 +354,40 @@ export function runIngest(input: {
       }
     }
 
-    // Full-audit revoke: on identity resync (or explicit --full-audit),
-    // revisions whose source rows were deleted are marked revoked.
+    // Reconcile source keys on every write ingest: revisions whose
+    // source rows were deleted are marked revoked.
     // Revoked rows STAY in quota facts (the provider billed them);
     // the flag marks active-content divergence only. Append-only
     // history is preserved; revocation is a flag, not deletion.
     let revokedRevisions = 0;
-    if (!dryRun && fingerprintChanged) {
+    let revocationWarning: string | undefined;
+    let revocationAt: number | undefined;
+    let revocationCompleted = false;
+    if (!dryRun) {
       const keys = reader.readUsageKeys();
-      const resyncAt = Date.now();
-      revokedRevisions = input.database.transaction((tx) =>
-        input.store.revokeMissingRevisions(tx, input.deviceId, keys, resyncAt),
-      );
+      const reconciliation = input.database.transaction((tx) => {
+        const activeRevisions = input.store.countActiveRevisions(tx, input.deviceId);
+        if (keys.length === 0 && activeRevisions > 0) {
+          return {
+            warning:
+              `source returned no usage keys but ${activeRevisions} active revisions exist for this device; skipping revocation (wrong --db or empty snapshot?)`,
+          };
+        }
+        const revokedAt = Date.now();
+        return {
+          revoked: input.store.revokeMissingRevisions(tx, input.deviceId, keys, revokedAt),
+          revokedAt,
+        };
+      });
+      if ("warning" in reconciliation) {
+        revocationWarning = reconciliation.warning;
+      } else {
+        revokedRevisions = reconciliation.revoked;
+        revocationAt = reconciliation.revokedAt;
+        revocationCompleted = true;
+      }
+    }
+    if (!dryRun && fingerprintChanged) {
       // Renorm from stored raw: revisions whose source rows are gone
       // (revoked above) still carry raw_data in the sidecar, so their
       // current-generation norm can be rebuilt without the source.
@@ -413,7 +436,9 @@ export function runIngest(input: {
           updatedWatermarkMs: watermark,
           identityJson: identityJsonOf(fingerprint),
           changeJson: changeJsonOf(fingerprint),
-          lastFullResyncAt: resyncAt,
+          ...(fingerprintChanged && revocationCompleted && revocationAt !== undefined
+            ? { lastFullResyncAt: revocationAt }
+            : {}),
         }),
       );
     }
@@ -427,6 +452,7 @@ export function runIngest(input: {
       sessionsUpserted,
       normErrors: normErrorMessages.size,
       revokedRevisions,
+      ...(revocationWarning !== undefined ? { revocationWarning } : {}),
       cursorRowid: after,
       fingerprint,
     };

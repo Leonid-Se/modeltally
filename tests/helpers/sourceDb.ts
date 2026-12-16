@@ -9,6 +9,7 @@ export interface AssistantMessageSpec {
   readonly id: string;
   readonly sessionId: string;
   readonly type?: string;
+  readonly seq?: number;
   readonly providerId: string;
   readonly modelId: string;
   readonly variant?: string;
@@ -56,7 +57,7 @@ export function createSourceDb(path: string, options?: { wal?: boolean; brokenSc
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_id TEXT,
       fork_session_id TEXT, fork_boundary TEXT,
       title TEXT, directory TEXT, agent TEXT, model TEXT,
-      time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+      time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, revert TEXT
     );
     CREATE TABLE session_part (
       message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -85,24 +86,36 @@ export function insertSession(
   db: DatabaseSync,
   id: string,
   timeMs: number,
-  fork?: { readonly forkSessionId: string; readonly forkBoundary?: string },
+  options?: {
+    readonly forkSessionId?: string;
+    readonly forkBoundary?: string;
+    readonly revert?: string | null;
+  },
 ): void {
   db.prepare(
-    `INSERT INTO session_v2(id, project_id, parent_id, fork_session_id, fork_boundary, title, directory, agent, model, time_created, time_updated)
-     VALUES (?, 'proj-test', NULL, ?, ?, 'test session', '/work/test', 'test-agent', NULL, ?, ?)`,
-  ).run(id, fork?.forkSessionId ?? null, fork?.forkBoundary ?? null, timeMs, timeMs);
+    `INSERT INTO session_v2(id, project_id, parent_id, fork_session_id, fork_boundary, title, directory, agent, model, time_created, time_updated, revert)
+     VALUES (?, 'proj-test', NULL, ?, ?, 'test session', '/work/test', 'test-agent', NULL, ?, ?, ?)`,
+  ).run(
+    id,
+    options?.forkSessionId ?? null,
+    options?.forkBoundary ?? null,
+    timeMs,
+    timeMs,
+    options?.revert ?? null,
+  );
 }
 
 export function insertMessage(db: DatabaseSync, spec: AssistantMessageSpec): number {
   const info = db
     .prepare(
       `INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data)
-       VALUES (?, ?, ?, 1, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       spec.id,
       spec.sessionId,
       spec.type ?? "assistant",
+      spec.seq ?? 1,
       spec.timeCreatedMs,
       spec.timeCreatedMs,
       assistantData(spec),
@@ -112,13 +125,13 @@ export function insertMessage(db: DatabaseSync, spec: AssistantMessageSpec): num
 
 export function insertRawMessage(
   db: DatabaseSync,
-  row: { id: string; sessionId: string; type: string; timeMs: number; data: string },
+  row: { id: string; sessionId: string; type: string; timeMs: number; data: string; seq?: number },
 ): number {
   const info = db
     .prepare(
       `INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data)
-       VALUES (?, ?, ?, 1, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(row.id, row.sessionId, row.type, row.timeMs, row.timeMs, row.data);
+    .run(row.id, row.sessionId, row.type, row.seq ?? 1, row.timeMs, row.timeMs, row.data);
   return Number(info.lastInsertRowid);
 }

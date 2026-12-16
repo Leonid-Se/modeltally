@@ -59,6 +59,7 @@ import {
 } from "../core/signals.js";
 import type {
   SourceMessageRow,
+  SourceSnapshotReader,
   SourceSessionRow,
   UserMessageFact,
   UserMessageFactInput,
@@ -239,21 +240,60 @@ const SIGNAL_COMPUTED_META_KEY = "auto_signals_computed_at";
 const USER_CURSOR_META_KEY = "user_cursor_rowid";
 const USER_CURSOR_SOURCE_META_KEY = "user_cursor_source";
 
+type RevertBoundary = { readonly sessionId: string; readonly boundarySeq: number };
+
+function isMaskedByRevert(
+  row: { readonly sessionId: string; readonly seq: number },
+  boundaries: readonly RevertBoundary[],
+): boolean {
+  return boundaries.some(
+    (boundary) =>
+      boundary.sessionId === row.sessionId && row.seq >= boundary.boundarySeq,
+  );
+}
+
+function userTextFromJson(dataJson: string): { readonly text: string; readonly anomalous: boolean } {
+  try {
+    const data: unknown = JSON.parse(dataJson);
+    if (data === null || typeof data !== "object" || Array.isArray(data)) {
+      return { text: "", anomalous: true };
+    }
+    const text = (data as Record<string, unknown>)["text"];
+    if (typeof text !== "string" || text.trim() === "") {
+      return { text: "", anomalous: true };
+    }
+    return { text, anomalous: false };
+  } catch {
+    return { text: "", anomalous: true };
+  }
+}
+
+function readAllUserRows(snap: SourceSnapshotReader): SourceMessageRow[] {
+  const rows: SourceMessageRow[] = [];
+  let after = 0;
+  for (;;) {
+    const batch = snap.readUserMessages(after, 500);
+    if (batch.length === 0) break;
+    rows.push(...batch);
+    after = batch[batch.length - 1]?.rowid ?? after;
+    if (batch.length < 500) break;
+  }
+  return [...new Map(rows.map((row) => [row.id, row])).values()];
+}
+
 /**
  * Ingest user-message signal features (HMAC hash + length/marker
  * flags only — raw user text never enters the sidecar) as a FULL
- * reconciliation against the source: upsert every valid user row,
- * delete stored facts whose message was deleted or emptied in the
- * source (their signals retract on recompute). User rows are few
- * thousand; the full pass is cheap and removes cursor/identity
- * fragility. Guard: an empty source user set while facts exist is
- * treated as a wrong-source accident — deletions are skipped.
+ * reconciliation against active source rows: every user row remains
+ * a turn boundary, with empty features for malformed or missing text.
+ * Revert-masked rows are excluded; absent source rows are retracted.
  */
 function ingestUserMessages(
   opened: OpenedSidecar,
-  sourceDbPath: string,
+  snap: SourceSnapshotReader,
   deviceId: DeviceId,
-): { ingested: number; deleted: number; warning?: string } {
+  boundaries: readonly RevertBoundary[],
+): { ingested: number; deleted: number; userTextAnomalies: number; warning?: string } {
   const secret = opened.database.transaction((tx) => {
     const existing = opened.store.getMetaValue(tx, SIGNAL_SECRET_META_KEY);
     if (existing !== undefined) return existing;
@@ -261,66 +301,55 @@ function ingestUserMessages(
     opened.store.setMetaValue(tx, SIGNAL_SECRET_META_KEY, created);
     return created;
   });
-  const reader = new OpencodeDbReader(sourceDbPath);
   let ingested = 0;
   let deleted = 0;
+  let userTextAnomalies = 0;
   let warning: string | undefined;
-  reader.withSnapshot((snap) => {
-    const fp = snap.fingerprint();
-    const identity = `${fp.schemaHash}|${fp.fileInode}`;
-    const rows: SourceMessageRow[] = [];
-    let after = 0;
-    for (;;) {
-      const batch = snap.readUserMessages(after, 500);
-      if (batch.length === 0) break;
-      rows.push(...batch);
-      after = batch[batch.length - 1]?.rowid ?? after;
-      if (batch.length < 500) break;
-    }
-    const byId = new Map<string, SourceMessageRow>();
-    for (const r of rows) byId.set(r.id, r);
-    const inputs: UserMessageFactInput[] = [];
-    for (const r of byId.values()) {
-      let text = "";
-      try {
-        const data = JSON.parse(r.dataJson) as { text?: unknown };
-        if (typeof data.text === "string") text = data.text;
-      } catch {
-        continue;
-      }
-      if (text === "") continue;
-      const f = userTextFeatures(text);
-      inputs.push({
-        deviceId,
-        messageId: r.id,
-        sessionId: r.sessionId,
-        seq: r.seq,
-        timeCreatedMs: r.timeCreatedMs,
-        timeUpdatedMs: r.timeUpdatedMs,
-        textHash: hmacUserText(secret, f.normalized),
-        wordCount: f.wordCount,
-        charLen: f.charLen,
-        reworkMarker: f.reworkMarker,
-        stopContinuation: f.stopContinuation,
-      });
-    }
-    opened.database.transaction((tx) => {
-      const existingCount = opened.store.listUserMessages(tx, deviceId).length;
-      if (rows.length === 0 && existingCount > 0) {
-        warning =
-          `source returned no user messages but ${existingCount} stored user facts exist; skipping deletion reconciliation (wrong --db?)`;
-        opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
-        opened.store.setMetaValue(tx, USER_CURSOR_SOURCE_META_KEY, identity);
-        return;
-      }
-      const res = opened.store.reconcileUserMessages(tx, deviceId, inputs);
-      ingested = res.upserted;
-      deleted = res.deleted;
+  const fp = snap.fingerprint();
+  const identity = `${fp.schemaHash}|${fp.fileInode}`;
+  const rows = readAllUserRows(snap);
+  const inputs: UserMessageFactInput[] = [];
+  for (const row of rows) {
+    const parsedText = userTextFromJson(row.dataJson);
+    if (parsedText.anomalous) userTextAnomalies++;
+    if (isMaskedByRevert(row, boundaries)) continue;
+    const f = userTextFeatures(parsedText.text);
+    inputs.push({
+      deviceId,
+      messageId: row.id,
+      sessionId: row.sessionId,
+      seq: row.seq,
+      timeCreatedMs: row.timeCreatedMs,
+      timeUpdatedMs: row.timeUpdatedMs,
+      textHash: hmacUserText(secret, f.normalized),
+      wordCount: f.wordCount,
+      charLen: f.charLen,
+      reworkMarker: f.reworkMarker,
+      stopContinuation: f.stopContinuation,
+    });
+  }
+  const after = rows.at(-1)?.rowid ?? 0;
+  opened.database.transaction((tx) => {
+    const existingCount = opened.store.listUserMessages(tx, deviceId).length;
+    if (rows.length === 0 && existingCount > 0) {
+      warning =
+        `source returned no user messages but ${existingCount} stored user facts exist; skipping deletion reconciliation (wrong --db?)`;
       opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
       opened.store.setMetaValue(tx, USER_CURSOR_SOURCE_META_KEY, identity);
-    });
+      return;
+    }
+    const res = opened.store.reconcileUserMessages(tx, deviceId, inputs);
+    ingested = res.upserted;
+    deleted = res.deleted;
+    opened.store.setMetaValue(tx, USER_CURSOR_META_KEY, String(after));
+    opened.store.setMetaValue(tx, USER_CURSOR_SOURCE_META_KEY, identity);
   });
-  return warning === undefined ? { ingested, deleted } : { ingested, deleted, warning };
+  return {
+    ingested,
+    deleted,
+    userTextAnomalies,
+    ...(warning !== undefined ? { warning } : {}),
+  };
 }
 
 /**
@@ -331,61 +360,44 @@ function ingestUserMessages(
  */
 function collectUserFactsDryRun(
   opened: OpenedSidecar,
-  sourceDbPath: string,
+  snap: SourceSnapshotReader,
   deviceId: DeviceId,
-): UserMessageFact[] {
+  boundaries: readonly RevertBoundary[],
+): { readonly facts: UserMessageFact[]; readonly userTextAnomalies: number } {
   const secret =
     opened.database.transaction((tx) =>
       opened.store.getMetaValue(tx, SIGNAL_SECRET_META_KEY),
     ) ?? randomBytes(32).toString("hex");
-  const reader = new OpencodeDbReader(sourceDbPath);
-  return reader.withSnapshot((snap) => {
-    const rows: SourceMessageRow[] = [];
-    let after = 0;
-    for (;;) {
-      const batch = snap.readUserMessages(after, 500);
-      if (batch.length === 0) break;
-      rows.push(...batch);
-      after = batch[batch.length - 1]?.rowid ?? after;
-      if (batch.length < 500) break;
+  const sessionCache = new Map<string, SourceSessionRow | undefined>();
+  const facts: UserMessageFact[] = [];
+  let userTextAnomalies = 0;
+  for (const row of readAllUserRows(snap)) {
+    const parsedText = userTextFromJson(row.dataJson);
+    if (parsedText.anomalous) userTextAnomalies++;
+    if (isMaskedByRevert(row, boundaries)) continue;
+    if (!sessionCache.has(row.sessionId)) {
+      sessionCache.set(row.sessionId, snap.readSession(row.sessionId));
     }
-    const byId = new Map<string, SourceMessageRow>();
-    for (const r of rows) byId.set(r.id, r);
-    const sessionCache = new Map<string, SourceSessionRow | undefined>();
-    const facts: UserMessageFact[] = [];
-    for (const r of byId.values()) {
-      let text = "";
-      try {
-        const data = JSON.parse(r.dataJson) as { text?: unknown };
-        if (typeof data.text === "string") text = data.text;
-      } catch {
-        continue;
-      }
-      if (text === "") continue;
-      if (!sessionCache.has(r.sessionId)) {
-        sessionCache.set(r.sessionId, snap.readSession(r.sessionId));
-      }
-      const session = sessionCache.get(r.sessionId);
-      const f = userTextFeatures(text);
-      facts.push({
-        deviceId,
-        messageId: r.id,
-        sessionId: r.sessionId,
-        seq: r.seq,
-        timeCreatedMs: r.timeCreatedMs,
-        timeUpdatedMs: r.timeUpdatedMs,
-        textHash: hmacUserText(secret, f.normalized),
-        wordCount: f.wordCount,
-        charLen: f.charLen,
-        reworkMarker: f.reworkMarker,
-        stopContinuation: f.stopContinuation,
-        preForkCopy:
-          session?.forkSessionId !== undefined &&
-          r.timeCreatedMs < session.timeCreatedMs,
-      });
-    }
-    return facts;
-  });
+    const session = sessionCache.get(row.sessionId);
+    const f = userTextFeatures(parsedText.text);
+    facts.push({
+      deviceId,
+      messageId: row.id,
+      sessionId: row.sessionId,
+      seq: row.seq,
+      timeCreatedMs: row.timeCreatedMs,
+      timeUpdatedMs: row.timeUpdatedMs,
+      textHash: hmacUserText(secret, f.normalized),
+      wordCount: f.wordCount,
+      charLen: f.charLen,
+      reworkMarker: f.reworkMarker,
+      stopContinuation: f.stopContinuation,
+      preForkCopy:
+        session?.forkSessionId !== undefined &&
+        row.timeCreatedMs < session.timeCreatedMs,
+    });
+  }
+  return { facts, userTextAnomalies };
 }
 
 function runSignalsCompute(
@@ -395,6 +407,7 @@ function runSignalsCompute(
   options?: { readonly dryRun?: boolean },
 ): {
   userMessages: number;
+  userTextAnomalies: number;
   drafts: number;
   inserted: number;
   bySignal: Record<string, number>;
@@ -411,114 +424,126 @@ function runSignalsCompute(
 } {
   const dryRun = options?.dryRun === true;
   const reader = new OpencodeDbReader(sourceDbPath);
-  const toolStats = reader.withSnapshot((snap) => snap.readToolPartStats());
-  const statsMap = new Map(
-    toolStats.map((s) => [s.messageId, { completed: s.completed, errors: s.errors }]),
-  );
   const storedAssistants = opened.database.transaction((tx) =>
     opened.store.listAssistantMessagesForSignals(tx, deviceId),
   );
-  let users: UserMessageFact[];
-  let ingested = 0;
-  let userFactsDeleted = 0;
-  let userWarning: string | undefined;
-  if (dryRun) {
-    users = collectUserFactsDryRun(opened, sourceDbPath, deviceId);
-    ingested = users.length;
-  } else {
-    const res = ingestUserMessages(opened, sourceDbPath, deviceId);
-    ingested = res.ingested;
-    userFactsDeleted = res.deleted;
-    userWarning = res.warning;
-    users = opened.database.transaction((tx) =>
-      opened.store.listUserMessages(tx, deviceId),
+  return reader.withSnapshot((snap) => {
+    const statsMap = new Map(
+      snap.readToolPartStats().map((s) => [
+        s.messageId,
+        { completed: s.completed, errors: s.errors },
+      ]),
     );
-  }
-  const data = { users, assistants: storedAssistants };
-  const { drafts, turnStepTotals } = computeAutoSignals({
-    deviceId,
-    userMessages: data.users,
-    assistantMessages: data.assistants,
-    toolStatsByMessage: statsMap,
-  });
-  if (storedAssistants.length === 0) {
-    // Nothing to attribute to (ingest has not run yet): never wipe
-    // previously computed signals, and say so instead of a silent 0.
-    return {
-      userMessages: ingested,
-      drafts: drafts.length,
-      inserted: 0,
-      bySignal: {},
-      turnsScanned: turnStepTotals.length,
-      warning: [
-        userWarning,
-        "no assistant revisions ingested yet; run ingest (or sync) first — signals need assistant messages to attribute to",
-      ]
-        .filter((w): w is string => w !== undefined)
-        .join("; "),
-    };
-  }
-  let inserted = 0;
-  const bySignal: Record<string, number> = {};
-  if (dryRun) {
-    return {
-      userMessages: ingested,
-      drafts: drafts.length,
-      inserted: 0,
-      bySignal: Object.fromEntries(
-        drafts.map((d) => [d.signal, drafts.filter((x) => x.signal === d.signal).length]),
-      ),
-      turnsScanned: turnStepTotals.length,
-      preview: drafts.map((d) => ({
-        messageId: d.messageId,
-        sessionId: d.sessionId,
-        providerId: d.providerId,
-        modelId: d.modelId,
-        signal: d.signal,
-        eventAtMs: d.eventAtMs,
-      })),
-    };
-  }
-  opened.database.transaction((tx) => {
-    // Recompute retraction: automatic rows are derived facts, so
-    // drop the previous generation for the messages in scope before
-    // inserting the fresh drafts (evidence may have changed, e.g.
-    // tool parts transitioning running->completed/error).
-    opened.store.deleteAutomaticOutcomes(
-      tx,
-      deviceId,
-      storedAssistants.map((a) => a.messageId),
-    );
-    for (const d of drafts) {
-      const ok = opened.store.recordOutcome(tx, {
-        id: createUlid(Date.now(), randomBytes(10)),
-        recordedAtMs: d.eventAtMs,
-        deviceId,
-        messageId: d.messageId,
-        sessionId: d.sessionId,
-        providerId: d.providerId,
-        modelId: d.modelId,
-        ...(d.variant !== undefined ? { variant: d.variant } : {}),
-        verdict: d.verdict,
-        source: "automatic",
-        signal: d.signal,
-      });
-      if (ok) {
-        inserted++;
-        bySignal[d.signal] = (bySignal[d.signal] ?? 0) + 1;
-      }
+    const boundaries = snap.readRevertBoundaries();
+    let users: UserMessageFact[];
+    let ingested = 0;
+    let userTextAnomalies = 0;
+    let userFactsDeleted = 0;
+    let userWarning: string | undefined;
+    if (dryRun) {
+      const result = collectUserFactsDryRun(opened, snap, deviceId, boundaries);
+      users = result.facts;
+      userTextAnomalies = result.userTextAnomalies;
+      ingested = users.length;
+    } else {
+      const result = ingestUserMessages(opened, snap, deviceId, boundaries);
+      ingested = result.ingested;
+      userTextAnomalies = result.userTextAnomalies;
+      userFactsDeleted = result.deleted;
+      userWarning = result.warning;
+      users = opened.database.transaction((tx) =>
+        opened.store.listUserMessages(tx, deviceId),
+      );
     }
-    opened.store.setMetaValue(tx, SIGNAL_COMPUTED_META_KEY, String(Date.now()));
+    const activeAssistants = storedAssistants.filter(
+      (assistant) => !isMaskedByRevert(assistant, boundaries),
+    );
+    const { drafts, turnStepTotals } = computeAutoSignals({
+      deviceId,
+      userMessages: users,
+      assistantMessages: activeAssistants,
+      toolStatsByMessage: statsMap,
+    });
+    if (storedAssistants.length === 0) {
+      // Nothing to attribute to (ingest has not run yet): never wipe
+      // previously computed signals, and say so instead of a silent 0.
+      return {
+        userMessages: ingested,
+        userTextAnomalies,
+        drafts: drafts.length,
+        inserted: 0,
+        bySignal: {},
+        turnsScanned: turnStepTotals.length,
+        warning: [
+          userWarning,
+          "no assistant revisions ingested yet; run ingest (or sync) first — signals need assistant messages to attribute to",
+        ]
+          .filter((w): w is string => w !== undefined)
+          .join("; "),
+      };
+    }
+    let inserted = 0;
+    const bySignal: Record<string, number> = {};
+    if (dryRun) {
+      return {
+        userMessages: ingested,
+        userTextAnomalies,
+        drafts: drafts.length,
+        inserted: 0,
+        bySignal: Object.fromEntries(
+          drafts.map((d) => [d.signal, drafts.filter((x) => x.signal === d.signal).length]),
+        ),
+        turnsScanned: turnStepTotals.length,
+        preview: drafts.map((d) => ({
+          messageId: d.messageId,
+          sessionId: d.sessionId,
+          providerId: d.providerId,
+          modelId: d.modelId,
+          signal: d.signal,
+          eventAtMs: d.eventAtMs,
+        })),
+      };
+    }
+    opened.database.transaction((tx) => {
+      // Retraction scope deliberately uses every latest assistant and
+      // compaction id, including revoked and revert-masked facts.
+      opened.store.deleteAutomaticOutcomes(
+        tx,
+        deviceId,
+        storedAssistants.map((a) => a.messageId),
+      );
+      for (const d of drafts) {
+        const ok = opened.store.recordOutcome(tx, {
+          id: createUlid(Date.now(), randomBytes(10)),
+          recordedAtMs: d.eventAtMs,
+          deviceId,
+          messageId: d.messageId,
+          sessionId: d.sessionId,
+          providerId: d.providerId,
+          modelId: d.modelId,
+          ...(d.variant !== undefined ? { variant: d.variant } : {}),
+          verdict: d.verdict,
+          source: "automatic",
+          signal: d.signal,
+        });
+        if (ok) {
+          inserted++;
+          bySignal[d.signal] = (bySignal[d.signal] ?? 0) + 1;
+        }
+      }
+      opened.store.setMetaValue(tx, SIGNAL_COMPUTED_META_KEY, String(Date.now()));
+    });
+    return {
+      userMessages: ingested,
+      userTextAnomalies,
+      drafts: drafts.length,
+      inserted,
+      bySignal,
+      turnsScanned: turnStepTotals.length,
+      ...(userFactsDeleted > 0 ? { userFactsDeleted } : {}),
+      ...(userWarning !== undefined ? { warning: userWarning } : {}),
+    };
   });
-  return {
-    userMessages: ingested,
-    drafts: drafts.length,
-    inserted,
-    bySignal,
-    turnsScanned: turnStepTotals.length,
-    ...(userFactsDeleted > 0 ? { userFactsDeleted } : {}),
-    ...(userWarning !== undefined ? { warning: userWarning } : {}),
-  };
 }
 
 function mondayAnchorMs(atMs: number): number {
@@ -854,7 +879,7 @@ async function main(): Promise<void> {
       if (sourceDbPath === undefined) fail("sync: source database not found (see doctor)");
       const progress = (msg: string) => process.stderr.write(`${JSON.stringify({ sync: msg })}\n`);
       progress("ingest");
-      runIngest({
+      const ingestReport = runIngest({
         reader: new OpencodeDbReader(sourceDbPath as string),
         database: opened.database, store: opened.store, deviceId,
         options: {
@@ -862,6 +887,9 @@ async function main(): Promise<void> {
           fullResync: hasFlag(args, "full-audit"),
         },
       });
+      if (ingestReport.revocationWarning !== undefined) {
+        progress(`ingest warning: ${ingestReport.revocationWarning}`);
+      }
       progress("catalog");
       if (hasFlag(args, "dry-run")) {
         progress("dry-run: catalog fetch and pricing skipped");
@@ -918,7 +946,9 @@ async function main(): Promise<void> {
       } else if (sourceDbPath !== undefined) {
         try {
           const report = runSignalsCompute(opened, sourceDbPath, deviceId);
-          progress(`signals computed (inserted ${report.inserted})`);
+          progress(
+            `signals computed (inserted ${report.inserted}; user text anomalies ${report.userTextAnomalies})`,
+          );
         } catch (err) {
           progress(`signals compute failed (continuing): ${err instanceof Error ? err.message : String(err)}`);
         }

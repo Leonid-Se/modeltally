@@ -207,6 +207,28 @@ class SnapshotReader implements SourceSnapshotReader {
     return rows.map((r) => ({ messageId: r.id, srcRowid: r.rowid }));
   }
 
+  readRevertBoundaries(): ReadonlyArray<{ sessionId: string; boundarySeq: number }> {
+    const columns = this.db
+      .prepare("PRAGMA table_info(session_v2)")
+      .all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "revert")) return [];
+    const sessions = this.db
+      .prepare("SELECT id, revert FROM session_v2 WHERE revert IS NOT NULL AND trim(revert) <> ''")
+      .all() as unknown as Array<{ id: string; revert: string }>;
+    const boundaries: Array<{ sessionId: string; boundarySeq: number }> = [];
+    const findMessage = this.db.prepare(
+      "SELECT seq FROM session_message WHERE session_id = ? AND id = ? ORDER BY rowid DESC LIMIT 1",
+    );
+    for (const session of sessions) {
+      const messageId = parseRevertMessageId(session.revert);
+      if (messageId === undefined) continue;
+      const message = findMessage.get(session.id, messageId) as { seq?: number } | undefined;
+      if (message === undefined || message.seq === undefined) continue;
+      boundaries.push({ sessionId: session.id, boundarySeq: Number(message.seq) });
+    }
+    return boundaries;
+  }
+
   readSession(id: string): SourceSessionRow | undefined {
     // Fork columns exist on current builds but are optional in the
     // gate: select them only when present.
@@ -298,6 +320,35 @@ class SnapshotReader implements SourceSnapshotReader {
     }
     return [...byMessage.values()];
   }
+}
+
+function parseRevertMessageId(raw: string): string | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(value)) return undefined;
+  const wrapped = value["revert"];
+  let payload: Record<string, unknown>;
+  if (wrapped !== undefined) {
+    if (value["source"] !== "current" && value["source"] !== "legacy") {
+      return undefined;
+    }
+    if (!isRecord(wrapped)) return undefined;
+    payload = wrapped;
+  } else {
+    payload = value;
+  }
+  const messageId = payload["messageID"];
+  return typeof messageId === "string" && messageId.length > 0
+    ? messageId
+    : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function mapMessage(row: MessageDbRow): SourceMessageRow {
