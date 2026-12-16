@@ -13,7 +13,16 @@ import type { QuotaIndicatorState } from "../../src/core/quota-indicator.js";
 
 interface FakePill {
   readonly id: string;
-  show: (input: unknown) => { label: string; tone?: string; rows?: Array<{ id: string; label: string; detail?: string }> } | undefined;
+  show: (
+    input: unknown,
+  ) =>
+    | {
+        label: string;
+        icon?: string;
+        tone?: string;
+        rows?: Array<{ id: string; label: string; icon?: string; tone?: string; detail?: string }>;
+      }
+    | undefined;
 }
 
 function indicatorState(weeklyBoundScaled: string): QuotaIndicatorState {
@@ -110,7 +119,11 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     assert.ok(shown);
     assert.equal(shown.label, "5h ≤90% · weekly ≤4.0% · observe");
     assert.equal(shown.tone, "warning"); // hypothetical block in observe never renders as applied danger
+    assert.equal(shown.icon, "clock"); // tone colours the icon
     assert.equal(shown.rows?.length, 2);
+    assert.equal(shown.rows?.[0]?.icon, "clock");
+    assert.equal(shown.rows?.[0]?.tone, "success");
+    assert.equal(shown.rows?.[1]?.tone, "warning"); // weekly beyond block threshold, capped in observe
     assert.match(shown.rows?.[1]?.detail ?? "", /≤4\.0%/);
     emit(indicatorState("50000000"));
     const updated = pill.show({});

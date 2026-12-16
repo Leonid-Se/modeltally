@@ -16,6 +16,7 @@ import {
   type HostLimitsInfo,
   type QuotaIndicatorState,
 } from "../../../src/core/quota-indicator.js";
+import { percentFloorScaled } from "../../../src/core/reconcile.js";
 import { SUPPORTED_HOST_VERSION } from "./options.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
 
@@ -156,12 +157,25 @@ export default Plugin.define({
           const dead =
             (w.resetsAtMs !== undefined && w.resetsAtMs <= now) ||
             (w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs);
+          const bound = w.remainingBoundScaled !== undefined && !dead ? BigInt(w.remainingBoundScaled) : undefined;
+          const rowTone: "success" | "warning" | "danger" | undefined =
+            bound === undefined || current === undefined || current.source === "host-limits"
+              ? undefined
+              : bound <= percentFloorScaled(current.thresholds.blockRemainingPercent)
+                ? current.action === "observe"
+                  ? "warning"
+                  : "danger"
+                : bound <= percentFloorScaled(current.thresholds.warnRemainingPercent)
+                  ? "warning"
+                  : "success";
           return {
             id: w.key,
             label: w.key,
+            icon: "clock" as const,
+            ...(rowTone !== undefined ? { tone: rowTone } : {}),
             detail:
-              w.remainingBoundScaled !== undefined && !dead
-                ? `≤${formatBoundPercent(BigInt(w.remainingBoundScaled))}` +
+              bound !== undefined
+                ? `≤${formatBoundPercent(bound)}` +
                   (w.resetsAtMs !== undefined ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}` : "")
                 : dead
                   ? "expired"
@@ -189,6 +203,8 @@ export default Plugin.define({
         return {
           label,
           title: view.textLabel,
+          // Tone colours the icon; without one it is invisible.
+          icon: "clock" as const,
           ...(tone !== undefined ? { tone } : {}),
           ...(rows.length > 0 ? { rows } : {}),
         };
