@@ -36,7 +36,7 @@ import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/ad
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
 import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
-import { indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
+import { hasShowableIndicatorWindow, indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
 import { validateOptions, SUPPORTED_HOST_VERSION, type ResolvedConfig } from "./options.js";
 export { validateOptions, SUPPORTED_HOST_VERSION } from "./options.js";
@@ -397,8 +397,10 @@ export default Plugin.define({
     const registrations: Array<{ dispose?: () => Promise<void> | void }> = [];
 
     // Indicator publisher (tui-quota-indicator §5b/5c): one RPC
-    // contract serves every UI part; the handler is cache-only
-    // (the status tool's path) and never fetches. Registration is
+    // contract serves every UI part; the handler is cache-first
+    // (the status tool's path) and runs at most one bounded
+    // recovery fetch when no showable cached window exists.
+    // Registration is
     // best-effort on supported hosts and happens even when
     // off/invalid (decision D2: publish an explicit off/inert
     // state); on an unsupported host nothing registers at all.
@@ -436,10 +438,11 @@ export default Plugin.define({
       };
     }
     // Shared cache-only quota path for the indicator RPC handler
-    // and the status tool: identity resolution (bounded by the
-    // caller's signal), cache load, snapshot, evaluation. Never
-    // fetches /usage. Resolution may spawn the credential worker
-    // exactly as the status tool always could; the signal bounds it.
+    // and the status tool: identity resolution and cache load
+    // (both bounded by the caller's signal), snapshot, evaluation.
+    // Never fetches /usage. Resolution may spawn the credential
+    // worker exactly as the status tool always could; the signal
+    // bounds it.
     async function quotaEvaluationFromCache(
       nowMs: number,
       signal?: AbortSignal,
@@ -451,7 +454,7 @@ export default Plugin.define({
       };
       try {
         const { identity } = await resolveKey(nowMs, signal);
-        const entry = await cache.load(identity, nowMs, settings.ttlMs, NEGATIVE_CACHE_MS);
+        const entry = await cache.load(identity, nowMs, settings.ttlMs, NEGATIVE_CACHE_MS, signal);
         const result = snapshotFromCacheEntry(entry, identity, nowMs, settings.hardStaleMs, settings.ttlMs);
         const evaluation = evaluateUsageGate({
           ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
@@ -491,10 +494,19 @@ export default Plugin.define({
         return unavailableIndicator("registration_failed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }
       try {
-        const { evaluation, result } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
-        if (result?.snapshot === undefined) {
-          // No usable cached snapshot (missing or hard-stale): an
-          // idle window would otherwise show "quota ?" until the
+        const { evaluation } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
+        const cachedState = indicatorFromEvaluation(evaluation, {
+          mode: config.mode,
+          thresholds,
+          ttlMs: config.ttlMs,
+          hardStaleMs: config.hardStaleMs,
+          publishedAtMs: nowMs,
+        });
+        if (!hasShowableIndicatorWindow(cachedState, nowMs)) {
+          // No showable cached window (missing/hard-stale snapshot, or
+          // every showable window dead by reset/TTL within
+          // hard-staleness): an idle window would otherwise show
+          // "quota ?" until the
           // next Go model call. Run one bounded recovery fetch via
           // the shared single-flight gate path (rate-limited so a
           // down provider is not hammered by GUI polls), publish
@@ -537,13 +549,7 @@ export default Plugin.define({
             }
           }
         }
-        return indicatorFromEvaluation(evaluation, {
-          mode: config.mode,
-          thresholds,
-          ttlMs: config.ttlMs,
-          hardStaleMs: config.hardStaleMs,
-          publishedAtMs: nowMs,
-        });
+        return cachedState;
       } catch {
         return unavailableIndicator(undefined, config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }

@@ -781,6 +781,44 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("indicator handler recovers when every cached window is dead within hard-stale", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const now = Date.now();
+      const entry = {
+        identity: {
+          endpointUrl: "https://opencode.ai/inference/go/v1/usage",
+          keySource: "env:MODELTALLY_GO_API_KEY",
+        },
+        snapshot: {
+          capturedAtMs: now - 1000,
+          windows: [
+            { key: "rolling", status: "ok", percent: 10, resetsAtMs: now - 1000 },
+            { key: "weekly", status: "ok", percent: 50, resetsAtMs: now - 1000 },
+          ],
+        },
+        fetchedAtMs: now - 1000,
+        expiresAtMs: now - 1000 + 10_000,
+      };
+      mkdirSync(fx.stateDir, { recursive: true });
+      writeFileSync(join(fx.stateDir, "usage-cache.json"), JSON.stringify(entry), "utf8");
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      fx.percent = 97;
+      const state = (await handler({})) as {
+        decision?: string;
+        windows?: Array<{ key: string; state: string }>;
+      };
+      assert.equal(fx.fetchCalls, 1); // dead cached windows trigger the bounded recovery fetch
+      assert.equal(state.decision, "block");
+      assert.ok((state.windows ?? []).some((w) => w.key === "weekly" && w.state === "usable"));
+      await handler({});
+      assert.equal(fx.fetchCalls, 1); // recovered snapshot now serves from cache
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("indicator recovery fetch is rate-limited while the provider is down", async () => {
     const fx = await setupFixture({ mode: "observe" });
     try {

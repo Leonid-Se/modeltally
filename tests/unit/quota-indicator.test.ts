@@ -5,6 +5,7 @@ import {
   GO_QUOTA_POLICY,
   evaluateUsageGate,
   formatBoundPercent,
+  hasShowableIndicatorWindow,
   indicatorFromEvaluation,
   indicatorFromLimits,
   indicatorView,
@@ -89,6 +90,30 @@ describe("indicatorFromEvaluation", () => {
     assert.equal(s.windows.find((w) => w.key === "weekly")?.state, "fresh_no_reset");
     assert.equal(indicatorView(s, NOW + TTL - 1).kind, "known");
     assert.equal(indicatorView(s, NOW + TTL).kind, "unknown"); // missing-reset windows die at TTL
+  });
+});
+
+describe("hasShowableIndicatorWindow (recovery trigger)", () => {
+  test("false when every window reset has passed, true with one survivor", () => {
+    const allDead = stateFrom([
+      { key: "rolling", percent: 10, resetsAtMs: NOW - 1 },
+      { key: "weekly", percent: 50, resetsAtMs: NOW - 1 },
+    ]);
+    assert.equal(hasShowableIndicatorWindow(allDead, NOW), false);
+    const oneAlive = stateFrom([
+      { key: "rolling", percent: 10, resetsAtMs: NOW - 1 },
+      { key: "weekly", percent: 50, resetsAtMs: NOW + 60_000 },
+    ]);
+    assert.equal(hasShowableIndicatorWindow(oneAlive, NOW), true);
+  });
+
+  test("fresh_no_reset windows stop being showable at TTL age", () => {
+    const s = stateFrom([
+      { key: "rolling", percent: 40 },
+      { key: "weekly", percent: 50 },
+    ]);
+    assert.equal(hasShowableIndicatorWindow(s, NOW + TTL - 1), true);
+    assert.equal(hasShowableIndicatorWindow(s, NOW + TTL), false);
   });
 });
 

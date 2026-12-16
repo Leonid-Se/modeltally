@@ -65,7 +65,7 @@ export interface UsageFetcherPort {
 }
 
 export interface UsageCachePort {
-  load(identity: CacheIdentity, nowMs: number, ttlMs: number, negativeCacheMs: number): Promise<UsageCacheEntry | undefined>;
+  load(identity: CacheIdentity, nowMs: number, ttlMs: number, negativeCacheMs: number, signal?: AbortSignal): Promise<UsageCacheEntry | undefined>;
   save(entry: UsageCacheEntry): Promise<void>;
 }
 

@@ -260,6 +260,34 @@ function unknownView(textLabel: string): IndicatorView {
   return { kind: "unknown", tone: "unknown", ringFraction: null, textLabel };
 }
 
+function windowShowable(
+  state: QuotaIndicatorState,
+  w: QuotaIndicatorWindow,
+  nowMs: number,
+  ageMs: number,
+): boolean {
+  if (w.state !== "usable" && w.state !== "fresh_no_reset") return false;
+  if (w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) return false;
+  if (w.state === "fresh_no_reset" && ageMs >= state.ttlMs) return false;
+  return w.remainingBoundScaled !== undefined;
+}
+
+/**
+ * True when at least one window survives the same render-time
+ * death rules `indicatorView` applies (reset passed, or a
+ * missing-reset window older than TTL). The indicator RPC
+ * handler uses this to decide that a cached snapshot inside
+ * hard-staleness still needs a bounded recovery fetch.
+ */
+export function hasShowableIndicatorWindow(state: QuotaIndicatorState, nowMs: number): boolean {
+  if (!validTime(nowMs) || state.publishedAtMs > nowMs + CLOCK_SKEW_MS) return false;
+  if (state.observedAtMs === undefined) return false;
+  const rawAgeMs = nowMs - state.observedAtMs;
+  if (rawAgeMs < -CLOCK_SKEW_MS || rawAgeMs > state.hardStaleMs) return false;
+  const ageMs = Math.max(0, rawAgeMs);
+  return state.windows.some((w) => windowShowable(state, w, nowMs, ageMs));
+}
+
 /**
  * Render-time projection: freshness/death rules of
  * plugin-enforce §5.2 applied to a frozen publication. The
@@ -281,17 +309,17 @@ export function indicatorView(state: QuotaIndicatorState | undefined, nowMs: num
   const survivors: Array<{ key: string; bound: bigint }> = [];
   let diedAtRender = false;
   for (const w of state.windows) {
-    if (w.state !== "usable" && w.state !== "fresh_no_reset") continue;
-    if (w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) {
-      diedAtRender = true;
+    if (!windowShowable(state, w, nowMs, ageMs)) {
+      if (
+        (w.state === "usable" || w.state === "fresh_no_reset") &&
+        ((w.resetsAtMs !== undefined && w.resetsAtMs <= nowMs) ||
+          (w.state === "fresh_no_reset" && ageMs >= state.ttlMs))
+      ) {
+        diedAtRender = true;
+      }
       continue;
     }
-    if (w.state === "fresh_no_reset" && ageMs >= state.ttlMs) {
-      diedAtRender = true;
-      continue;
-    }
-    if (w.remainingBoundScaled === undefined) continue;
-    survivors.push({ key: w.key, bound: BigInt(w.remainingBoundScaled) });
+    survivors.push({ key: w.key, bound: BigInt(w.remainingBoundScaled!) });
   }
   if (survivors.length === 0) return unknownView("quota ?");
 
