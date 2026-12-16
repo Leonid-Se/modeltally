@@ -1,6 +1,6 @@
 # Plugin / enforce — spike + design (session 4)
 
-Status: implemented and merged (PR #2/#4 fix rounds, synthetic notice PR #5); the §4.4 activation stop-point remains open.
+Status: implemented and merged (PR #2/#4 fix rounds, synthetic notice PR #5, quota indicator PR #8/#10); the §4.4 activation stop-point remains open.
 Written against HEAD `c65b9c7`. Spike ran 2026-12-15 in a throwaway
 worktree under `Temp/opencode/`; no spike code lands in `main`.
 Fresh-reviewer gate (Terra, §10): **NEEDS FIXES** — all nine
@@ -654,7 +654,8 @@ recommend logic or gate decisions inline.
 
 - Ports (in core, implemented by plugin adapters):
   `UsageFetcherPort.fetch(nowMs, signal?) → ProviderUsageSnapshot`;
-  `UsageCachePort.load() → CacheEntry | undefined`,
+  `UsageCachePort.load(identity, nowMs, ttlMs, negativeCacheMs)
+  → CacheEntry | undefined`,
   `save(entry) → void` (entry types in core; file JSON shaping is
   the adapter's).
 - `getGateSnapshot({fetcher, cache, identity, nowMs, ttlMs,
