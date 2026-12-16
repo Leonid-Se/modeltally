@@ -323,7 +323,13 @@ for `peak_multiplier` (separate decision, with partial pricing).
   once a classifier exists; unset settings fall back to the
   policy of the most numerous group (the host restrictions above
   remain the hard backstop a conservative user sets there, not
-  here). Today advise ranks only models from the owner's own
+  here). Built-in levels when nothing is configured: `ZDR+`
+  advise, `ZDR<n>`/`ZDR-` shadow, `TRN`/`UNK` deny; inference
+  from the most numerous explicitly configured group may only
+  tighten past these (so `UNK` stays denied unless set
+  explicitly). Denied groups are returned separately from the
+  ranked groups, with their ranking status preserved. Today
+  advise ranks only models from the owner's own
   used history; recommending never-used models is a separate
   candidate mechanism (catalog/price/prior inputs), designed
   later — the two must not be conflated. Price is orthogonal to

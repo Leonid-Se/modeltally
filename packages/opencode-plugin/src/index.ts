@@ -26,7 +26,11 @@ import {
   type GateMode,
   type GateSnapshotResult,
 } from "../../../src/core/quota-gate.js";
-import { computeRecommendations } from "../../../src/core/recommend.js";
+import {
+  computeEligibleRecommendations,
+  type DeniedRecommendGroup,
+} from "../../../src/core/privacy.js";
+import type { RecommendGroup } from "../../../src/core/recommend.js";
 import { assertSafeGoUsageUrl, DEFAULT_GO_USAGE_URL, fetchGoUsage, GoUsageError } from "../../../src/adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/adapters/usage/key.js";
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
@@ -621,15 +625,23 @@ export default Plugin.define({
         if (!existsSync(sidecarPath)) return { sidecarUnavailable: true };
         const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
         try {
-          const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_001));
-          const r = computeRecommendations(outcomes, Date.now());
+          const { outcomes, snapshots } = opened.database.transaction((tx) => ({
+            outcomes: opened.store.listOutcomes(tx, 100_001),
+            snapshots: opened.store.listSnapshots(tx),
+          }));
+          const r = computeEligibleRecommendations(outcomes, Date.now(), {
+            snapshots,
+            ...(config?.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
+          });
+          const serialize = (g: RecommendGroup | DeniedRecommendGroup) => ({
+            ...g,
+            successRatePercentScaled: g.successRatePercentScaled.toString(),
+          });
           return {
             // successRatePercentScaled is bigint in core: stringify
             // for JSON here (the CLI print helper handles its own).
-            groups: r.groups.map((g) => ({
-              ...g,
-              successRatePercentScaled: g.successRatePercentScaled.toString(),
-            })),
+            groups: r.groups.map(serialize),
+            deniedGroups: r.deniedGroups.map(serialize),
             untaggedFailures: r.untaggedFailures,
             outcomesTruncated: outcomes.length > 100_000,
           };

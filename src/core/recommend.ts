@@ -5,6 +5,7 @@
 // taskClass (see computeRecommendations).
 
 import type { StoredOutcome } from "./ports.js";
+import type { PrivacyInfo } from "./privacy.js";
 
 export interface RecommendGroup {
   readonly providerId: string;
@@ -21,6 +22,8 @@ export interface RecommendGroup {
   readonly status: "advise" | "shadow";
   readonly sources: { readonly manual: number; readonly automatic: number };
   readonly noPositiveEvidence?: boolean;
+  /** Privacy classification + applied level (eligible wrapper only). */
+  readonly privacy?: PrivacyInfo;
   /** Untagged evidence for this provider/model/variant, across task classes. */
   readonly untaggedFailures?: UntaggedFailureAggregate;
 }

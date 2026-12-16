@@ -17,7 +17,7 @@ import { openSidecar, type OpenedSidecar } from "../adapters/sidecar/sidecar.js"
 import { fetchCatalogSnapshot } from "../adapters/catalog/fetch.js";
 import { fetchGoUsage } from "../adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey } from "../adapters/usage/key.js";
-import { computeRecommendations } from "../core/recommend.js";
+import { computeEligibleRecommendations } from "../core/privacy.js";
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { summarizeUnknownLines } from "../core/pricing.js";
@@ -1409,10 +1409,15 @@ async function main(): Promise<void> {
     }
 
     if (command === "recommend") {
-      const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_001));
+      const { outcomes, snapshots } = opened.database.transaction((tx) => ({
+        outcomes: opened.store.listOutcomes(tx, 100_001),
+        snapshots: opened.store.listSnapshots(tx),
+      }));
       const outcomesTruncated = outcomes.length > 100_000;
       const taskFilter = flag(args, "task-class");
-      const { groups, untaggedFailures } = computeRecommendations(outcomes, Date.now(), {
+      const { groups, deniedGroups, untaggedFailures } = computeEligibleRecommendations(outcomes, Date.now(), {
+        snapshots,
+        ...(config.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
         ...(taskFilter !== undefined ? { taskClass: taskFilter } : {}),
         ...(hasFlag(args, "manual-only") ? { manualOnly: true } : {}),
       });
@@ -1424,6 +1429,7 @@ async function main(): Promise<void> {
           signalsComputedAt !== undefined ? "collected" : "not_collected_yet",
         outcomesTruncated,
         groups,
+        deniedGroups,
         untaggedFailures,
       });
       return;

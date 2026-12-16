@@ -933,6 +933,21 @@ describe("plugin gate wiring (fake ctx)", () => {
     const sidecarPath = join(sidecarDir, "sidecar.db");
     const opened = createSidecar(sidecarPath);
     opened.database.transaction((tx) => {
+      opened.store.saveSnapshot(tx, {
+        id: createUlid(Date.now(), randomBytes(10)),
+        sourceKind: "go",
+        sourceUrl: "test://privacy-seed",
+        fetchedAtMs: Date.now(),
+        contentHash: `privacy-seed-${randomBytes(4).toString("hex")}`,
+        models: [{
+          providerId: "opencode-go",
+          modelId: "m1",
+          aliases: [],
+          rates: [],
+          timeMultipliers: [],
+          privacy: { training: false, zdr: true },
+        }],
+      });
       for (let i = 0; i < 2; i++) {
         opened.store.recordOutcome(tx, {
           id: createUlid(Date.now(), randomBytes(10)),

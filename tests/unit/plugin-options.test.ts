@@ -34,6 +34,22 @@ describe("validateOptions display keys", () => {
     assert.match(errOf({ indicatorHostFallback: "yes" }), /indicatorHostFallback/);
   });
 
+  test("accepts a valid privacy policy; rejects invalid levels/groups", () => {
+    const v = validateOptions({ privacy: { default: "shadow", groups: { TRN: "deny", UNK: "advise" } } });
+    assert.ok(!("error" in v));
+    if ("error" in v) return;
+    assert.equal(v.privacy?.default, "shadow");
+    assert.equal(v.privacy?.groups?.["TRN"], "deny");
+    assert.equal(v.privacy?.groups?.["UNK"], "advise");
+    const errOf = (raw: unknown) => {
+      const r = validateOptions(raw);
+      return "error" in r ? r.error : "";
+    };
+    assert.match(errOf({ privacy: { groups: { TRN: "allow" } } }), /privacy\.groups\.TRN/);
+    assert.match(errOf({ privacy: { groups: { NOPE: "deny" } } }), /privacy\.groups/);
+    assert.match(errOf({ privacy: "deny" }), /privacy must be an object/);
+  });
+
   test("unknown keys still rejected (union set is closed)", () => {
     const v = validateOptions({ nope: 1 });
     assert.ok("error" in v);

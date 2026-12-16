@@ -27,6 +27,7 @@ import {
   insertRawMessage,
   insertSession,
 } from "../helpers/sourceDb.js";
+import { seedPrivacySnapshot } from "../helpers/privacySnapshot.js";
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
@@ -1401,6 +1402,14 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     run(["outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3", "--task-class", "coding", "--verdict", "success"]);
     run(["outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3", "--task-class", "coding", "--verdict", "success"]);
     run(["outcome", "mark", "--provider", "opencode", "--model", "zen-test-sonnet", "--task-class", "coding", "--verdict", "failure"]);
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{ providerId: "opencode-go", modelId: "glm-5.3", privacy: { training: false, zdr: true } }],
+    });
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "zen",
+      models: [{ providerId: "opencode", modelId: "zen-test-sonnet", privacy: { training: false, zdr: false } }],
+    });
     const listed = run(["journal", "list"]) as { events: unknown[] };
     assert.equal(listed.events.length, 1);
     const rec = run(["recommend", "--task-class", "coding"]) as {
@@ -1439,6 +1448,50 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(glm3?.successes, 2);
     assert.equal(glm3?.failures, 1);
     assert.equal(glm3?.status, "advise");
+  });
+
+  test("recommend applies privacy policy from config: TRN/UNK denied by default, configurable", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "privacy-sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args, "--sidecar", sidecarPath], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    for (const model of ["trainy", "mystery"]) {
+      for (let i = 0; i < 2; i++) {
+        run(["outcome", "mark", "--provider", "opencode-go", "--model", model, "--task-class", "coding", "--verdict", "success"]);
+      }
+    }
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{ providerId: "opencode-go", modelId: "trainy", privacy: { training: true, zdr: false } }],
+    });
+    type Rec = {
+      groups: Array<{ modelId: string; status: string; privacy?: { group?: string; reason?: string } }>;
+      deniedGroups: Array<{ modelId: string; status: string; privacy?: { group?: string; rankingStatus?: string } }>;
+    };
+    const byDefault = run(["recommend", "--task-class", "coding"]) as unknown as Rec;
+    assert.equal(byDefault.groups.length, 0);
+    assert.equal(byDefault.deniedGroups.length, 2);
+    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "trainy")?.privacy?.group, "TRN");
+    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "mystery")?.privacy?.group, "UNK");
+    const configPath = join(root, "modeltally.jsonc");
+    writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "shadow", UNK: "advise" } } }));
+    const configured = run(["recommend", "--task-class", "coding", "--config", configPath]) as unknown as Rec;
+    assert.equal(configured.deniedGroups.length, 0);
+    const trainy = configured.groups.find((g) => g.modelId === "trainy");
+    assert.equal(trainy?.status, "shadow");
+    assert.equal(trainy?.privacy?.reason, "policy_shadow");
+    assert.equal(configured.groups.find((g) => g.modelId === "mystery")?.status, "advise");
+    writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "allow" } } }));
+    assert.throws(
+      () => run(["recommend", "--task-class", "coding", "--config", configPath]),
+      /privacy\.groups\.TRN must be advise\|shadow\|deny/,
+    );
   });
 
   // --- Luna/Beam audit regressions (delta 0658f11..963fa0e) ---
@@ -1521,6 +1574,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         "--verdict", "success", "--message-id", msg, "--sidecar", sidecarPath,
       ]);
     }
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "modelsdev",
+      models: [{ providerId: "p", modelId: "m", privacy: { training: false, zdr: false } }],
+    });
     const db = new DatabaseSync(sidecarPath);
     db.prepare("UPDATE model_outcome SET recorded_at = ?").run(Date.now() - 1100 * 86400_000);
     db.close();
@@ -1738,6 +1795,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(hashes.length, 2);
     assert.ok(hashes.every((h) => h.text_hash !== bare));
     assert.ok(hashes.every((h) => /^[0-9a-f]{64}$/.test(h.text_hash)));
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{ providerId: "opencode-go", modelId: "glm-5.3", privacy: { training: false, zdr: true } }],
+    });
     // Manual success on a2 supersedes its automatic tool-error failure.
     run([
       "outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3",

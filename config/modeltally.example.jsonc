@@ -30,6 +30,17 @@
   "providerAliases": {
     // "my-custom-endpoint": "anthropic"
   },
+  // Privacy eligibility for recommend: per-group levels
+  // (advise | shadow | deny) by retention x training group.
+  // Unset groups use built-ins (ZDR+ advise; ZDR<n>/ZDR- shadow;
+  // TRN/UNK deny) with most-numerous-group inference that can
+  // only tighten. Host (OpenCode) restrictions always apply first.
+  "privacy": {
+    "groups": {
+      // "TRN": "deny",
+      // "UNK": "shadow"
+    }
+  },
   "ingest": {
     // Rows per sidecar transaction chunk (default 500).
     "chunkSize": 500,
