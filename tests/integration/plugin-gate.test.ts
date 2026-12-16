@@ -791,14 +791,15 @@ describe("plugin gate wiring (fake ctx)", () => {
           keySource: "env:MODELTALLY_GO_API_KEY",
         },
         snapshot: {
-          capturedAtMs: now - 1000,
+          // Alive at capture (resets were in the future then), dead by now.
+          capturedAtMs: now - 10_000,
           windows: [
             { key: "rolling", status: "ok", percent: 10, resetsAtMs: now - 1000 },
             { key: "weekly", status: "ok", percent: 50, resetsAtMs: now - 1000 },
           ],
         },
-        fetchedAtMs: now - 1000,
-        expiresAtMs: now - 1000 + 10_000,
+        fetchedAtMs: now - 10_000,
+        expiresAtMs: now - 10_000 + 300_000,
       };
       mkdirSync(fx.stateDir, { recursive: true });
       writeFileSync(join(fx.stateDir, "usage-cache.json"), JSON.stringify(entry), "utf8");

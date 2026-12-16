@@ -24,7 +24,10 @@ const JOURNAL_READ_CAP = 20_000;
 /** Bound a promise by an AbortSignal even if it ignores the signal itself. */
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal === undefined) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("AbortError"));
+  if (signal.aborted) {
+    void promise.catch(() => {}); // already-started read must not surface later
+    return Promise.reject(signal.reason ?? new Error("AbortError"));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason ?? new Error("AbortError"));
     signal.addEventListener("abort", onAbort, { once: true });
