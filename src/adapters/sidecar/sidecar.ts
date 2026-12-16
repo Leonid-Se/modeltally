@@ -118,7 +118,7 @@ CREATE TABLE IF NOT EXISTS price_rate (
 CREATE TABLE IF NOT EXISTS model_alias (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
   provider_id TEXT NOT NULL, alias TEXT NOT NULL, canonical_model_id TEXT NOT NULL,
-  PRIMARY KEY (snapshot_id, provider_id, alias)
+  PRIMARY KEY (snapshot_id, provider_id, alias, canonical_model_id)
 );
 CREATE TABLE IF NOT EXISTS go_monthly_usage (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
@@ -987,22 +987,30 @@ export class SqliteSidecar implements SidecarStorePort {
           },
         });
       }
-      // Reattach alias ids to the canonical model entry when that
-      // entry exists in the row-built map; the alias entry itself
-      // keeps its canonicalId (set in ensure above). Never creates
-      // a canonical entry out of thin air: resolveCatalogModel must
-      // keep returning the rate-carrying alias entry, not an empty
-      // canonical shell.
+      // Reattach alias ids to the model entry they resolve to:
+      // the canonical entry when it exists, otherwise every entry
+      // whose canonicalId is the target (attaching to all keeps an
+      // ambiguous alias ambiguous for strict resolvers). Never
+      // creates a canonical entry out of thin air:
+      // resolveCatalogModel must keep returning the rate-carrying
+      // alias entry, not an empty canonical shell.
       for (const a of aliasRows) {
-        const canonicalKey = key(a["provider_id"], a["canonical_model_id"]);
-        const target = modelMap.get(canonicalKey);
+        const providerId = String(a["provider_id"]);
+        const canonicalId = String(a["canonical_model_id"]);
         const alias = String(a["alias"]);
-        if (
-          target !== undefined &&
-          alias !== String(a["canonical_model_id"]) &&
-          !target.aliases.includes(alias)
-        ) {
-          modelMap.set(canonicalKey, { ...target, aliases: [...target.aliases, alias] });
+        if (alias === canonicalId) continue;
+        const byCanonical = modelMap.get(key(providerId, canonicalId));
+        const candidates =
+          byCanonical !== undefined
+            ? [byCanonical]
+            : [...modelMap.values()].filter(
+                (m) => m.providerId === providerId && m.canonicalId === canonicalId,
+              );
+        for (const target of candidates) {
+          if (alias !== target.modelId && !target.aliases.includes(alias)) {
+            const k = key(providerId, target.modelId);
+            modelMap.set(k, { ...modelMap.get(k)!, aliases: [...modelMap.get(k)!.aliases, alias] });
+          }
         }
       }
       out.push({

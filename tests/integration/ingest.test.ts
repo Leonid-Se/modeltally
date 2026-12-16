@@ -29,6 +29,7 @@ import {
 } from "../helpers/sourceDb.js";
 import { seedPrivacySnapshot } from "../helpers/privacySnapshot.js";
 import { privacyAttributesFor } from "../../src/core/privacy.js";
+import { resolveCatalogModel } from "../../src/core/catalog.js";
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
@@ -1513,6 +1514,50 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       const latest = opened.database.transaction((tx) => opened.store.listLatestSnapshots(tx));
       assert.equal(latest.length, 1);
       assert.equal(privacyAttributesFor(latest, "opencode-go", "alias").group, "ZDR+");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("ambiguous persisted alias stays UNK after storage round-trip (Terra re-check)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-amb-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "a", aliases: ["shared"], privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "b", aliases: ["shared"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      const c = privacyAttributesFor(snaps, "opencode-go", "shared");
+      assert.equal(c.group, "UNK");
+      assert.equal(c.classificationReason, "alias_ambiguous");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("canonicalId-only entry keeps its extra aliases after storage round-trip (Terra re-check)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-canonical-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{
+        providerId: "opencode-go", modelId: "variant", canonicalId: "canonical", aliases: ["alias2"],
+        privacy: { training: false, zdr: true },
+      }],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "alias2").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      // Pricing resolution must keep returning the variant entry,
+      // not an invented empty canonical entry.
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical")?.modelId, "variant");
     } finally {
       opened.database.close();
     }
