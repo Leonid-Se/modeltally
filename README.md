@@ -145,6 +145,17 @@ tool reports the cache-only `wouldDecision`, the mode's `decision`,
 the last recorded hypothetical decision in observe mode, the journal
 summary and recommend groups read-only.
 
+On OpenCode Desktop the plugin also shows a quota pill above the
+composer (5h and weekly remaining bounds as digits; register the
+plugin in your **global** config — the desktop host only discovers
+GUI parts from there, and a server restart is needed after adding
+the gui export to an already-running plugin). Display options:
+`indicatorStyle` (`"digits"` default, `"off"` hides the pill),
+`indicatorPollSeconds` (10–600, default 30), and
+`indicatorHostFallback` (opt-in host-limits fallback, default
+false). The pill never fetches quota itself; it renders the
+server's cache-only indicator state.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). Third-party components, if copied in
