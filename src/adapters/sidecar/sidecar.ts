@@ -2187,7 +2187,9 @@ export class SqliteSidecar implements SidecarStorePort {
         rows = rows.filter((r) => r["owner_model_id"] !== undefined);
         const seenCanonical = new Map<string, string>();
         for (const row of rows) {
-          const k = `${row["provider_id"]}\u0000${row["owner_model_id"]}\u0000${row["alias"]}`;
+          // Per exported snapshot: the same alias may legitimately
+          // point at a different canonical in another snapshot.
+          const k = `${row["snapshot_id"]}\u0000${row["provider_id"]}\u0000${row["owner_model_id"]}\u0000${row["alias"]}`;
           const canonical = String(row["canonical_model_id"]);
           const prev = seenCanonical.get(k);
           if (prev !== undefined && prev !== canonical) {
