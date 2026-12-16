@@ -1634,6 +1634,61 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("pre-owner-stamp model_alias rows are dropped on import, never guessed (Terra re-check 5)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "payload", canonicalId: "canonical", aliases: ["extra"], privacy: { training: true, zdr: false } },
+        { providerId: "opencode-go", modelId: "canonical", privacy: { training: false, zdr: true } },
+      ],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    for (const row of payload["model_alias"] ?? []) delete row["owner_model_id"];
+    const targetPath = join(root, "alias-target.db");
+    const target = openSidecar(targetPath, { create: true });
+    try {
+      target.database.transaction((tx) => target.store.importTables(tx, payload));
+      const snaps = target.database.transaction((tx) => target.store.listSnapshots(tx));
+      // Dropped, not guessed: extra must NOT resolve to the ZDR+
+      // canonical entry; payload/canonical exact ids still work.
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "extra").group, "UNK");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "payload").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+    } finally {
+      target.database.close();
+    }
+  });
+
+  test("conflicting model_alias rows on import are an explicit error (Terra re-check 5)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-conflict-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "payload", canonicalId: "canonical", aliases: ["extra"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    const rows = payload["model_alias"] ?? [];
+    const first = rows[0]!;
+    rows.push({ ...first, canonical_model_id: "evil" });
+    const target = openSidecar(join(root, "alias-conflict-target.db"), { create: true });
+    try {
+      assert.throws(
+        () => target.database.transaction((tx) => target.store.importTables(tx, payload)),
+        /conflicting model_alias rows/,
+      );
+    } finally {
+      target.database.close();
+    }
+  });
+
   test("CLI recommend on a missing sidecar fails without creating it", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "missing-sidecar.db");
@@ -2165,7 +2220,9 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       "--anchor", iso(now - 2000), "--effective-from", iso(now - 2000),
       "--sidecar", sidecarPath,
     ]);
-    const beforeGo = run(["report", "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
+    // --db points nowhere: no credential-store key, no live fetch.
+    const absentSource = join(root, "absent-opencode.db");
+    const beforeGo = run(["report", "--db", absentSource, "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
     assert.equal(beforeGo.tier, "go");
     assert.equal(beforeGo.tierAssumed, true);
     run([
@@ -2173,7 +2230,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       "--anchor", iso(now - 10_000), "--effective-from", iso(now - 10_000),
       "--sidecar", sidecarPath,
     ]);
-    const afterGo = run(["report", "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
+    const afterGo = run(["report", "--db", absentSource, "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
     assert.equal(afterGo.tier, "go-plus");
     assert.equal(afterGo.tierAssumed, undefined);
   });

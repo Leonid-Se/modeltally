@@ -1024,7 +1024,12 @@ export class SqliteSidecar implements SidecarStorePort {
           ? { lastSeenAtMs: Number(snap["last_seen_at"]) }
           : {}),
         contentHash: String(snap["content_hash"]),
-        models: [...modelMap.values()],
+        // Deterministic order across storage paths. Ambiguous
+        // alias resolution in pricing is first-match, so it
+        // follows this order; privacy stays strict regardless.
+        models: [...modelMap.values()].sort(
+          (x, y) => x.providerId.localeCompare(y.providerId) || x.modelId.localeCompare(y.modelId),
+        ),
       });
     }
     return out;
@@ -2171,13 +2176,31 @@ export class SqliteSidecar implements SidecarStorePort {
 
     // 4) Snapshot children (snapshot_id remapped).
     for (const table of ["price_rate", "model_alias", "go_monthly_usage", "peak_multiplier", "model_privacy"]) {
-      insertAll(table, asRows(table), (row) => ({
+      let rows = asRows(table);
+      if (table === "model_alias") {
+        // Pre-owner-stamp rows carry no provenance: guessing an
+        // owner can resurrect the unsafe alias-to-canonical
+        // assignment, so drop them (aliases re-resolve as absent,
+        // the conservative direction). Conflicting rows for the
+        // same (provider, owner, alias) are an explicit error,
+        // never silently first-wins.
+        rows = rows.filter((r) => r["owner_model_id"] !== undefined);
+        const seenCanonical = new Map<string, string>();
+        for (const row of rows) {
+          const k = `${row["provider_id"]}\u0000${row["owner_model_id"]}\u0000${row["alias"]}`;
+          const canonical = String(row["canonical_model_id"]);
+          const prev = seenCanonical.get(k);
+          if (prev !== undefined && prev !== canonical) {
+            throw new Error(
+              `import: conflicting model_alias rows for ${String(row["provider_id"])}/${String(row["owner_model_id"])}/${String(row["alias"])} (${prev} vs ${canonical})`,
+            );
+          }
+          seenCanonical.set(k, canonical);
+        }
+      }
+      insertAll(table, rows, (row) => ({
         ...row,
         snapshot_id: snapId(row["snapshot_id"]),
-        // Pre-owner-stamp exports: default the owner to the target.
-        ...(table === "model_alias" && row["owner_model_id"] === undefined
-          ? { owner_model_id: row["canonical_model_id"] }
-          : {}),
       }));
     }
     // 5) Plan versions (plan_id remapped; conflicting version = error).
