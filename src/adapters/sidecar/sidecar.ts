@@ -117,8 +117,9 @@ CREATE TABLE IF NOT EXISTS price_rate (
 );
 CREATE TABLE IF NOT EXISTS model_alias (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
-  provider_id TEXT NOT NULL, alias TEXT NOT NULL, canonical_model_id TEXT NOT NULL,
-  PRIMARY KEY (snapshot_id, provider_id, alias, canonical_model_id)
+  provider_id TEXT NOT NULL, owner_model_id TEXT NOT NULL, alias TEXT NOT NULL,
+  canonical_model_id TEXT NOT NULL,
+  PRIMARY KEY (snapshot_id, provider_id, owner_model_id, alias)
 );
 CREATE TABLE IF NOT EXISTS go_monthly_usage (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
@@ -813,15 +814,15 @@ export class SqliteSidecar implements SidecarStorePort {
       }
       if (model.canonicalId !== undefined) {
         tx.execute(
-          "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, alias, canonical_model_id) VALUES (?, ?, ?, ?)",
-          [snapshot.id, model.providerId, model.modelId, model.canonicalId],
+          "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, owner_model_id, alias, canonical_model_id) VALUES (?, ?, ?, ?, ?)",
+          [snapshot.id, model.providerId, model.modelId, model.modelId, model.canonicalId],
         );
       }
       for (const alias of model.aliases) {
         if (alias !== model.modelId) {
           tx.execute(
-            "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, alias, canonical_model_id) VALUES (?, ?, ?, ?)",
-            [snapshot.id, model.providerId, alias, model.canonicalId ?? model.modelId],
+            "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, owner_model_id, alias, canonical_model_id) VALUES (?, ?, ?, ?, ?)",
+            [snapshot.id, model.providerId, model.modelId, alias, model.canonicalId ?? model.modelId],
           );
         }
       }
@@ -986,56 +987,32 @@ export class SqliteSidecar implements SidecarStorePort {
           },
         });
       }
-      // Assign canonicalId per entry from the alias rows pointing
-      // AT its modelId. A row (alias=X, canonical=C) is generated
-      // both by X's own canonicalId=C and by another entry listing
-      // X as an alias, so provenance is ambiguous when several
-      // targets exist: prefer the sole target with no entry of its
-      // own (the classic alias-entry pattern), else the sole
-      // target overall, else leave canonicalId unset (strict
-      // resolvers then classify UNK instead of guessing).
-      const targetsByAlias = new Map<string, Set<string>>();
+      // Alias rows are owner-stamped: (owner, alias, canonical).
+      // The row with alias == owner carries the owner's
+      // canonicalId; every other row adds the alias to the
+      // owner's aliases. Entries are only updated in place —
+      // never created here — so pricing keeps returning the
+      // rate-carrying entry, an alias claimed by two owners
+      // stays ambiguous for strict resolvers, and an alias of a
+      // TRN entry can never migrate to a separate canonical
+      // entry. Rows exported before owner stamping have no
+      // owner_model_id; fall back to the canonical target.
       for (const a of aliasRows) {
-        const k = key(a["provider_id"], a["alias"]);
-        const set = targetsByAlias.get(k) ?? new Set<string>();
-        set.add(String(a["canonical_model_id"]));
-        targetsByAlias.set(k, set);
-      }
-      for (const model of [...modelMap.values()]) {
-        const cands = [...(targetsByAlias.get(key(model.providerId, model.modelId)) ?? [])]
-          .filter((c) => c !== model.modelId);
-        if (cands.length === 0) continue;
-        const absent = cands.filter((c) => !modelMap.has(key(model.providerId, c)));
-        const chosen = absent.length === 1 ? absent[0] : cands.length === 1 ? cands[0] : undefined;
-        if (chosen !== undefined) {
-          const k = key(model.providerId, model.modelId);
-          modelMap.set(k, { ...modelMap.get(k)!, canonicalId: chosen });
-        }
-      }
-      // Reattach alias ids to the model entry they resolve to:
-      // the canonical entry when it exists, otherwise every entry
-      // whose canonicalId is the target (attaching to all keeps an
-      // ambiguous alias ambiguous for strict resolvers). Never
-      // creates a canonical entry out of thin air:
-      // resolveCatalogModel must keep returning the rate-carrying
-      // alias entry, not an empty canonical shell.
-      for (const a of aliasRows) {
-        const providerId = String(a["provider_id"]);
-        const canonicalId = String(a["canonical_model_id"]);
+        const ownerId = String(a["owner_model_id"] ?? a["canonical_model_id"]);
+        const ownerKey = key(a["provider_id"], ownerId);
+        const owner = modelMap.get(ownerKey);
+        if (owner === undefined) continue;
         const alias = String(a["alias"]);
-        if (alias === canonicalId) continue;
-        const byCanonical = modelMap.get(key(providerId, canonicalId));
-        const candidates =
-          byCanonical !== undefined
-            ? [byCanonical]
-            : [...modelMap.values()].filter(
-                (m) => m.providerId === providerId && m.canonicalId === canonicalId,
-              );
-        for (const target of candidates) {
-          if (alias !== target.modelId && !target.aliases.includes(alias)) {
-            const k = key(providerId, target.modelId);
-            modelMap.set(k, { ...modelMap.get(k)!, aliases: [...modelMap.get(k)!.aliases, alias] });
+        if (alias === owner.modelId) {
+          const canonicalId = String(a["canonical_model_id"]);
+          if (canonicalId !== owner.modelId && owner.canonicalId !== canonicalId) {
+            modelMap.set(ownerKey, { ...modelMap.get(ownerKey)!, canonicalId });
           }
+        } else if (!owner.aliases.includes(alias)) {
+          modelMap.set(ownerKey, {
+            ...modelMap.get(ownerKey)!,
+            aliases: [...modelMap.get(ownerKey)!.aliases, alias],
+          });
         }
       }
       out.push({
@@ -2197,6 +2174,10 @@ export class SqliteSidecar implements SidecarStorePort {
       insertAll(table, asRows(table), (row) => ({
         ...row,
         snapshot_id: snapId(row["snapshot_id"]),
+        // Pre-owner-stamp exports: default the owner to the target.
+        ...(table === "model_alias" && row["owner_model_id"] === undefined
+          ? { owner_model_id: row["canonical_model_id"] }
+          : {}),
       }));
     }
     // 5) Plan versions (plan_id remapped; conflicting version = error).

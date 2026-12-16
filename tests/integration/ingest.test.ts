@@ -1587,6 +1587,53 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("alias of a canonicalId entry never migrates to the separate canonical entry (Terra re-check 4)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-owner-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "payload", canonicalId: "canonical", aliases: ["extra"], privacy: { training: true, zdr: false } },
+        { providerId: "opencode-go", modelId: "canonical", privacy: { training: false, zdr: true } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "extra").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "payload").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "extra")?.modelId, "payload");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical")?.modelId, "canonical");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("mixed canonical targets keep owner-stamped canonicalId after round-trip (Terra re-check 4)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-mixed-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "a", canonicalId: "b", privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "b", privacy: { training: true, zdr: false } },
+        { providerId: "opencode-go", modelId: "z", canonicalId: "c", aliases: ["a"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "a").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "b").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "c").group, "TRN");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "c")?.modelId, "z");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "a")?.modelId, "a");
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("CLI recommend on a missing sidecar fails without creating it", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "missing-sidecar.db");
