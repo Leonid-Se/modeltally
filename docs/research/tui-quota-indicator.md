@@ -1,8 +1,11 @@
 # TUI/GUI quota indicator — spike + design
 
 Status: **analysis + plan, partially implemented** — Phase 2 (desktop
-GUI pill) shipped in PR #8 (`4213bc8`) with DeepSeek follow-ups in
-PR #10; TUI surface remains Phase 3. Written against branch `feat/plugin-synthetic-notice`
+GUI pill) shipped in PR #8 (`4213bc8`); DeepSeek/audit follow-ups
+(handler policy, toned icon, privacy eligibility) are on PR #10
+(`feat/indicator-followups`, synced 2026-12-16 incl. `3d55be1`:
+cache-first handler with bounded rate-limited recovery fetch);
+TUI surface remains Phase 3. Written against branch `feat/plugin-synthetic-notice`
 HEAD `2887c40`, host OpenCode `2.5.1`, `@opencode/plugin` `2.5.1` as
 installed in `node_modules/@opencode/plugin/dist`. Companion to
 `docs/research/plugin-enforce.md` (the gate design; cited below as
@@ -63,8 +66,9 @@ changeable/rebuildable later without touching the gate.
    adapters.** (a) New pure versioned `QuotaIndicatorState` in core,
    built from the existing `GateEvaluation` (plugin-enforce §6.1) —
    UI parts render it, never recompute the gate. (b) Server part is
-   the primary source (RPC method + push event, cache-only reads
-   exactly like the status tool today); host
+   the primary source (RPC method + push event, cache-first reads
+   like the status tool, with one bounded rate-limited recovery
+   fetch when the cache has no usable snapshot — PR #10); host
    `experimental.usage.limits` and the cache file are labelled
    fallbacks only. (c) Surface adapters: existing synthetic notice
    (server, unchanged), TUI slot claim, GUI `ComposerPill`. Adding or
@@ -146,8 +150,13 @@ synthetic user-facing notice on warn transitions
 (`ctx.session.synthetic`, `delivery:"queue"`, `resume:false`,
 deduplicated per distinct warning state — plugin-enforce §4.4 probe
 results); `modeltally_status` tool whose `buildStatus()` is
-**cache-only** (`snapshotFromCacheEntry`, never fetches — the exact
-read pattern an RPC `getIndicator` must reuse); host-version pin
+**cache-only** (`snapshotFromCacheEntry`, never fetches — the pattern
+the RPC `getIndicator` was built on; as shipped in PR #10 it is
+cache-first and, only when the cache has no usable snapshot (missing
+or hard-stale), runs one bounded recovery fetch via the shared
+single-flight gate path, rate-limited to ≤ once per 60 s, publishing
+the result and writing no journal record, so an idle window no longer
+shows `quota ?` forever); host-version pin
 `SUPPORTED_HOST_VERSION = "2.5.1"` with inert-on-drift. None of
 these renders into any composer: the keyed entry reaches the model
 always and the user only as a one-time collapsed
@@ -551,7 +560,7 @@ unwritten by the gate path (plugin-enforce §6.4, unchanged).
 
 | # | Source | Mechanism | Verdict |
 |---|---|---|---|
-| A | **Server publisher over RPC** | Server: `ctx.rpc.register(IndicatorDef, {getIndicator})` + `events.emit("changed", state)` after each evaluation (best-effort, off the hook's critical path, mirroring journal append). Payload = `QuotaIndicatorState` (§5a) incl. `mode`, thresholds in force, `publishedAtMs`. UI: `client.rpc(Def).getIndicator()` on mount + on `events.on`/`events.subscribe` pushes + slow poll backstop. Handler is **cache-only** (reuse the status tool's `snapshotFromCacheEntry` path, `packages/…/index.ts buildStatus`) — an RPC call must never trigger `fetchGoUsage`. | **Primary.** Mechanics probed (§2.3.2). Single evaluator ⇒ indicator can never disagree with the gate about decision/thresholds. Cons: needs server part loaded (mode `off`/inert policy = decision D2, §8); location-scoped + activation lag ⇒ UI needs a pending state. |
+| A | **Server publisher over RPC** | Server: `ctx.rpc.register(IndicatorDef, {getIndicator})` + `events.emit("changed", state)` after each evaluation (best-effort, off the hook's critical path, mirroring journal append). Payload = `QuotaIndicatorState` (§5a) incl. `mode`, thresholds in force, `publishedAtMs`. UI: `client.rpc(Def).getIndicator()` on mount + on `events.on`/`events.subscribe` pushes + slow poll backstop. Handler is **cache-first** (the dedicated `buildIndicatorFromCache`: `resolveKey` bounded, `cache.load`/`snapshotFromCacheEntry`, `evaluateUsageGate` — no journal/recommend/sidecar): a fresh cached snapshot serves with zero fetches; only when no usable snapshot exists (missing or hard-stale) does the handler run one bounded recovery fetch through the shared single-flight gate path, rate-limited to ≤ once per 60 s (a down provider is not hammered by polls), publish it and answer from it. No journal record for that fetch — it is not a gate decision for a real call (PR #10 `3d55be1`). | **Primary.** Mechanics probed (§2.3.2). Single evaluator ⇒ indicator can never disagree with the gate about decision/thresholds. Cons: needs server part loaded (mode `off`/inert policy = decision D2, §8); location-scoped + activation lag ⇒ UI needs a pending state. |
 | B | Cache-file reader | UI part reads `~/.local/state/modeltally/usage-cache.json` (`FileUsageCache` format, `packages/…/file-cache.ts`), validates via core `validatedUsageCacheEntry` + `snapshotFromCacheEntry`. | **Fallback at best, TUI-only-if-probed.** Two structural problems: (1) *identity* — cache usability requires an exact `CacheIdentity` match (endpoint/keySource/sourceDbPath/label, §5.2 rule 0), but a UI part must not run key resolution (that reads the credential store or at minimum the env secret); deriving identity from option *names* alone (`goUrl`, `apiKeyEnv` strings) still lacks `sourceDbPath`/`credentialLabel` in store mode ⇒ adapter must often answer `undefined` (unknown) — honest but frequently useless. (2) *access* — no fs API in TUI ctx types (**unverified**, S-TUI-2); GUI windows are sandboxed browsers (impossible); GUI main could read files in principle (Node builtins external) but that drags in the main part for a fallback. Keep B documented as the TUI escape hatch if A is unavailable and S-TUI-2 passes; do not build v1 on it. |
 | C | Host `experimental.usage.limits` | `client.experimental.usage.limits()` → `UsageLimitsInfo \| null` (`@opencode/schema/dist/usage-limits.d.ts`: `workspace`, optional `go {rolling,weekly,monthly}`, `budgets[]`; each Go meter `{percent: used-%, limited: bool, resetsAt}`); deprecated alias `client.usage.limits()` exists. Response keys probed present on this machine (§2.3.3). No ModelTally token involved (host server-side auth; the UI client's own server auth is host-managed). | **Labelled fallback only.** Load-bearing mismatches vs the gate: *different identity* (host workspace sign-in may be a different account than ModelTally's env/store identity — the indicator could show account X while the gate enforces account Y); *no freshness* (no `observedAt`/age in the schema ⇒ TTL/hard-stale honesty impossible — only `resetsAt`/`limited` death checks); *percent semantics differ* (used-% float from the host vs ModelTally's floored-int bound `100 − percent` — boundary disagreements with warn/block thresholds are expected, not bugs); *experimental surface* (renames already visible in the deprecated alias). If used, the payload `source` field must say `"host-limits (not gate state)"` and the render must show that label (§5a/b). Never merge A and C silently. |
 | D | Server storage → UI storage sync | Server `ctx.storage.set/get` (`dist/promise/storage.d.ts`) hoping TUI `storage.store` / GUI stores observe it. | **Rejected.** The three storage systems are documented independently (server plugin KV; TUI durable+live-synced store; GUI namespaced DB store with schema decoding) with no stated cross-part sync in the read types. A dominates it on documented behaviour; spending a spike here buys nothing. |
@@ -693,7 +702,11 @@ Each adapter is a small file in its part; all consume
   gate untouched — same swallow-and-continue posture as journal
   writes) and emit `changed` after each evaluation (bounded,
   best-effort, never throws into the hook). RPC handler =
-  cache-only build via the existing status-path helpers; if the
+  cache-first build through the shared cache-only helper; when no
+  usable snapshot is cached (missing or hard-stale) it does one
+  rate-limited bounded recovery fetch (≤ once per 60 s) and
+  publishes it, so an idle window recovers instead of showing
+  `quota ?`; if the
   plugin is inert (drift/invalid options), the handler still
   answers with `{mode: "off"/inert…}` **iff** D2 says publish —
   else it does not register at all.
@@ -774,7 +787,8 @@ Design:
 
 - **Publication:** after every gate evaluation in armed modes
   (the hook already evaluates per primary Go call) and on RPC
-  `getIndicator` (cache-only build). Emit failures swallowed;
+  `getIndicator` when it answers from cache or from its bounded
+  recovery fetch. Emit failures swallowed;
   emit never blocks/fails the hook (same posture as entry/journal
   I/O, plugin-enforce §5.2 rule 8). In `observe` mode the payload
   carries the hypothetical decision with `action: "observe"` —
@@ -846,8 +860,11 @@ import under `src/core` (existing guard) covers the new file.
 - Extract shared pure options validator (§5d) — behaviour-
   preserving; existing option pins green.
 - Server part: register indicator RPC (best-effort) + emit after
-  evaluations; handler cache-only via status-path helpers.
-  `mode:"off"` publishing per D2.
+  evaluations; handler cache-first via the shared cache-only
+  helper, plus one bounded rate-limited recovery fetch (≤ once
+  per 60 s) when no usable snapshot is cached — closes the idle
+  `quota ?` case (PR #10 `3d55be1`). `mode:"off"` publishing per
+  D2.
 - `RpcIndicatorSource` + adapter (`TuiSlotAdapter` or
   `GuiPillAdapter`) + style option wiring; inert-on-drift in the
   new part.
@@ -856,7 +873,9 @@ import under `src/core` (existing guard) covers the new file.
   capturing the slot claim + fake client answering/​emitting RPC;
   server-side pins (registration failure swallowed, hook
   unaffected; `observe` publishes hypothetical; `getIndicator`
-  never fetches — assert with a counting fake fetcher = 0 calls);
+  with a fresh cache never fetches (counting fake fetcher = 0
+  calls); a cold/hard-stale cache triggers at most one bounded
+  recovery fetch and stays rate-limited while the provider fails);
   pending→filled transition under simulated `rpc.unavailable`.
 - Live smoke (Temp only, archived sessions): full §4.4-style
   checklist for the chosen surface (render visibility, session
@@ -939,7 +958,11 @@ removes only the GUI face.
   O(1) text from a memoised view signal — no I/O, no recompute in
   render. GUI `ComposerPill.show` re-runs on read changes; keep
   its reads to the indicator signal only. No fetch storms: the
-  RPC handler shares the status tool's cache-only discipline.
+  RPC handler serves a fresh cached snapshot with zero fetches and
+  only when no usable snapshot exists (missing or hard-stale) does
+  one bounded recovery fetch through the shared single-flight gate
+  path, rate-limited to ≤ once per 60 s (a down provider is not
+  hammered by polls).
 - *Accessibility.* Digits-as-text is the accessible baseline:
   pill `label`+`title`, TUI text cell, popover heading. A ring
   alone fails screen-reader and low-vision use — therefore
@@ -965,8 +988,10 @@ default-off (§5d) until its labelling is accepted; GUI bundle
 `revision` in status output (above).
 
 **Explicit non-goals for indicator v1.** No fetching from UI
-parts (RPC handler is cache-only; source C polls the *host*, not
-the provider, and is a labelled fallback); no sidecar writes (gate
+parts (the RPC handler is server-side, cache-first with one
+bounded rate-limited recovery fetch when no usable snapshot is
+cached; source C polls the *host*, not the provider, and is a
+labelled fallback); no sidecar writes (gate
 path still writes nothing; indicator state is not journalled —
 the evaluation journal already records decisions for calibration,
 plugin-enforce §4.1); no credentials anywhere near UI parts (no
@@ -997,6 +1022,12 @@ beyond the pinned host `2.5.1`.
    publish — it keeps one code path and makes drift diagnosable
    from the indicator itself.
    **Decided 2026-12-16: publish the explicit off/inert state.**
+   Follow-up split (PR #10, audit N2): on a **supported** host,
+   `mode:"off"`/invalid options still publish their explicit
+   off/inert payload; on an **unsupported** host version the
+   plugin is inert and registers no RPC at all (publication is not
+   a licence to register on an unverified host). RPC registration
+   failures are surfaced kind-only in status.
 3. **D3 — unknown presentation.** Show a `quota ?` face whenever
    a source answered *unknown/blind/stale-dead*; hide entirely
    when no source has ever answered (recommended split — it
@@ -1016,7 +1047,10 @@ Temp smoke until the relevant Phase-0 spike + Phase-2/3 live smoke
 pass (§6), mirroring plugin-enforce §4.4 activation discipline.
 
 **Implementation status (2026-12-16):** Phase 2 GUI shipped in
-PR #8 (`4213bc8`) with DeepSeek follow-ups in PR #10; S-GUI-1
+PR #8 (`4213bc8`) with DeepSeek/audit follow-ups in PR #10
+(`feat/indicator-followups`), including the cache-first handler
+with bounded rate-limited recovery fetch (`3d55be1`) that fixes
+the idle-window `quota ?` case; S-GUI-1
 passed via global-config registration + server restart (§2.4).
 Remaining: Phase 3 TUI surface (S-TUI-1 pending), ring rendering
 behind `indicatorStyle` (validator currently accepts only
