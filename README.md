@@ -16,8 +16,15 @@ reconcile, plan windows/residual, entitlement eras (free period vs
 paid subscription comparison via `compare`), versioned export
 envelope and a CLI
 (`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
-Live `/usage` reconciliation needs a Go API key in
-`MODELTALLY_GO_API_KEY`. An OpenCode plugin (quota gate) is in
+Live `/usage` reconciliation needs a Go API key from an
+environment variable — `MODELTALLY_GO_API_KEY` by default, or the
+name configured as `apiKeyEnv` in config (config supplies the
+variable name, never the secret; a configured name replaces the
+default — one exception: the legacy double-T spelling
+`MODELTTALLY_GO_API_KEY`, if configured, is normalised to the
+canonical name and never read as-is). If that variable is unset or empty, the OpenCode
+credential store is tried, but only for the default endpoint and
+when a source database path is available. An OpenCode plugin (quota gate) is in
 `packages/opencode-plugin/` — see the Plugin section below. No UI yet.
 
 ## Principles
@@ -58,7 +65,7 @@ Live `/usage` reconciliation needs a Go API key in
 ## Language and compatibility
 
 - TypeScript for all product code: one language for the core, CLI
-  and the future OpenCode plugin, so the plugin can import the core
+  and the OpenCode plugin, so the plugin can import the core
   in-process instead of calling an external interpreter.
 - Node 26 is pinned for development and CI (`engines`, `.nvmrc`).
   `node:sqlite` options (read-only, timeouts) are verified on
@@ -90,11 +97,21 @@ Live `/usage` reconciliation needs a Go API key in
 - Automatic signals are failure-only in v1 (repeat request,
   rework marker, majority tool errors; auto_steps deferred pending
   calibration) and carry no task class yet; untagged automatic
-  failures are surfaced separately (`untaggedFailures` in
-  `recommend` output) instead of being silently dropped by a
-  `--task-class` filter, and they never enable `advise`. Per-class
+  outcomes are surfaced separately (`untaggedFailures` in
+  `recommend` output, counting failures, successes and total)
+  instead of being silently dropped by a `--task-class` filter,
+  and by themselves they do not create per-class `advise` groups
+  (the aggregate is diagnostic). Per-class
   blocking by automatic signals is not claimed until they carry a
   real task class (owner decision).
+- Recommendations apply privacy eligibility on top of the host's
+  own model restrictions (workspace/app settings, policies —
+  never duplicated here): each used model is classified from its
+  newest catalog snapshot into `ZDR+`/`ZDR<n>`/`ZDR-`/`TRN`/`UNK`
+  (retention × training); per-group levels are configurable via
+  the `privacy` config section (CLI) or plugin option, denied
+  groups are returned separately as `deniedGroups`. See
+  `docs/architecture.md`.
 - Entitlement eras (free period vs paid): record episodes with
   `plan set --kind free_period --effective-from/--effective-to ...`;
   the pricing-time stamp wins, and reports resolve still-
@@ -144,6 +161,20 @@ The plugin writes nothing to the sidecar; its `modeltally_status`
 tool reports the cache-only `wouldDecision`, the mode's `decision`,
 the last recorded hypothetical decision in observe mode, the journal
 summary and recommend groups read-only.
+
+On OpenCode Desktop the plugin also shows a quota pill above the
+composer (5h and weekly remaining bounds as digits; register the
+plugin in your **global** config — the desktop host only discovers
+GUI parts from there, and a server restart is needed after adding
+the gui export to an already-running plugin). Display options:
+`indicatorStyle` (`"digits"` default, `"off"` hides the pill),
+`indicatorPollSeconds` (10–600, default 30), and
+`indicatorHostFallback` (opt-in host-limits fallback, default
+false). The pill never fetches quota itself; it renders the
+server's cache-first indicator state: a fresh cached snapshot
+serves with no fetch, and only when no usable snapshot is cached
+(missing or hard-stale) the server runs one bounded recovery
+fetch, at most once per 60 seconds.
 
 ## License
 

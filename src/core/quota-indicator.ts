@@ -115,7 +115,13 @@ const HOST_LIMITS_DEFAULT_THRESHOLDS: GateThresholds = {
  */
 export function indicatorFromLimits(
   info: HostLimitsInfo | undefined,
-  input: { readonly nowMs: number; readonly thresholds?: GateThresholds; readonly publishedAtMs?: number },
+  input: {
+    readonly nowMs: number;
+    readonly thresholds?: GateThresholds;
+    readonly publishedAtMs?: number;
+    readonly ttlMs?: number;
+    readonly hardStaleMs?: number;
+  },
 ): QuotaIndicatorState {
   const thresholds = validGateThresholds(input.thresholds) ? input.thresholds : HOST_LIMITS_DEFAULT_THRESHOLDS;
   const windows: QuotaIndicatorWindow[] = [];
@@ -152,8 +158,8 @@ export function indicatorFromLimits(
     // The host schema carries no observation time; the client's
     // answer instant is the only honest observedAtMs available.
     observedAtMs: input.nowMs,
-    ttlMs: 300_000,
-    hardStaleMs: 3_600_000,
+    ttlMs: input.ttlMs ?? 300_000,
+    hardStaleMs: input.hardStaleMs ?? 3_600_000,
     publishedAtMs: input.publishedAtMs ?? input.nowMs,
   };
 }
@@ -300,14 +306,27 @@ export function indicatorView(state: QuotaIndicatorState | undefined, nowMs: num
   const partial = state.partialBlind || diedAtRender || state.windows.some((w) => w.state === "blind");
   const kind = stale ? "stale" : partial ? "partial" : "known";
   const isHostLimits = state.source === "host-limits";
+  // Tone follows the *action*, not the hypothetical decision: an
+  // observe-mode would-block must never render as an applied
+  // block, and warn mode on the block threshold is a warning.
   const tone: IndicatorView["tone"] = isHostLimits
     ? "unknown"
-    : tightest.bound <= percentFloorScaled(state.thresholds.blockRemainingPercent)
+    : state.action === "block"
       ? "block"
-      : tightest.bound <= percentFloorScaled(state.thresholds.warnRemainingPercent)
+      : state.action === "warn"
         ? "warn"
-        : "ok";
-  const suffix = stale ? " · stale" : partial ? " · partial" : "";
+        : state.action === "observe"
+          ? state.decision === "allow"
+            ? "ok"
+            : "warn"
+          : tightest.bound <= percentFloorScaled(state.thresholds.blockRemainingPercent)
+            ? "block"
+            : tightest.bound <= percentFloorScaled(state.thresholds.warnRemainingPercent)
+              ? "warn"
+              : "ok";
+  const suffix =
+    (stale ? " · stale" : partial ? " · partial" : "") +
+    (!isHostLimits && state.action === "observe" ? " · observe" : "");
   return {
     kind,
     tone,

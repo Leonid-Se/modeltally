@@ -16,19 +16,51 @@ import {
   type HostLimitsInfo,
   type QuotaIndicatorState,
 } from "../../../src/core/quota-indicator.js";
-import { validateOptions } from "./options.js";
+import { percentFloorScaled } from "../../../src/core/reconcile.js";
+import { SUPPORTED_HOST_VERSION } from "./options.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
-
-// Mirrors SUPPORTED_HOST_VERSION in the server entry (kept local
-// so the bundle never imports the server entry).
-const SUPPORTED_HOST_VERSION = "2.5.1";
 
 export default Plugin.define({
   setup(ctx) {
     if (ctx.app.version !== SUPPORTED_HOST_VERSION) return;
-    const validated = validateOptions(ctx.options);
-    if ("error" in validated || validated.indicatorStyle === "off") return;
-    const config = validated;
+    // Per-part option parsing: only display keys gate this part.
+    // Invalid *gate* options must not hide the pill — the server
+    // publishes its inert payload and this part renders it.
+    const raw = ctx.options;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return;
+    const styleRaw = raw["indicatorStyle"] === undefined ? "digits" : raw["indicatorStyle"];
+    if (styleRaw !== "digits" && styleRaw !== "off") return;
+    if (styleRaw === "off") return;
+    const pollRaw = raw["indicatorPollSeconds"] === undefined ? 30 : raw["indicatorPollSeconds"];
+    if (typeof pollRaw !== "number" || !Number.isInteger(pollRaw) || pollRaw < 10 || pollRaw > 600) return;
+    const fallbackRaw = raw["indicatorHostFallback"] === undefined ? false : raw["indicatorHostFallback"];
+    if (typeof fallbackRaw !== "boolean") return;
+    const numOr = (key: string, fallback: number) => {
+      const v = raw[key];
+      return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+    };
+    const warnRaw = numOr("warnRemainingPercent", 20);
+    const blockRaw = numOr("blockRemainingPercent", 5);
+    const fallbackThresholds =
+      warnRaw > 0 && warnRaw <= 100 && blockRaw >= 0 && blockRaw < warnRaw
+        ? { warnRemainingPercent: warnRaw, blockRemainingPercent: blockRaw }
+        : { warnRemainingPercent: 20, blockRemainingPercent: 5 };
+    const ttlRaw = numOr("usageTtlSeconds", 300);
+    const hardRaw = numOr("usageHardStaleSeconds", 3600);
+    const fallbackTtlMs = Number.isInteger(ttlRaw) && ttlRaw >= 10 && ttlRaw <= 86400 ? ttlRaw * 1000 : 300_000;
+    // Keep the pair internally consistent (hard >= ttl) even when
+    // only one of the two gate options is valid.
+    const fallbackHardStaleMs =
+      Number.isInteger(hardRaw) && hardRaw >= 11 && hardRaw <= 604800 && hardRaw * 1000 > fallbackTtlMs
+        ? hardRaw * 1000
+        : Math.max(3_600_000, fallbackTtlMs);
+    const config = {
+      indicatorPollSeconds: pollRaw,
+      indicatorHostFallback: fallbackRaw,
+      fallbackThresholds,
+      fallbackTtlMs,
+      fallbackHardStaleMs,
+    };
 
     const [state, setState] = createSignal<QuotaIndicatorState | undefined>(undefined);
     const [answered, setAnswered] = createSignal(false);
@@ -70,10 +102,9 @@ export default Plugin.define({
             applyState(
               indicatorFromLimits(out?.data ?? undefined, {
                 nowMs: Date.now(),
-                thresholds: {
-                  warnRemainingPercent: config.warnRemainingPercent,
-                  blockRemainingPercent: config.blockRemainingPercent,
-                },
+                thresholds: config.fallbackThresholds,
+                ttlMs: config.fallbackTtlMs,
+                hardStaleMs: config.fallbackHardStaleMs,
               }),
               false,
             );
@@ -121,28 +152,45 @@ export default Plugin.define({
         const current = state();
         const now = nowTick();
         const view = indicatorView(current, now);
-        const tone =
+        const tone: "success" | "warning" | "danger" | undefined =
           view.tone === "block" ? "danger" : view.tone === "warn" ? "warning" : view.tone === "ok" ? "success" : undefined;
         const ageMs = current?.observedAtMs !== undefined ? now - current.observedAtMs : undefined;
+        const hardDead = ageMs !== undefined && current !== undefined && ageMs > current.hardStaleMs;
         const rows = (current?.windows ?? []).map((w) => {
           const dead =
+            hardDead ||
             (w.resetsAtMs !== undefined && w.resetsAtMs <= now) ||
             (w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs);
+          const bound = w.remainingBoundScaled !== undefined && !dead ? BigInt(w.remainingBoundScaled) : undefined;
+          const rowTone: "success" | "warning" | "danger" | undefined =
+            bound === undefined || current === undefined || current.source === "host-limits"
+              ? undefined
+              : bound <= percentFloorScaled(current.thresholds.blockRemainingPercent)
+                ? current.action === "observe"
+                  ? "warning"
+                  : "danger"
+                : bound <= percentFloorScaled(current.thresholds.warnRemainingPercent)
+                  ? "warning"
+                  : "success";
           return {
             id: w.key,
             label: w.key,
+            icon: "clock" as const,
+            ...(rowTone !== undefined ? { tone: rowTone } : {}),
             detail:
-              w.remainingBoundScaled !== undefined && !dead
-                ? `≤${formatBoundPercent(BigInt(w.remainingBoundScaled))}` +
+              bound !== undefined
+                ? `≤${formatBoundPercent(bound)}` +
                   (w.resetsAtMs !== undefined ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}` : "")
-                : dead
+                : dead && (w.state === "usable" || w.state === "fresh_no_reset")
                   ? "expired"
                   : w.state,
           };
         });
         // Label shows the two headline windows (5h rolling +
         // weekly) when present; tone still follows the tightest.
-        const headline = (current?.windows ?? [])
+        const headline = hardDead
+          ? ""
+          : (current?.windows ?? [])
           .filter(
             (w) =>
               (w.key === "rolling" || w.key === "weekly") &&
@@ -154,11 +202,15 @@ export default Plugin.define({
           .sort((a, b) => (a.key === "rolling" ? -1 : b.key === "rolling" ? 1 : 0))
           .map((w) => `${w.key === "rolling" ? "5h" : "weekly"} ≤${formatBoundPercent(BigInt(w.remainingBoundScaled!))}`)
           .join(" · ");
-        const suffix = view.kind === "partial" ? " · partial" : view.kind === "stale" ? " · stale" : "";
+        const suffix =
+          (view.kind === "partial" ? " · partial" : view.kind === "stale" ? " · stale" : "") +
+          (current?.source === "gate" && current?.action === "observe" ? " · observe" : "");
         const label = headline !== "" ? `${current?.source === "host-limits" ? "host " : ""}${headline}${suffix}` : view.textLabel;
         return {
           label,
           title: view.textLabel,
+          // Tone colours the icon; without one it is invisible.
+          icon: "clock" as const,
           ...(tone !== undefined ? { tone } : {}),
           ...(rows.length > 0 ? { rows } : {}),
         };

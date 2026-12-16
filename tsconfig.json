@@ -14,7 +14,14 @@
     "forceConsistentCasingInFileNames": true,
     "declaration": true,
     "sourceMap": true,
+    "jsx": "preserve",
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "packages/opencode-plugin/src/**/*.ts"]
+  "include": [
+    "src/**/*.ts",
+    "tests/**/*.ts",
+    "packages/opencode-plugin/src/**/*.ts",
+    "packages/opencode-plugin/src/**/*.tsx",
+    "packages/opencode-plugin/vite.gui.config.ts"
+  ]
 }

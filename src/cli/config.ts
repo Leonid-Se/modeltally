@@ -3,6 +3,10 @@
 // in this file (the Go API key resolves from env or the local
 // OpenCode credential store, never from config).
 import { existsSync, readFileSync } from "node:fs";
+import {
+  validatePrivacyPolicyConfig,
+  type PrivacyPolicyConfig,
+} from "../core/privacy.js";
 
 export interface ModeltallyConfig {
   readonly paths?: {
@@ -24,6 +28,8 @@ export interface ModeltallyConfig {
     readonly tailRecheck?: number;
   };
   readonly providerAliases?: Readonly<Record<string, string>>;
+  /** Privacy eligibility policy for recommend (per-group levels). */
+  readonly privacy?: PrivacyPolicyConfig;
 }
 
 /** Strips // and /* *\/ comments outside string literals. */
@@ -71,7 +77,13 @@ export function loadConfig(path: string | undefined): ModeltallyConfig {
     throw new Error(`config: file not found: ${path}`);
   }
   try {
-    return parseConfigText(readFileSync(path, "utf8"));
+    const parsed = parseConfigText(readFileSync(path, "utf8")) as ModeltallyConfig & { privacy?: unknown };
+    if (parsed.privacy !== undefined) {
+      const validated = validatePrivacyPolicyConfig(parsed.privacy);
+      if ("error" in validated) throw new Error(`config: ${validated.error}`);
+      parsed.privacy = validated;
+    }
+    return parsed;
   } catch (err) {
     throw new Error(
       `config: cannot parse ${path}: ${err instanceof Error ? err.message : String(err)}`,

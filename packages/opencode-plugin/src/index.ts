@@ -26,7 +26,11 @@ import {
   type GateMode,
   type GateSnapshotResult,
 } from "../../../src/core/quota-gate.js";
-import { computeRecommendations } from "../../../src/core/recommend.js";
+import {
+  computeEligibleRecommendations,
+  type DeniedRecommendGroup,
+} from "../../../src/core/privacy.js";
+import type { RecommendGroup } from "../../../src/core/recommend.js";
 import { assertSafeGoUsageUrl, DEFAULT_GO_USAGE_URL, fetchGoUsage, GoUsageError } from "../../../src/adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/adapters/usage/key.js";
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
@@ -34,10 +38,8 @@ import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
 import { indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
-import { validateOptions, type ResolvedConfig } from "./options.js";
-export { validateOptions } from "./options.js";
-
-export const SUPPORTED_HOST_VERSION = "2.5.1";
+import { validateOptions, SUPPORTED_HOST_VERSION, type ResolvedConfig } from "./options.js";
+export { validateOptions, SUPPORTED_HOST_VERSION } from "./options.js";
 const ENTRY_KEY = "modeltally-quota";
 const NEGATIVE_CACHE_MS = 60_000;
 const KEY_MEMO_MS = 60_000;
@@ -342,15 +344,35 @@ export default Plugin.define({
       try {
         const synthetic = (ctx.session as { synthetic?: unknown }).synthetic;
         if (typeof synthetic !== "function") return "unavailable";
-        const operation = Promise.resolve().then(() => (synthetic as (input: unknown) => Promise<unknown>).call(ctx.session, {
+        // Never even attempt the side-effect once the hook budget is
+        // exhausted (the entry wait may have consumed it): the call
+        // is retried on the next step instead of landing after the
+        // hook already timed out. The re-check inside the then()
+        // covers an abort between scheduling and the microtask run;
+        // check-and-call are synchronous, so no abort can slip
+        // between them. An abort after the call keeps the existing
+        // indeterminate-timeout semantics.
+        if (budget.signal.aborted) return "failed";
+        // `invoked` separates suppressed-before-call (retry next
+        // step) from called-but-unsettled (indeterminate timeout):
+        // when the deadline expires inside wait() before the
+        // microtask runs, the elapsed side wins the race and the
+        // suppressed call must not be reported as a timeout, or
+        // notifyOnce would mark a never-sent notice as sent.
+        let invoked = false;
+        const operation = Promise.resolve().then(() => {
+          if (budget.signal.aborted) throw new Error("hook budget exhausted before synthetic notice");
+          invoked = true;
+          return (synthetic as (input: unknown) => Promise<unknown>).call(ctx.session, {
           sessionID,
           text,
           description: "ModelTally quota notice",
           delivery: "queue",
           resume: false,
-        }));
+          });
+        });
         const admitted = await budget.wait(operation.then(() => "admitted" as const));
-        return admitted ?? "timeout";
+        return admitted ?? (invoked ? "timeout" : "failed");
       } catch {
         return "failed";
       }
@@ -377,9 +399,10 @@ export default Plugin.define({
     // Indicator publisher (tui-quota-indicator §5b/5c): one RPC
     // contract serves every UI part; the handler is cache-only
     // (the status tool's path) and never fetches. Registration is
-    // best-effort and happens even when inert/off (decision D2:
-    // publish an explicit off/inert state); failures never touch
-    // the gate.
+    // best-effort on supported hosts and happens even when
+    // off/invalid (decision D2: publish an explicit off/inert
+    // state); on an unsupported host nothing registers at all.
+    // Failures never touch the gate and surface in status.
     let rpcRegistration: { events: { emit: (...args: never[]) => Promise<void> } } | undefined;
     function publishIndicator(state: QuotaIndicatorState): void {
       try {
@@ -412,6 +435,43 @@ export default Plugin.define({
         publishedAtMs: nowMs,
       };
     }
+    // Shared cache-only quota path for the indicator RPC handler
+    // and the status tool: identity resolution (bounded by the
+    // caller's signal), cache load, snapshot, evaluation. Never
+    // fetches /usage. Resolution may spawn the credential worker
+    // exactly as the status tool always could; the signal bounds it.
+    async function quotaEvaluationFromCache(
+      nowMs: number,
+      signal?: AbortSignal,
+    ): Promise<{ evaluation: GateEvaluation; result: GateSnapshotResult | undefined }> {
+      const settings = config!;
+      const thresholds = {
+        warnRemainingPercent: settings.warnRemainingPercent,
+        blockRemainingPercent: settings.blockRemainingPercent,
+      };
+      try {
+        const { identity } = await resolveKey(nowMs, signal);
+        const entry = await cache.load(identity, nowMs, settings.ttlMs, NEGATIVE_CACHE_MS);
+        const result = snapshotFromCacheEntry(entry, identity, nowMs, settings.hardStaleMs, settings.ttlMs);
+        const evaluation = evaluateUsageGate({
+          ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          nowMs,
+          thresholds,
+          policy: GO_QUOTA_POLICY,
+          ttlMs: settings.ttlMs,
+          ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
+        });
+        return { evaluation, result };
+      } catch {
+        return {
+          evaluation: evaluateUsageGate({ nowMs, thresholds, policy: GO_QUOTA_POLICY, ttlMs: settings.ttlMs }),
+          result: undefined,
+        };
+      }
+    }
+    // Last indicator-triggered recovery fetch (rate limit only ever
+    // gates recovery attempts, never the cache path itself).
+    let lastIndicatorRecoveryMs = 0;
     async function buildIndicatorFromCache(nowMs: number): Promise<QuotaIndicatorState> {
       const thresholds = config !== undefined
         ? { warnRemainingPercent: config.warnRemainingPercent, blockRemainingPercent: config.blockRemainingPercent }
@@ -431,17 +491,52 @@ export default Plugin.define({
         return unavailableIndicator("registration_failed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }
       try {
-        const { identity } = await resolveKey(nowMs);
-        const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);
-        const result = snapshotFromCacheEntry(entry, identity, nowMs, config.hardStaleMs, config.ttlMs);
-        const evaluation = evaluateUsageGate({
-          ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          nowMs,
-          thresholds,
-          policy: GO_QUOTA_POLICY,
-          ttlMs: config.ttlMs,
-          ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
-        });
+        const { evaluation, result } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
+        if (result?.snapshot === undefined) {
+          // No usable cached snapshot (missing or hard-stale): an
+          // idle window would otherwise show "quota ?" until the
+          // next Go model call. Run one bounded recovery fetch via
+          // the shared single-flight gate path (rate-limited so a
+          // down provider is not hammered by GUI polls), publish
+          // it, and answer from it. No journal record: this is not
+          // a gate decision for a real call.
+          const recoveryNow = Date.now();
+          if (recoveryNow - lastIndicatorRecoveryMs >= 60_000) {
+            lastIndicatorRecoveryMs = recoveryNow;
+            const budget = hookDeadline(config.hookBudgetMs);
+            try {
+              const recovered = await getSnapshotOnce(recoveryNow, budget, config);
+              if (recovered.snapshot !== undefined) {
+                const recoveredEvaluation = evaluateUsageGate({
+                  snapshot: recovered.snapshot,
+                  nowMs: recoveryNow,
+                  thresholds,
+                  policy: GO_QUOTA_POLICY,
+                  ttlMs: config.ttlMs,
+                  ...(recovered.staleAgeMs !== undefined ? { staleAgeMs: recovered.staleAgeMs } : {}),
+                });
+                publishIndicator(indicatorFromEvaluation(recoveredEvaluation, {
+                  mode: config.mode,
+                  thresholds,
+                  ttlMs: config.ttlMs,
+                  hardStaleMs: config.hardStaleMs,
+                  publishedAtMs: Date.now(),
+                }));
+                return indicatorFromEvaluation(recoveredEvaluation, {
+                  mode: config.mode,
+                  thresholds,
+                  ttlMs: config.ttlMs,
+                  hardStaleMs: config.hardStaleMs,
+                  publishedAtMs: Date.now(),
+                });
+              }
+            } catch {
+              // Fall through to the cache-only evaluation below.
+            } finally {
+              budget.close();
+            }
+          }
+        }
         return indicatorFromEvaluation(evaluation, {
           mode: config.mode,
           thresholds,
@@ -453,17 +548,31 @@ export default Plugin.define({
         return unavailableIndicator(undefined, config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }
     }
-    try {
-      const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
-      if (typeof rpc?.register === "function") {
-        rpcRegistration = await (rpc.register as (definition: unknown, handlers: unknown) => Promise<typeof rpcRegistration>)(
-          QuotaIndicatorRpc,
-          { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
-        );
-        if (rpcRegistration !== undefined) registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+    // Policy split (audit N2): on an unsupported host the plugin
+    // is inert and registers nothing (plugin-enforce inert
+    // policy); on a supported host, off/invalid configurations
+    // still publish their explicit off/inert payloads (D2).
+    let rpcRegistrationError: { kind: string } | undefined;
+    if (hostVersion === SUPPORTED_HOST_VERSION) {
+      try {
+        const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
+        if (typeof rpc?.register !== "function") {
+          rpcRegistrationError = { kind: "unavailable" };
+        } else {
+          rpcRegistration = await (rpc.register as (definition: unknown, handlers: unknown) => Promise<typeof rpcRegistration>)(
+            QuotaIndicatorRpc,
+            { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
+          );
+          if (rpcRegistration == null) {
+            rpcRegistrationError = { kind: "unresolved" };
+          } else {
+            registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+          }
+        }
+      } catch (err) {
+        rpcRegistrationError = { kind: err instanceof Error ? err.name : "Error" };
+        console.error(`[modeltally] indicator rpc registration failed: ${rpcRegistrationError.kind}`);
       }
-    } catch (err) {
-      console.error(`[modeltally] indicator rpc registration failed: ${err instanceof Error ? err.name : "Error"}`);
     }
 
     let registrationError: { hook: "context" | "cleanup"; kind: string } | undefined;
@@ -564,22 +673,31 @@ export default Plugin.define({
         if (!existsSync(sidecarPath)) return { sidecarUnavailable: true };
         const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
         try {
-          const outcomes = opened.database.transaction((tx) => opened.store.listOutcomes(tx, 100_001));
-          const r = computeRecommendations(outcomes, Date.now());
+          const { outcomes, snapshots } = opened.database.transaction((tx) => ({
+            outcomes: opened.store.listOutcomes(tx, 100_001),
+            snapshots: opened.store.listLatestSnapshots(tx),
+          }));
+          const r = computeEligibleRecommendations(outcomes, Date.now(), {
+            snapshots,
+            ...(config?.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
+          });
+          const serialize = (g: RecommendGroup | DeniedRecommendGroup) => ({
+            ...g,
+            successRatePercentScaled: g.successRatePercentScaled.toString(),
+          });
           return {
             // successRatePercentScaled is bigint in core: stringify
             // for JSON here (the CLI print helper handles its own).
-            groups: r.groups.map((g) => ({
-              ...g,
-              successRatePercentScaled: g.successRatePercentScaled.toString(),
-            })),
+            groups: r.groups.map(serialize),
+            deniedGroups: r.deniedGroups.map(serialize),
             untaggedFailures: r.untaggedFailures,
             outcomesTruncated: outcomes.length > 100_000,
           };
         } finally {
           opened.database.close();
         }
-      } catch {
+      } catch (err) {
+        console.error(`[modeltally] recommend status failed: ${err instanceof Error ? err.name : "Error"}`);
         return { sidecarUnavailable: true };
       }
     }
@@ -595,6 +713,7 @@ export default Plugin.define({
           config !== undefined && config.mode !== "off",
         ...(inertReason !== undefined ? { inertReason } : {}),
         ...(registrationError !== undefined ? { registrationError } : {}),
+        ...(rpcRegistrationError !== undefined ? { rpcRegistrationError } : {}),
         ...(config !== undefined
           ? {
               thresholds: {
@@ -614,25 +733,7 @@ export default Plugin.define({
       // Status is cache-only: it never fetches and writes nothing
       // (no cache saves, no journal appends) — quota_unknown when
       // no usable cached snapshot exists.
-      let result: GateSnapshotResult | undefined;
-      try {
-        const { identity } = await resolveKey(nowMs);
-        const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);
-        result = snapshotFromCacheEntry(entry, identity, nowMs, config.hardStaleMs, config.ttlMs);
-      } catch {
-        result = undefined;
-      }
-      const evaluation = evaluateUsageGate({
-        ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-        nowMs,
-        thresholds: {
-          warnRemainingPercent: config.warnRemainingPercent,
-          blockRemainingPercent: config.blockRemainingPercent,
-        },
-        policy: GO_QUOTA_POLICY,
-        ttlMs: config.ttlMs,
-        ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
-      });
+      const { evaluation, result } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
       const action = gateActionFor(config.mode, evaluation);
       const lastObserve = config.mode === "observe" ? records.filter((r) => r.mode === "observe").at(-1) : undefined;
       return {

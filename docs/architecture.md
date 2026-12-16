@@ -21,14 +21,13 @@ src/
 packages/
   opencode-plugin/   OpenCode server plugin for the Go quota gate
 tests/
-  unit/         domain rules, no filesystem or network in the domain
+  unit/         domain rules (pure domain code; fixture-backed tests
+                may read through adapters)
   integration/  generated SQLite databases (WAL, live writer, paths)
-  golden/       per-provider token vectors + pinned catalogs -> prices
   fixtures/     code-generated schemas; truncated catalog JSON only
   helpers/
 docs/
   architecture.md  this file
-  adr/             short decision records
   research/        cleaned audits with sources and dates
 config/modeltally.example.jsonc
 scripts/*.mjs      Node scripts only, no bash
@@ -41,7 +40,7 @@ standard user data directory — `~/.local/share/modeltally/` on
 every OS, or `$XDG_DATA_HOME/modeltally/` when set, overridable
 with `MODELTALLY_DATA_DIR` / `MODELTALLY_DB` / `--sidecar` / config.
 A repo-local `./.data/modeltally.db` is used only when explicitly
-pointed at. Only truncated catalog fixtures for golden tests are
+pointed at. Only truncated catalog fixtures are
 committed.
 
 ## Runtime pipeline
@@ -73,7 +72,8 @@ committed.
    model, the price is unknown (older same-source snapshots are not
    consulted).
    Cost rows are immutable and keyed by fact revision, norm
-   version, algorithm version, snapshot and plan version.
+   version, algorithm version, snapshot and pricing basis
+   (`plan_version_id` is provenance only, not part of cost identity).
    Anything before the first snapshot, or with unknown token
    semantics, is "price unknown", never zero. A message with some
    priceable and some unpriceable token kinds (e.g. TTL-banded
@@ -121,8 +121,11 @@ committed.
 Exports are versioned envelopes (schema version, device id,
 cursor, timestamp, checksum) with idempotent import and
 de-duplication on merge; long-lived entities carry global ULIDs,
-rowid stays an internal key. A dry-run mode previews ingest and
-pricing changes without writing.
+rowid stays an internal key. Dry-run mode previews ingest and
+signals changes without writing (`sync --dry-run` previews only
+its ingest step: it skips catalog fetch, pricing and signals,
+then proceeds to reconciliation). `price` itself has no dry-run
+protection and may write — never treat it as a preview.
 
 ### Entitlement eras: free period vs paid subscription
 
@@ -276,13 +279,70 @@ for `peak_multiplier` (separate decision, with partial pricing).
   per-class deny policy; it does not re-fetch or reinterpret the
   catalog facts, and it treats a missing attribute as
   unknown/denied, never as permission (retention is the boolean ZDR
-  flag; "region" is the boolean limited-region flag). An untagged
+  flag today; "region" is the boolean limited-region flag). An untagged
   group has no task class to evaluate against: it must not advise
-  unless an explicit default privacy policy provides the applicable
-  rules (missing attributes remain unknown/denied). The untagged
+  unless an explicit owner privacy setting (a per-group level or
+  the default) provides the applicable rules (missing attributes
+  remain unknown/denied). The untagged
   aggregate remains diagnostic and is not an advise result. The
   local database may hold session titles and paths; exports and
   fixtures are sanitized.
+- Host restrictions come first; ModelTally never duplicates them.
+  OpenCode already restricts which models a recommendation may
+  even consider, at several levels (owner decision, 2026-12-16):
+  workspace Privacy settings in the Console (owner/admin toggles
+  for training endpoints — paid and free separately — and for
+  regions incl. Global/China placement; defaults block
+  training-on-data paid endpoints and limit regions to Europe &
+  US), per-user app settings (per-model enable/disable plus the
+  same training/region toggles), `OPENCODE_DISABLE_FREE_MODELS`
+  and the enterprise free-tier policy (paid-only catalogs),
+  `provider.use` policies (whole providers denied; managed/
+  Console policy outranks project config), and per-model
+  `disabled: true`. ModelTally eligibility applies only within
+  the host-allowed set: sources are the OpenCode docs — Go
+  restricted models and Go privacy tables
+  (https://opencode.ai/docs/console/go/), Models incl. free
+  models and availability rules (https://opencode.ai/docs/models/),
+  Policies (https://opencode.ai/docs/policies/), Enterprise
+  free-model blocking (https://opencode.ai/docs/enterprise/), and
+  config locations/precedence (https://opencode.ai/docs/config/).
+- Privacy groups (owner decision, 2026-12-16) classify each model
+  by two axes — retention and training use — with our own short
+  labels (not industry terms; ZDR alone covers retention only):
+  `ZDR+` (retained 0 days, does not train), `ZDR<n>` (retained
+  n days, does not train; needs a retention-days attribute the
+  catalogs do not carry yet — today only the boolean exists, so
+  `ZDR<n>`/`ZDR30` config keys are accepted and reserved but
+  currently inert),
+  `ZDR-` (retained, does not train, period unknown), `TRN`
+  (trains on request data; retention as the provider states,
+  e.g. "Not ZDR" contributor tiers), `UNK` (attributes unknown;
+  the model.dev/Zen majority today). Region placement stays a
+  separate attribute already gated upstream by the host. The
+  owner configures, per group, whether models may be advised,
+  only shown, or denied — scoped global default → project/
+  workspace → session (session scope deferred in v1: the CLI
+  reads its config-file layer, the plugin its host-resolved
+  options layer; neither re-implements host config discovery),
+  with task class as an additional dimension once a classifier
+  exists; unset settings fall back to the policy of the most
+  numerous explicitly configured group (the host restrictions above
+  remain the hard backstop a conservative user sets there, not
+  here). Built-in levels when nothing is configured: `ZDR+`
+  advise, `ZDR<n>`/`ZDR-` shadow, `TRN`/`UNK` deny; inference
+  from the most numerous explicitly configured group may only
+  tighten past these (so `UNK` stays denied unless set
+  explicitly). Denied groups are returned separately from the
+  ranked groups, with their ranking status preserved. Today
+  advise ranks only models from the owner's own
+  used history; recommending never-used models is a separate
+  candidate mechanism (catalog/price/prior inputs), designed
+  later — the two must not be conflated. Price is orthogonal to
+  grouping: a model's zero-price state is a dated snapshot fact
+  (free under its provider subscription at snapshot time; a model
+  free today may be paid tomorrow), always evaluated as of the
+  snapshot/fact date, never as current-state truth.
 
 ## Platforms, tests, release
 
@@ -293,8 +353,9 @@ for `peak_multiplier` (separate decision, with partial pricing).
   (`.github/workflows/schema-nightly.yml`) diffs the latest
   OpenCode database schema against the pinned snapshot. The plugin
   pins the supported host version and reports version drift as inert.
-- Domain unit/golden tests touch no filesystem or network
-  (enforced by an import lint rule); integration tests build
+- Domain code is pure (no filesystem or network; an import lint
+  rule restricts `src/domain` imports); unit tests may still read
+  fixture files through adapters. Integration tests build
   temporary databases in code, including WAL, a live writer,
   paths with spaces or non-ASCII names, repeated ingest
   idempotence and clock-skew fixtures.

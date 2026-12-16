@@ -7,8 +7,16 @@
 // module imports no Plugin API so UI bundles can share it.
 
 import type { GateMode } from "../../../src/core/quota-gate.js";
+import {
+  validatePrivacyPolicyConfig,
+  type PrivacyPolicyConfig,
+} from "../../../src/core/privacy.js";
 
-export type IndicatorStyle = "digits" | "ring" | "digits+ring" | "off";
+/** Single source for the pinned host version across all parts. */
+export const SUPPORTED_HOST_VERSION = "2.5.1";
+
+/** Ring styles are rejected until a ring renderer exists (D4: digits in v1). */
+export type IndicatorStyle = "digits" | "off";
 
 export interface ResolvedConfig {
   readonly mode: GateMode;
@@ -23,6 +31,8 @@ export interface ResolvedConfig {
   readonly indicatorStyle: IndicatorStyle;
   readonly indicatorPollSeconds: number;
   readonly indicatorHostFallback: boolean;
+  /** Privacy eligibility policy for recommend status (per-group levels). */
+  readonly privacy?: PrivacyPolicyConfig;
 }
 
 const KNOWN_OPTIONS = new Set([
@@ -38,6 +48,7 @@ const KNOWN_OPTIONS = new Set([
   "indicatorStyle",
   "indicatorPollSeconds",
   "indicatorHostFallback",
+  "privacy",
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -107,14 +118,20 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
     return { error: dbPath };
   }
   const styleRaw = raw["indicatorStyle"] === undefined ? "digits" : raw["indicatorStyle"];
-  if (styleRaw !== "digits" && styleRaw !== "ring" && styleRaw !== "digits+ring" && styleRaw !== "off") {
-    return { error: "indicatorStyle must be digits|ring|digits+ring|off" };
+  if (styleRaw !== "digits" && styleRaw !== "off") {
+    return { error: "indicatorStyle must be digits|off" };
   }
   const poll = optInt(raw, "indicatorPollSeconds", 30, 10, 600);
   if (typeof poll === "string") return { error: poll };
   const hostFallbackRaw = raw["indicatorHostFallback"] === undefined ? false : raw["indicatorHostFallback"];
   if (typeof hostFallbackRaw !== "boolean") {
     return { error: "indicatorHostFallback must be a boolean" };
+  }
+  let privacy: PrivacyPolicyConfig | undefined;
+  if (raw["privacy"] !== undefined) {
+    const validatedPrivacy = validatePrivacyPolicyConfig(raw["privacy"]);
+    if ("error" in validatedPrivacy) return { error: validatedPrivacy.error };
+    privacy = validatedPrivacy;
   }
   return {
     mode: modeRaw,
@@ -129,5 +146,6 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
     indicatorStyle: styleRaw,
     indicatorPollSeconds: poll,
     indicatorHostFallback: hostFallbackRaw,
+    ...(privacy !== undefined ? { privacy } : {}),
   };
 }

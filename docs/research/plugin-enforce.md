@@ -1,6 +1,6 @@
 # Plugin / enforce — spike + design (session 4)
 
-Status: implementation in [draft PR #2](https://github.com/denII-sudo/modeltally/pull/2); the §4.4 activation stop-point remains open.
+Status: implemented and merged (PR #2/#4 fix rounds, synthetic notice PR #5); the §4.4 activation stop-point remains open.
 Written against HEAD `c65b9c7`. Spike ran 2026-12-15 in a throwaway
 worktree under `Temp/opencode/`; no spike code lands in `main`.
 Fresh-reviewer gate (Terra, §10): **NEEDS FIXES** — all nine
@@ -101,7 +101,7 @@ Constraints carried in from the existing code:
   points). There is no per-model provider split.
 - Locally computed shares (`listPricedFacts` over ~30k facts) are
   estimates with device-coverage caveats; running them per model
-  call is the wrong cost/accuracy trade for a gate (§6.2).
+  call is the wrong cost/accuracy trade for a gate (§6.1).
 - The CLI bootstrap opens the sidecar with `create: true` and
   `ensureDevice` may write (§6.3). A plugin must never reuse it:
   read-only opens only, and in v1 the gate path opens nothing.
@@ -722,9 +722,10 @@ task-class defect (deep audit D5). Automatic outcomes carry
 `taskClass: null`, so a `--task-class` filter currently drops
 automatic failures entirely, and "can block advise" holds only
 for the unlabelled group. The extracted core function must
-therefore (a) keep untagged automatic failures visible as a
+therefore (a) keep untagged automatic outcomes visible as a
 separate per-(provider, model, variant) aggregate across classes
-(`untaggedFailures`), never silently filtered away, and (b) the
+(failures, successes and total counted; `untaggedFailures`),
+never silently filtered away, and (b) the
 CLI/status tool link them to groups by exact `providerId`, `modelId`
 and `variant` in each group's optional `untaggedFailures` field.
 This is evidence, not a change to the group's `advise` calculation.

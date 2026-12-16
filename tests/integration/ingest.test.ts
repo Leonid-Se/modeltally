@@ -27,6 +27,9 @@ import {
   insertRawMessage,
   insertSession,
 } from "../helpers/sourceDb.js";
+import { seedPrivacySnapshot } from "../helpers/privacySnapshot.js";
+import { privacyAttributesFor } from "../../src/core/privacy.js";
+import { resolveCatalogModel } from "../../src/core/catalog.js";
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
@@ -1401,6 +1404,14 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     run(["outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3", "--task-class", "coding", "--verdict", "success"]);
     run(["outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3", "--task-class", "coding", "--verdict", "success"]);
     run(["outcome", "mark", "--provider", "opencode", "--model", "zen-test-sonnet", "--task-class", "coding", "--verdict", "failure"]);
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{ providerId: "opencode-go", modelId: "glm-5.3", privacy: { training: false, zdr: true } }],
+    });
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "zen",
+      models: [{ providerId: "opencode", modelId: "zen-test-sonnet", privacy: { training: false, zdr: false } }],
+    });
     const listed = run(["journal", "list"]) as { events: unknown[] };
     assert.equal(listed.events.length, 1);
     const rec = run(["recommend", "--task-class", "coding"]) as {
@@ -1439,6 +1450,316 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(glm3?.successes, 2);
     assert.equal(glm3?.failures, 1);
     assert.equal(glm3?.status, "advise");
+  });
+
+  test("recommend applies privacy policy from config: TRN/UNK denied by default, configurable", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "privacy-sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args, "--sidecar", sidecarPath], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    for (const model of ["trainy", "mystery"]) {
+      for (let i = 0; i < 2; i++) {
+        run(["outcome", "mark", "--provider", "opencode-go", "--model", model, "--task-class", "coding", "--verdict", "success"]);
+      }
+    }
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{ providerId: "opencode-go", modelId: "trainy", privacy: { training: true, zdr: false } }],
+    });
+    type Rec = {
+      groups: Array<{ modelId: string; status: string; privacy?: { group?: string; reason?: string } }>;
+      deniedGroups: Array<{ modelId: string; status: string; privacy?: { group?: string; rankingStatus?: string } }>;
+    };
+    const byDefault = run(["recommend", "--task-class", "coding"]) as unknown as Rec;
+    assert.equal(byDefault.groups.length, 0);
+    assert.equal(byDefault.deniedGroups.length, 2);
+    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "trainy")?.privacy?.group, "TRN");
+    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "mystery")?.privacy?.group, "UNK");
+    const configPath = join(root, "modeltally.jsonc");
+    writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "shadow", UNK: "advise" } } }));
+    const configured = run(["recommend", "--task-class", "coding", "--config", configPath]) as unknown as Rec;
+    assert.equal(configured.deniedGroups.length, 0);
+    const trainy = configured.groups.find((g) => g.modelId === "trainy");
+    assert.equal(trainy?.status, "shadow");
+    assert.equal(trainy?.privacy?.reason, "policy_shadow");
+    assert.equal(configured.groups.find((g) => g.modelId === "mystery")?.status, "advise");
+    writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "allow" } } }));
+    assert.throws(
+      () => run(["recommend", "--task-class", "coding", "--config", configPath]),
+      /privacy\.groups\.TRN must be advise\|shadow\|deny/,
+    );
+  });
+
+  test("persisted model alias resolves privacy after a storage round-trip", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{
+        providerId: "opencode-go", modelId: "canonical", aliases: ["alias"],
+        privacy: { training: false, zdr: true },
+      }],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "alias").group, "ZDR+");
+      const latest = opened.database.transaction((tx) => opened.store.listLatestSnapshots(tx));
+      assert.equal(latest.length, 1);
+      assert.equal(privacyAttributesFor(latest, "opencode-go", "alias").group, "ZDR+");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("ambiguous persisted alias stays UNK after storage round-trip (Terra re-check)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-amb-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "a", aliases: ["shared"], privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "b", aliases: ["shared"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      const c = privacyAttributesFor(snaps, "opencode-go", "shared");
+      assert.equal(c.group, "UNK");
+      assert.equal(c.classificationReason, "alias_ambiguous");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("canonicalId-only entry keeps its extra aliases after storage round-trip (Terra re-check)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-canonical-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{
+        providerId: "opencode-go", modelId: "variant", canonicalId: "canonical", aliases: ["alias2"],
+        privacy: { training: false, zdr: true },
+      }],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "alias2").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      // Pricing resolution must keep returning the variant entry,
+      // not an invented empty canonical entry.
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical")?.modelId, "variant");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("modelId/alias collision survives storage round-trip (Terra re-check 3)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-collision-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "a", canonicalId: "canonical", aliases: ["alias2"], privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "z", aliases: ["a"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "a").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "alias2").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "z").group, "TRN");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical")?.modelId, "a");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "alias2")?.modelId, "a");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("alias of a canonicalId entry never migrates to the separate canonical entry (Terra re-check 4)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-owner-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "payload", canonicalId: "canonical", aliases: ["extra"], privacy: { training: true, zdr: false } },
+        { providerId: "opencode-go", modelId: "canonical", privacy: { training: false, zdr: true } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "extra").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "payload").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "extra")?.modelId, "payload");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical")?.modelId, "canonical");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("mixed canonical targets keep owner-stamped canonicalId after round-trip (Terra re-check 4)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-mixed-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "a", canonicalId: "b", privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "b", privacy: { training: true, zdr: false } },
+        { providerId: "opencode-go", modelId: "z", canonicalId: "c", aliases: ["a"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "a").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "b").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "c").group, "TRN");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "c")?.modelId, "z");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "a")?.modelId, "a");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("pre-owner-stamp model_alias rows are dropped on import, never guessed (Terra re-check 5)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "payload", canonicalId: "canonical", aliases: ["extra"], privacy: { training: true, zdr: false } },
+        { providerId: "opencode-go", modelId: "canonical", privacy: { training: false, zdr: true } },
+      ],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    for (const row of payload["model_alias"] ?? []) delete row["owner_model_id"];
+    const targetPath = join(root, "alias-target.db");
+    const target = openSidecar(targetPath, { create: true });
+    try {
+      target.database.transaction((tx) => target.store.importTables(tx, payload));
+      const snaps = target.database.transaction((tx) => target.store.listSnapshots(tx));
+      // Dropped, not guessed: extra must NOT resolve to the ZDR+
+      // canonical entry; payload/canonical exact ids still work.
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "extra").group, "UNK");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "payload").group, "TRN");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+    } finally {
+      target.database.close();
+    }
+  });
+
+  test("conflicting model_alias rows on import are an explicit error (Terra re-check 5)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-conflict-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      models: [
+        { providerId: "opencode-go", modelId: "payload", canonicalId: "canonical", aliases: ["extra"], privacy: { training: true, zdr: false } },
+      ],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    const rows = payload["model_alias"] ?? [];
+    const first = rows[0]!;
+    rows.push({ ...first, canonical_model_id: "evil" });
+    const target = openSidecar(join(root, "alias-conflict-target.db"), { create: true });
+    try {
+      assert.throws(
+        () => target.database.transaction((tx) => target.store.importTables(tx, payload)),
+        /conflicting model_alias rows/,
+      );
+    } finally {
+      target.database.close();
+    }
+  });
+
+  test("export with changed canonical across snapshots imports cleanly (Terra re-check 6)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-history-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      fetchedAtMs: Date.now() - 100_000,
+      models: [{ providerId: "opencode-go", modelId: "payload", canonicalId: "first", privacy: { training: false, zdr: true } }],
+    });
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      fetchedAtMs: Date.now() - 1_000,
+      models: [{ providerId: "opencode-go", modelId: "payload", canonicalId: "second", privacy: { training: false, zdr: false } }],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    const target = openSidecar(join(root, "alias-history-target.db"), { create: true });
+    try {
+      target.database.transaction((tx) => target.store.importTables(tx, payload));
+      const snaps = target.database.transaction((tx) => target.store.listSnapshots(tx));
+      assert.equal(snaps.length, 2);
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "second").group, "ZDR-");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "payload").group, "ZDR-");
+    } finally {
+      target.database.close();
+    }
+  });
+
+  test("conflicting aliases via remapped duplicate snapshot ids are rejected (Terra re-check 7)", () => {
+    const root = tmpRoot();
+    const sourcePath = join(root, "alias-remap-source.db");
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      fetchedAtMs: Date.now() - 100_000,
+      models: [{ providerId: "opencode-go", modelId: "payload", canonicalId: "first", privacy: { training: false, zdr: true } }],
+    });
+    seedPrivacySnapshot(sourcePath, {
+      sourceKind: "go",
+      fetchedAtMs: Date.now() - 1_000,
+      models: [{ providerId: "opencode-go", modelId: "payload", canonicalId: "second", privacy: { training: false, zdr: false } }],
+    });
+    const source = openSidecar(sourcePath, { create: false, readOnly: true });
+    const payload = source.database.transaction((tx) => source.store.exportTables(tx)) as Record<string, Array<Record<string, unknown>>>;
+    source.database.close();
+    const snaps = payload["price_snapshot"] ?? [];
+    assert.equal(snaps.length, 2);
+    snaps[1]!["content_hash"] = snaps[0]!["content_hash"];
+    const target = openSidecar(join(root, "alias-remap-target.db"), { create: true });
+    try {
+      assert.throws(
+        () => target.database.transaction((tx) => target.store.importTables(tx, payload)),
+        /conflicting model_alias rows/,
+      );
+    } finally {
+      target.database.close();
+    }
+  });
+
+  test("CLI recommend on a missing sidecar fails without creating it", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "missing-sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [cliPath, "recommend", "--sidecar", sidecarPath], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      /recommend: sidecar does not exist/,
+    );
+    assert.equal(existsSync(sidecarPath), false);
   });
 
   // --- Luna/Beam audit regressions (delta 0658f11..963fa0e) ---
@@ -1521,6 +1842,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         "--verdict", "success", "--message-id", msg, "--sidecar", sidecarPath,
       ]);
     }
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "modelsdev",
+      models: [{ providerId: "p", modelId: "m", privacy: { training: false, zdr: false } }],
+    });
     const db = new DatabaseSync(sidecarPath);
     db.prepare("UPDATE model_outcome SET recorded_at = ?").run(Date.now() - 1100 * 86400_000);
     db.close();
@@ -1738,6 +2063,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     assert.equal(hashes.length, 2);
     assert.ok(hashes.every((h) => h.text_hash !== bare));
     assert.ok(hashes.every((h) => /^[0-9a-f]{64}$/.test(h.text_hash)));
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{ providerId: "opencode-go", modelId: "glm-5.3", privacy: { training: false, zdr: true } }],
+    });
     // Manual success on a2 supersedes its automatic tool-error failure.
     run([
       "outcome", "mark", "--provider", "opencode-go", "--model", "glm-5.3",
@@ -1926,6 +2255,42 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     };
     assert.match(report.warning ?? "", /no priced facts contribute share/);
     assert.deepEqual(report.residual, []);
+  });
+
+  test("report tier comes from the Go provider's plan, never another provider's later plan", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const run = (args: string[]) =>
+      JSON.parse(
+        execFileSync(process.execPath, [cliPath, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      ) as Record<string, unknown>;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const now = Date.now();
+    // Another provider's plan is effective MORE recently than the Go
+    // plan; report must still resolve the Go tier (its denominators
+    // and reconcile scope are Go), not the other provider's.
+    run([
+      "plan", "set", "--provider", "some-other-provider", "--tier", "other-tier",
+      "--anchor", iso(now - 2000), "--effective-from", iso(now - 2000),
+      "--sidecar", sidecarPath,
+    ]);
+    // --db points nowhere: no credential-store key, no live fetch.
+    const absentSource = join(root, "absent-opencode.db");
+    const beforeGo = run(["report", "--db", absentSource, "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
+    assert.equal(beforeGo.tier, "go");
+    assert.equal(beforeGo.tierAssumed, true);
+    run([
+      "plan", "set", "--provider", "opencode-go", "--tier", "go-plus",
+      "--anchor", iso(now - 10_000), "--effective-from", iso(now - 10_000),
+      "--sidecar", sidecarPath,
+    ]);
+    const afterGo = run(["report", "--db", absentSource, "--sidecar", sidecarPath]) as { tier?: string; tierAssumed?: boolean };
+    assert.equal(afterGo.tier, "go-plus");
+    assert.equal(afterGo.tierAssumed, undefined);
   });
 
   test("plan set rejects a nonzero price for free_period via CLI", () => {

@@ -117,8 +117,9 @@ CREATE TABLE IF NOT EXISTS price_rate (
 );
 CREATE TABLE IF NOT EXISTS model_alias (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
-  provider_id TEXT NOT NULL, alias TEXT NOT NULL, canonical_model_id TEXT NOT NULL,
-  PRIMARY KEY (snapshot_id, provider_id, alias)
+  provider_id TEXT NOT NULL, owner_model_id TEXT NOT NULL, alias TEXT NOT NULL,
+  canonical_model_id TEXT NOT NULL,
+  PRIMARY KEY (snapshot_id, provider_id, owner_model_id, alias)
 );
 CREATE TABLE IF NOT EXISTS go_monthly_usage (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
@@ -813,15 +814,15 @@ export class SqliteSidecar implements SidecarStorePort {
       }
       if (model.canonicalId !== undefined) {
         tx.execute(
-          "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, alias, canonical_model_id) VALUES (?, ?, ?, ?)",
-          [snapshot.id, model.providerId, model.modelId, model.canonicalId],
+          "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, owner_model_id, alias, canonical_model_id) VALUES (?, ?, ?, ?, ?)",
+          [snapshot.id, model.providerId, model.modelId, model.modelId, model.canonicalId],
         );
       }
       for (const alias of model.aliases) {
         if (alias !== model.modelId) {
           tx.execute(
-            "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, alias, canonical_model_id) VALUES (?, ?, ?, ?)",
-            [snapshot.id, model.providerId, alias, model.canonicalId ?? model.modelId],
+            "INSERT OR IGNORE INTO model_alias(snapshot_id, provider_id, owner_model_id, alias, canonical_model_id) VALUES (?, ?, ?, ?, ?)",
+            [snapshot.id, model.providerId, model.modelId, alias, model.canonicalId ?? model.modelId],
           );
         }
       }
@@ -868,6 +869,34 @@ export class SqliteSidecar implements SidecarStorePort {
       tx,
       "SELECT id, source_kind, source_url, fetched_at, last_seen_at, content_hash FROM price_snapshot ORDER BY fetched_at ASC",
     );
+    return this.hydrateSnapshots(tx, snaps);
+  }
+
+  listLatestSnapshots(tx: StorageTransaction): CatalogSnapshot[] {
+    const picked = this.all(
+      tx,
+      `SELECT id FROM (
+         SELECT id, ROW_NUMBER() OVER (
+           PARTITION BY source_kind
+           ORDER BY COALESCE(last_seen_at, fetched_at) DESC, fetched_at DESC, id DESC
+         ) AS rn FROM price_snapshot
+       ) WHERE rn = 1`,
+    );
+    if (picked.length === 0) return [];
+    const ids = picked.map((r) => String(r["id"]));
+    const snaps = this.all(
+      tx,
+      `SELECT id, source_kind, source_url, fetched_at, last_seen_at, content_hash
+       FROM price_snapshot WHERE id IN (${ids.map(() => "?").join(", ")}) ORDER BY fetched_at ASC`,
+      ids,
+    );
+    return this.hydrateSnapshots(tx, snaps);
+  }
+
+  private hydrateSnapshots(
+    tx: StorageTransaction,
+    snaps: ReadonlyArray<Record<string, SqlValue>>,
+  ): CatalogSnapshot[] {
     const out: CatalogSnapshot[] = [];
     for (const snap of snaps) {
       const snapshotId = String(snap["id"]) as EntityId;
@@ -876,18 +905,17 @@ export class SqliteSidecar implements SidecarStorePort {
       const usageRows = this.all(tx, "SELECT * FROM go_monthly_usage WHERE snapshot_id = ?", [snapshotId]);
       const multRows = this.all(tx, "SELECT * FROM peak_multiplier WHERE snapshot_id = ?", [snapshotId]);
       const privRows = this.all(tx, "SELECT * FROM model_privacy WHERE snapshot_id = ?", [snapshotId]);
-      const aliasMap = new Map<string, string>();
-      for (const a of aliasRows) aliasMap.set(`${a["provider_id"]}\u0000${a["alias"]}`, String(a["canonical_model_id"]));
       const key = (p: unknown, m: unknown) => `${p}\u0000${m}`;
       const modelMap = new Map<string, CatalogModel>();
       const ensure = (providerId: string, modelId: string): CatalogModel => {
         const k = key(providerId, modelId);
         let existing = modelMap.get(k);
         if (existing === undefined) {
-          const canonicalId = aliasMap.get(k);
+          // canonicalId is assigned after all rows are built (see
+          // below): a single alias->target map would overwrite it
+          // when one model's id is also another model's alias.
           existing = {
             providerId, modelId,
-            ...(canonicalId !== undefined && canonicalId !== modelId ? { canonicalId } : {}),
             aliases: [],
             rates: [],
             timeMultipliers: [],
@@ -959,6 +987,34 @@ export class SqliteSidecar implements SidecarStorePort {
           },
         });
       }
+      // Alias rows are owner-stamped: (owner, alias, canonical).
+      // The row with alias == owner carries the owner's
+      // canonicalId; every other row adds the alias to the
+      // owner's aliases. Entries are only updated in place —
+      // never created here — so pricing keeps returning the
+      // rate-carrying entry, an alias claimed by two owners
+      // stays ambiguous for strict resolvers, and an alias of a
+      // TRN entry can never migrate to a separate canonical
+      // entry. Rows exported before owner stamping have no
+      // owner_model_id; fall back to the canonical target.
+      for (const a of aliasRows) {
+        const ownerId = String(a["owner_model_id"] ?? a["canonical_model_id"]);
+        const ownerKey = key(a["provider_id"], ownerId);
+        const owner = modelMap.get(ownerKey);
+        if (owner === undefined) continue;
+        const alias = String(a["alias"]);
+        if (alias === owner.modelId) {
+          const canonicalId = String(a["canonical_model_id"]);
+          if (canonicalId !== owner.modelId && owner.canonicalId !== canonicalId) {
+            modelMap.set(ownerKey, { ...modelMap.get(ownerKey)!, canonicalId });
+          }
+        } else if (!owner.aliases.includes(alias)) {
+          modelMap.set(ownerKey, {
+            ...modelMap.get(ownerKey)!,
+            aliases: [...modelMap.get(ownerKey)!.aliases, alias],
+          });
+        }
+      }
       out.push({
         id: snapshotId,
         sourceKind: String(snap["source_kind"]) as CatalogSnapshot["sourceKind"],
@@ -968,7 +1024,12 @@ export class SqliteSidecar implements SidecarStorePort {
           ? { lastSeenAtMs: Number(snap["last_seen_at"]) }
           : {}),
         contentHash: String(snap["content_hash"]),
-        models: [...modelMap.values()],
+        // Deterministic order across storage paths. Ambiguous
+        // alias resolution in pricing is first-match, so it
+        // follows this order; privacy stays strict regardless.
+        models: [...modelMap.values()].sort(
+          (x, y) => x.providerId.localeCompare(y.providerId) || x.modelId.localeCompare(y.modelId),
+        ),
       });
     }
     return out;
@@ -2115,7 +2176,44 @@ export class SqliteSidecar implements SidecarStorePort {
 
     // 4) Snapshot children (snapshot_id remapped).
     for (const table of ["price_rate", "model_alias", "go_monthly_usage", "peak_multiplier", "model_privacy"]) {
-      insertAll(table, asRows(table), (row) => ({
+      let rows = asRows(table);
+      if (table === "model_alias") {
+        // Pre-owner-stamp rows carry no provenance: guessing an
+        // owner can resurrect the unsafe alias-to-canonical
+        // assignment, so drop them (aliases re-resolve as absent,
+        // the conservative direction). Conflicting rows for the
+        // same (provider, owner, alias) are an explicit error,
+        // never silently first-wins.
+        rows = rows.filter((r) => r["owner_model_id"] !== undefined);
+        const seenCanonical = new Map<string, string>();
+        for (const row of rows) {
+          // Per REMAPPED snapshot: the same alias may legitimately
+          // point at a different canonical in another snapshot,
+          // but two exported ids mapping to one local snapshot
+          // (same natural key) must not smuggle a conflict past.
+          const mappedSnapshotId = snapId(row["snapshot_id"]);
+          const k = `${mappedSnapshotId}\u0000${row["provider_id"]}\u0000${row["owner_model_id"]}\u0000${row["alias"]}`;
+          const canonical = String(row["canonical_model_id"]);
+          const prev = seenCanonical.get(k);
+          if (prev !== undefined && prev !== canonical) {
+            throw new Error(
+              `import: conflicting model_alias rows for ${String(row["provider_id"])}/${String(row["owner_model_id"])}/${String(row["alias"])} (${prev} vs ${canonical})`,
+            );
+          }
+          seenCanonical.set(k, canonical);
+          const existing = this.one(
+            tx,
+            "SELECT canonical_model_id FROM model_alias WHERE snapshot_id = ? AND provider_id = ? AND owner_model_id = ? AND alias = ?",
+            [mappedSnapshotId, String(row["provider_id"]), String(row["owner_model_id"]), String(row["alias"])],
+          );
+          if (existing !== undefined && String(existing["canonical_model_id"]) !== canonical) {
+            throw new Error(
+              `import: conflicting model_alias rows for ${String(row["provider_id"])}/${String(row["owner_model_id"])}/${String(row["alias"])} (${String(existing["canonical_model_id"])} vs ${canonical})`,
+            );
+          }
+        }
+      }
+      insertAll(table, rows, (row) => ({
         ...row,
         snapshot_id: snapId(row["snapshot_id"]),
       }));

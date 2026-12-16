@@ -76,7 +76,7 @@ interface FixtureState {
 async function setupFixture(
   options: unknown,
   appVersion = "2.5.1",
-  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean },
+  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean; readonly rpcNull?: boolean },
 ): Promise<FixtureState> {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
   const stateDir = preset?.stateDir ?? join(dir, "state");
@@ -137,6 +137,8 @@ async function setupFixture(
     rpc: {
       register: async (def: { id: string }, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
         if (preset?.failRpc === true) throw new TypeError("rpc unavailable in fixture");
+        if (preset?.rpcUnresolved === true) return undefined as never;
+        if (preset?.rpcNull === true) return null as never;
         state.rpcDef = def;
         state.rpcHandlers = handlers;
         return {
@@ -195,6 +197,7 @@ async function setupFixture(
       },
     },
   };
+  if (preset?.noRpc === true) (ctx as { rpc?: unknown }).rpc = undefined;
   const plugin = await loadPlugin();
   const pluginCleanup = await plugin.setup(ctx);
   state.pluginCleanup = pluginCleanup;
@@ -576,6 +579,83 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("a synthetic notice is not even attempted once the hook budget is exhausted, and is retried later", { timeout: 5000 }, async () => {
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 100 });
+    try {
+      fx.percent = 90;
+      // The entry write hangs past the 100 ms budget, so notifyOnce
+      // runs with an already-aborted budget signal. The notice must
+      // not be attempted at all (no side-effect after timeout), and
+      // must not be marked sent: the next step retries it.
+      fx.hangEntry = true;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 0);
+      assert.equal(fx.synthetics.length, 0);
+      delete fx.hangEntry;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+      assert.equal(fx.synthetics.length, 1);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a notice suppressed by a deadline expiring inside wait() is retried, not marked sent", { timeout: 5000 }, async () => {
+    // Large REAL budget: the real timer must not fire during the
+    // test; only the patched performance.now jump expires it.
+    const fx = await setupFixture({ mode: "warn", hookBudgetMs: 30_000 });
+    const realNow = performance.now.bind(performance);
+    let fakeNow = realNow();
+    const gate = deferred();
+    try {
+      fx.percent = 90;
+      // Signal deterministically when the entry write is actually
+      // in flight (putDelay is read at put() entry).
+      let putEntered = false;
+      Object.defineProperty(fx, "putDelay", {
+        configurable: true,
+        get: () => {
+          putEntered = true;
+          return gate.pending;
+        },
+      });
+      // Controlled clock: the budget is created against fakeNow.
+      // Jumping fakeNow past the deadline after the entry write is
+      // in flight makes wait() inside boundedNotice expire
+      // synchronously (abort) before the scheduled microtask runs:
+      // the notice is suppressed pre-call and must come back as
+      // retryable "failed", never indeterminate "timeout".
+      performance.now = () => fakeNow;
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      const hookPromise = scoped.cb(fakeEvent());
+      const deadline = Date.now() + 5000;
+      while (!putEntered) {
+        assert.ok(Date.now() < deadline, "entry put was never entered");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      fakeNow += 10_000_000;
+      gate.release();
+      await hookPromise;
+      assert.equal(fx.syntheticAttempts, 0);
+      assert.equal(fx.synthetics.length, 0);
+      performance.now = realNow;
+      delete fx.putDelay;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+      assert.equal(fx.synthetics.length, 1);
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.syntheticAttempts, 1);
+    } finally {
+      performance.now = realNow;
+      fx.cleanup();
+    }
+  });
+
   test("a rejected synthetic notice is retried on the next identical step", async () => {
     const fx = await setupFixture({ mode: "warn" });
     try {
@@ -675,7 +755,49 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
-  test("indicator RPC registration failure is swallowed and the gate still works", async () => {
+  test("indicator handler recovers from an empty cache with one bounded fetch, then stays cache-only", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      fx.percent = 97;
+      // No gate evaluation has run (idle window, cold cache): the
+      // handler must recover via one fetch instead of answering
+      // quota-unknown forever.
+      const state = (await handler({})) as {
+        decision?: string;
+        windows?: Array<{ key: string; state: string; remainingBoundScaled?: string }>;
+      };
+      assert.equal(fx.fetchCalls, 1);
+      assert.equal(state.decision, "block");
+      assert.ok((state.windows ?? []).some((w) => w.key === "weekly" && w.state === "usable"));
+      // Recovery publishes like a normal evaluation.
+      assert.equal(fx.rpcEmitted.length, 1);
+      // Second poll: fresh cache serves, no further fetch.
+      await handler({});
+      assert.equal(fx.fetchCalls, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("indicator recovery fetch is rate-limited while the provider is down", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      fx.failStatus = 500;
+      const first = (await handler({})) as { reason?: string };
+      assert.equal(first.reason, "quota_unknown");
+      assert.equal(fx.fetchCalls, 1);
+      await handler({});
+      assert.equal(fx.fetchCalls, 1); // rate-limited: no hammering
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("indicator RPC registration failure is swallowed, gate works, status shows it", async () => {
     const fx = await setupFixture({ mode: "warn" }, "2.5.1", { failRpc: true });
     try {
       const scoped = fx.hooks.find((h) => h.opts !== undefined);
@@ -684,8 +806,29 @@ describe("plugin gate wiring (fake ctx)", () => {
       await scoped.cb(fakeEvent());
       assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
       assert.equal(fx.rpcEmitted.length, 0);
+      const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as { rpcRegistrationError?: { kind: string } };
+      assert.equal(parsed.rpcRegistrationError?.kind, "TypeError");
     } finally {
       fx.cleanup();
+    }
+  });
+
+  test("indicator RPC absence or unresolved registration is reported in status", async () => {
+    for (const [preset, kind] of [
+      [{ noRpc: true }, "unavailable"],
+      [{ rpcUnresolved: true }, "unresolved"],
+      [{ rpcNull: true }, "unresolved"],
+    ] as const) {
+      const fx = await setupFixture({ mode: "observe" }, "2.5.1", preset);
+      try {
+        assert.equal(fx.rpcDef, undefined);
+        const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as { rpcRegistrationError?: { kind: string } };
+        assert.equal(parsed.rpcRegistrationError?.kind, kind);
+      } finally {
+        fx.cleanup();
+      }
     }
   });
 
@@ -703,10 +846,9 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
     const inert = await setupFixture({ mode: "observe" }, "9.9.9");
     try {
-      const handler = inert.rpcHandlers?.["getIndicator"];
-      assert.ok(handler);
-      const state = (await handler({})) as { inert?: string; mode?: string };
-      assert.equal(state.inert, "unsupported_host_version");
+      // Unsupported host: plugin is inert and registers no RPC at all.
+      assert.equal(inert.rpcDef, undefined);
+      assert.equal(inert.rpcHandlers, undefined);
     } finally {
       inert.cleanup();
     }
@@ -833,6 +975,21 @@ describe("plugin gate wiring (fake ctx)", () => {
     const sidecarPath = join(sidecarDir, "sidecar.db");
     const opened = createSidecar(sidecarPath);
     opened.database.transaction((tx) => {
+      opened.store.saveSnapshot(tx, {
+        id: createUlid(Date.now(), randomBytes(10)),
+        sourceKind: "go",
+        sourceUrl: "test://privacy-seed",
+        fetchedAtMs: Date.now(),
+        contentHash: `privacy-seed-${randomBytes(4).toString("hex")}`,
+        models: [{
+          providerId: "opencode-go",
+          modelId: "m1",
+          aliases: [],
+          rates: [],
+          timeMultipliers: [],
+          privacy: { training: false, zdr: true },
+        }],
+      });
       for (let i = 0; i < 2; i++) {
         opened.store.recordOutcome(tx, {
           id: createUlid(Date.now(), randomBytes(10)),
@@ -915,6 +1072,80 @@ describe("plugin gate wiring (fake ctx)", () => {
       }
     } finally {
       fx.cleanup();
+      rmSync(sidecarDir, { recursive: true, force: true });
+    }
+  });
+
+  test("status recommend applies the privacy plugin option and reports deniedGroups", async () => {
+    const sidecarDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-priv-"));
+    const sidecarPath = join(sidecarDir, "sidecar.db");
+    const opened = createSidecar(sidecarPath);
+    opened.database.transaction((tx) => {
+      opened.store.saveSnapshot(tx, {
+        id: createUlid(Date.now(), randomBytes(10)),
+        sourceKind: "go",
+        sourceUrl: "test://privacy-seed",
+        fetchedAtMs: Date.now(),
+        contentHash: `privacy-seed-${randomBytes(4).toString("hex")}`,
+        models: [{
+          providerId: "opencode-go",
+          modelId: "trainy",
+          aliases: [],
+          rates: [],
+          timeMultipliers: [],
+          privacy: { training: true, zdr: false },
+        }],
+      });
+      for (let i = 0; i < 2; i++) {
+        opened.store.recordOutcome(tx, {
+          id: createUlid(Date.now(), randomBytes(10)),
+          recordedAtMs: Date.now(),
+          providerId: "opencode-go",
+          modelId: "trainy",
+          verdict: "success",
+          source: "manual",
+          signal: "manual_mark",
+          taskClass: "coding",
+        });
+      }
+    });
+    opened.database.close();
+    try {
+      const deniedFx = await setupFixture({ mode: "observe" }, "2.5.1", { dbPath: sidecarPath });
+      try {
+        const out = await deniedFx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as {
+          recommend: {
+            groups: Array<Record<string, unknown>>;
+            deniedGroups: Array<{ privacy?: { group?: string } }>;
+          };
+        };
+        assert.equal(parsed.recommend.groups.length, 0);
+        assert.equal(parsed.recommend.deniedGroups.length, 1);
+        assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "TRN");
+      } finally {
+        deniedFx.cleanup();
+      }
+      const shadowFx = await setupFixture(
+        { mode: "observe", privacy: { groups: { TRN: "shadow" } } },
+        "2.5.1",
+        { dbPath: sidecarPath },
+      );
+      try {
+        const out = await shadowFx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as {
+          recommend: {
+            groups: Array<{ status?: string; privacy?: { group?: string; reason?: string } }>;
+            deniedGroups: unknown[];
+          };
+        };
+        assert.equal(parsed.recommend.deniedGroups.length, 0);
+        assert.equal(parsed.recommend.groups[0]?.status, "shadow");
+        assert.equal(parsed.recommend.groups[0]?.privacy?.reason, "policy_shadow");
+      } finally {
+        shadowFx.cleanup();
+      }
+    } finally {
       rmSync(sidecarDir, { recursive: true, force: true });
     }
   });

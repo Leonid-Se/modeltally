@@ -263,6 +263,8 @@ export interface PartialByProviderRow {
 export interface CatalogStorePort {
   saveSnapshot(tx: StorageTransaction, snapshot: CatalogSnapshot): boolean;
   listSnapshots(tx: StorageTransaction): CatalogSnapshot[];
+  /** Newest snapshot per source kind (by last seen, then fetched). */
+  listLatestSnapshots(tx: StorageTransaction): CatalogSnapshot[];
   countSnapshots(tx: StorageTransaction): number;
 }
 
