@@ -134,6 +134,22 @@ describe("FileUsageCache", () => {
     }
   });
 
+  test("load bounds a hung disk read by the caller signal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "modeltally-cache-"));
+    try {
+      const cache = new FileUsageCache(join(dir, "usage-cache.json"));
+      // Simulate a disk read that never settles and ignores signals:
+      // the load deadline must still release the caller.
+      (cache as unknown as { readDisk: unknown }).readDisk = () => new Promise<never>(() => {});
+      const started = Date.now();
+      const loaded = await cache.load(identity, Date.now(), 300_000, 60_000, AbortSignal.timeout(30));
+      assert.equal(loaded, undefined);
+      assert.ok(Date.now() - started < 2000, "load should be released by the abort deadline");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a newer foreign positive or negative entry cannot block a save", async () => {
     const dir = mkdtempSync(join(tmpdir(), "modeltally-cache-"));
     try {

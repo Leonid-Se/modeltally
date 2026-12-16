@@ -21,6 +21,23 @@ import { writeStateOffThread } from "./state-writer.js";
 const JOURNAL_ROTATE_BYTES = 4_000_000;
 const JOURNAL_READ_CAP = 20_000;
 
+/** Bound a promise by an AbortSignal even if it ignores the signal itself. */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {}); // already-started read must not surface later
+    return Promise.reject(signal.reason ?? new Error("AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e) => { signal.removeEventListener("abort", onAbort); reject(e); },
+    );
+  });
+}
+
 export class FileUsageCache implements UsageCachePort {
   private memory: UsageCacheEntry | undefined;
 
@@ -33,20 +50,29 @@ export class FileUsageCache implements UsageCachePort {
     return validatedUsageCacheEntry(this.memory, nowMs, identity);
   }
 
-  private async readDisk(nowMs: number, identity?: CacheIdentity): Promise<UsageCacheEntry | undefined> {
+  private async readDisk(nowMs: number, identity?: CacheIdentity, signal?: AbortSignal): Promise<UsageCacheEntry | undefined> {
     try {
-      return validatedUsageCacheEntry(JSON.parse(await readFile(this.path, "utf8")), nowMs, identity);
+      const text = await readFile(this.path, {
+        encoding: "utf8",
+        ...(signal !== undefined ? { signal } : {}),
+      });
+      return validatedUsageCacheEntry(JSON.parse(text), nowMs, identity);
     } catch {
       return undefined;
     }
   }
 
   async load(
-    identity = this.memory?.identity, nowMs = Date.now(), ttlMs = 0, negativeCacheMs = 0,
+    identity = this.memory?.identity, nowMs = Date.now(), ttlMs = 0, negativeCacheMs = 0, signal?: AbortSignal,
   ): Promise<UsageCacheEntry | undefined> {
     const memory = validatedUsageCacheEntry(this.memory, nowMs, identity);
     if (isFreshUsageCacheEntry(memory, nowMs, ttlMs) || isFreshUsageError(memory, nowMs, negativeCacheMs)) return memory;
-    const disk = await this.readDisk(nowMs, identity);
+    let disk: UsageCacheEntry | undefined;
+    try {
+      disk = await raceAbort(this.readDisk(nowMs, identity, signal), signal);
+    } catch {
+      disk = undefined; // Aborted/hung read: fall back to validated memory below.
+    }
     if (disk === undefined) return validatedUsageCacheEntry(this.memory, nowMs, identity);
     return this.remember(disk, nowMs);
   }

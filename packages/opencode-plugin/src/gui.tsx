@@ -1,7 +1,8 @@
 // GUI part (tui-quota-indicator §5c): a ComposerPill above the
 // session composer showing the gate's remaining quota bound as
 // digits (decision D4). Data comes only from the server part's
-// indicator RPC (cache-only there) — this part never fetches
+// indicator RPC (cache-first there, with one bounded recovery
+// fetch when no showable cached window exists) — this part never fetches
 // /usage, never reads keys or files. Host limits are an opt-in
 // labelled fallback (`indicatorHostFallback`, default off) and
 // never overwrite a gate answer, whenever it lands.
@@ -166,9 +167,9 @@ export default Plugin.define({
             bound === undefined || current === undefined || current.source === "host-limits"
               ? undefined
               : bound <= percentFloorScaled(current.thresholds.blockRemainingPercent)
-                ? current.action === "observe"
-                  ? "warning"
-                  : "danger"
+                ? current.action === "block"
+                  ? "danger"
+                  : "warning"
                 : bound <= percentFloorScaled(current.thresholds.warnRemainingPercent)
                   ? "warning"
                   : "success";

@@ -131,6 +131,21 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     assert.equal(updated?.tone, "warning");
   });
 
+  test("warn mode detail rows stay warning at the hypothetical block threshold", async () => {
+    const warnState: QuotaIndicatorState = {
+      ...indicatorState("4000000"),
+      mode: "warn",
+      action: "warn",
+      decision: "block",
+    };
+    const { pills } = await loadGuiSetup({ indicatorPollSeconds: 10 }, "2.5.1", warnState);
+    const shown = pills[0]!.show({});
+    assert.ok(shown);
+    assert.equal(shown.tone, "warning"); // action warn, never applied block danger
+    assert.equal(shown.rows?.[1]?.tone, "warning"); // weekly beyond block threshold, still warn
+    assert.match(shown.rows?.[1]?.detail ?? "", /≤4\.0%/);
+  });
+
   test("host-limits fallback unwraps the {data} envelope and labels itself", async () => {
     const { pills } = await loadGuiSetup(
       { indicatorPollSeconds: 10, indicatorHostFallback: true },
