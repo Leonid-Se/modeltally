@@ -226,12 +226,25 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
       ...indicatorState("4000000"),
       observedAtMs: Date.now() - 7_200_000,
       publishedAtMs: Date.now() - 7_200_000,
+      windows: [
+        ...indicatorState("4000000").windows,
+        { key: "monthly", state: "blind" },
+      ],
     };
     const { pills } = await loadGuiSetup({ indicatorPollSeconds: 10 }, "2.5.1", stale);
     const shown = pills[0]?.show({});
     assert.equal(shown?.label, "quota ?");
     assert.equal(shown?.tone, undefined);
-    assert.ok((shown?.rows ?? []).every((r) => r.detail === "expired" && r.tone === undefined));
+    // Usable windows that died render expired; a window that was
+    // never usable keeps its blind state (nothing to expire).
+    assert.deepEqual(
+      (shown?.rows ?? []).map((r) => [r.id, r.detail, r.tone]),
+      [
+        ["rolling", "expired", undefined],
+        ["weekly", "expired", undefined],
+        ["monthly", "blind", undefined],
+      ],
+    );
   });
 
   test("fallback with extreme TTL still yields a consistent host-limits payload", async () => {

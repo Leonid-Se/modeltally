@@ -76,7 +76,7 @@ interface FixtureState {
 async function setupFixture(
   options: unknown,
   appVersion = "2.5.1",
-  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean },
+  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean; readonly rpcNull?: boolean },
 ): Promise<FixtureState> {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
   const stateDir = preset?.stateDir ?? join(dir, "state");
@@ -138,6 +138,7 @@ async function setupFixture(
       register: async (def: { id: string }, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
         if (preset?.failRpc === true) throw new TypeError("rpc unavailable in fixture");
         if (preset?.rpcUnresolved === true) return undefined as never;
+        if (preset?.rpcNull === true) return null as never;
         state.rpcDef = def;
         state.rpcHandlers = handlers;
         return {
@@ -698,6 +699,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     for (const [preset, kind] of [
       [{ noRpc: true }, "unavailable"],
       [{ rpcUnresolved: true }, "unresolved"],
+      [{ rpcNull: true }, "unresolved"],
     ] as const) {
       const fx = await setupFixture({ mode: "observe" }, "2.5.1", preset);
       try {

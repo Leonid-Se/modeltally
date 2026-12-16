@@ -181,7 +181,7 @@ export default Plugin.define({
               bound !== undefined
                 ? `≤${formatBoundPercent(bound)}` +
                   (w.resetsAtMs !== undefined ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}` : "")
-                : dead
+                : dead && (w.state === "usable" || w.state === "fresh_no_reset")
                   ? "expired"
                   : w.state,
           };

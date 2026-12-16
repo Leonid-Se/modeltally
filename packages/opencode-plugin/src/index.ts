@@ -491,7 +491,7 @@ export default Plugin.define({
             QuotaIndicatorRpc,
             { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
           );
-          if (rpcRegistration === undefined) {
+          if (rpcRegistration == null) {
             rpcRegistrationError = { kind: "unresolved" };
           } else {
             registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
