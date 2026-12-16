@@ -21,14 +21,13 @@ src/
 packages/
   opencode-plugin/   OpenCode server plugin for the Go quota gate
 tests/
-  unit/         domain rules, no filesystem or network in the domain
+  unit/         domain rules (pure domain code; fixture-backed tests
+                may read through adapters)
   integration/  generated SQLite databases (WAL, live writer, paths)
-  golden/       per-provider token vectors + pinned catalogs -> prices
   fixtures/     code-generated schemas; truncated catalog JSON only
   helpers/
 docs/
   architecture.md  this file
-  adr/             short decision records
   research/        cleaned audits with sources and dates
 config/modeltally.example.jsonc
 scripts/*.mjs      Node scripts only, no bash
@@ -41,7 +40,7 @@ standard user data directory — `~/.local/share/modeltally/` on
 every OS, or `$XDG_DATA_HOME/modeltally/` when set, overridable
 with `MODELTALLY_DATA_DIR` / `MODELTALLY_DB` / `--sidecar` / config.
 A repo-local `./.data/modeltally.db` is used only when explicitly
-pointed at. Only truncated catalog fixtures for golden tests are
+pointed at. Only truncated catalog fixtures are
 committed.
 
 ## Runtime pipeline
@@ -73,7 +72,8 @@ committed.
    model, the price is unknown (older same-source snapshots are not
    consulted).
    Cost rows are immutable and keyed by fact revision, norm
-   version, algorithm version, snapshot and plan version.
+   version, algorithm version, snapshot and pricing basis
+   (`plan_version_id` is provenance only, not part of cost identity).
    Anything before the first snapshot, or with unknown token
    semantics, is "price unknown", never zero. A message with some
    priceable and some unpriceable token kinds (e.g. TTL-banded
@@ -121,8 +121,9 @@ committed.
 Exports are versioned envelopes (schema version, device id,
 cursor, timestamp, checksum) with idempotent import and
 de-duplication on merge; long-lived entities carry global ULIDs,
-rowid stays an internal key. A dry-run mode previews ingest and
-pricing changes without writing.
+rowid stays an internal key. Dry-run mode previews ingest, sync
+and signals changes without writing (`price` itself has no
+dry-run and always writes).
 
 ### Entitlement eras: free period vs paid subscription
 
@@ -293,8 +294,9 @@ for `peak_multiplier` (separate decision, with partial pricing).
   (`.github/workflows/schema-nightly.yml`) diffs the latest
   OpenCode database schema against the pinned snapshot. The plugin
   pins the supported host version and reports version drift as inert.
-- Domain unit/golden tests touch no filesystem or network
-  (enforced by an import lint rule); integration tests build
+- Domain code is pure (no filesystem or network; an import lint
+  rule restricts `src/domain` imports); unit tests may still read
+  fixture files through adapters. Integration tests build
   temporary databases in code, including WAL, a live writer,
   paths with spaces or non-ASCII names, repeated ingest
   idempotence and clock-skew fixtures.

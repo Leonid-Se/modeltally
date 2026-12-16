@@ -101,7 +101,7 @@ Constraints carried in from the existing code:
   points). There is no per-model provider split.
 - Locally computed shares (`listPricedFacts` over ~30k facts) are
   estimates with device-coverage caveats; running them per model
-  call is the wrong cost/accuracy trade for a gate (§6.2).
+  call is the wrong cost/accuracy trade for a gate (§6.1).
 - The CLI bootstrap opens the sidecar with `create: true` and
   `ensureDevice` may write (§6.3). A plugin must never reuse it:
   read-only opens only, and in v1 the gate path opens nothing.

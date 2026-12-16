@@ -1,5 +1,14 @@
 # Table architecture: what links to what (2026-12-15)
 
+> **Historical.** Written against the v1-era design. Where this
+> document mentions transactional migrations, `schema_version`
+> bumps or planned tables, `AGENTS.md` and `docs/architecture.md`
+> govern instead: one current layout (`SIDECAR_LAYOUT = "current"`),
+> no migrations or legacy compatibility — an incompatible database
+> is rebuilt from source, never migrated. Generation stamps
+> (`pricegen-*`/`normgen-*`) on rows are calculation facts, not
+> layout versions.
+
 Principle: link by identity only where a row cannot exist without
 its parent; share *keys* (composite natural identities) where the
 referenced fact may be produced later, come from another device,

@@ -16,8 +16,9 @@ reconcile, plan windows/residual, entitlement eras (free period vs
 paid subscription comparison via `compare`), versioned export
 envelope and a CLI
 (`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
-Live `/usage` reconciliation needs a Go API key in
-`MODELTALLY_GO_API_KEY`. An OpenCode plugin (quota gate) is in
+Live `/usage` reconciliation needs a Go API key resolved from
+`MODELTALLY_GO_API_KEY` (or the configured env name), the OpenCode
+credential store (default endpoint), or config. An OpenCode plugin (quota gate) is in
 `packages/opencode-plugin/` — see the Plugin section below. No UI yet.
 
 ## Principles
@@ -58,7 +59,7 @@ Live `/usage` reconciliation needs a Go API key in
 ## Language and compatibility
 
 - TypeScript for all product code: one language for the core, CLI
-  and the future OpenCode plugin, so the plugin can import the core
+  and the OpenCode plugin, so the plugin can import the core
   in-process instead of calling an external interpreter.
 - Node 26 is pinned for development and CI (`engines`, `.nvmrc`).
   `node:sqlite` options (read-only, timeouts) are verified on
