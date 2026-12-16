@@ -171,7 +171,10 @@ the gui export to an already-running plugin). Display options:
 `indicatorPollSeconds` (10–600, default 30), and
 `indicatorHostFallback` (opt-in host-limits fallback, default
 false). The pill never fetches quota itself; it renders the
-server's cache-only indicator state.
+server's cache-first indicator state: a fresh cached snapshot
+serves with no fetch, and only when no usable snapshot is cached
+(missing or hard-stale) the server runs one bounded recovery
+fetch, at most once per 60 seconds.
 
 ## License
 

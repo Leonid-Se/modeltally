@@ -17,7 +17,8 @@
 | N2 (доки DeepSeek) | статус plugin-enforce не «draft PR #2»; формулировки untagged = outcomes (failures/successes/total, диагностический агрегат) | `b765bc8` |
 | D4/N1 privacy eligibility | группы `ZDR+`/`ZDR<n>`/`ZDR-`/`TRN`/`UNK` по снимкам каталога; уровни advise/shadow/deny настраиваются владельцем (built-ins: ZDR+ advise, ZDR<n>/ZDR- shadow, TRN/UNK deny; inference только ужесточает); untagged — advise только от явной настройки; `deniedGroups` отдельно; хост-ограничения OpenCode первичны и не дублируются | `521f291` + аналитика Savant; Terra/Savant ревью |
 | Alias-путь privacy (Terra re-check ×5 → APPROVE) | порядок снимков по `lastSeenAtMs`; owner-stamped `model_alias` (PK owner+alias) — алиасы не мигрируют и не теряются; импорт без владельца — drop, конфликты — явная ошибка по remapped snapshot; детерминированный порядок моделей; `listLatestSnapshots` вместо полной гидратации; CLI `recommend` read-only | `6aadb06`, `961b335`, `f1ffc1d`, `5b3292d`, `11ac9cb`, `5e312e8`, `4638fbf`; Terra CLOSED/APPROVE |
-| CI portability | inline-скрипт `verify:plugin-compiled` ломался в bash (backslash в кавычках) — Ubuntu CI падал при зелёных тестах; замена на `String.fromCharCode(92)` | этот коммит; CI windows+ubuntu |
+| CI portability | inline-скрипт `verify:plugin-compiled` ломался в bash (backslash в кавычках) — Ubuntu CI падал при зелёных тестах; замена на `String.fromCharCode(92)` | `f519731`; CI windows+ubuntu |
+| Индикатор: idle `quota ?` | RPC-обработчик пилюли был строго cache-only — без Go-вызовов кэш протухал по hard-stale (2 ч), и окно навсегда показывало `quota ?`. Теперь cache-first: свежий кэш без фетча; при отсутствии пригодного снимка (нет/протух) — один ограниченный recovery-фетч через общий single-flight gate-путь, не чаще 60 с, с публикацией и без журнальной записи | `3d55be1`; тесты cold-cache recovery + rate-limit; живой десктоп: `5h ≤100% · weekly ≤4.0% · observe` |
 
 ## Открыто (решения владельца / отдельные пакеты)
 
