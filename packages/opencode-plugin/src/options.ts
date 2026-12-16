@@ -8,7 +8,11 @@
 
 import type { GateMode } from "../../../src/core/quota-gate.js";
 
-export type IndicatorStyle = "digits" | "ring" | "digits+ring" | "off";
+/** Single source for the pinned host version across all parts. */
+export const SUPPORTED_HOST_VERSION = "2.5.1";
+
+/** Ring styles are rejected until a ring renderer exists (D4: digits in v1). */
+export type IndicatorStyle = "digits" | "off";
 
 export interface ResolvedConfig {
   readonly mode: GateMode;
@@ -107,8 +111,8 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
     return { error: dbPath };
   }
   const styleRaw = raw["indicatorStyle"] === undefined ? "digits" : raw["indicatorStyle"];
-  if (styleRaw !== "digits" && styleRaw !== "ring" && styleRaw !== "digits+ring" && styleRaw !== "off") {
-    return { error: "indicatorStyle must be digits|ring|digits+ring|off" };
+  if (styleRaw !== "digits" && styleRaw !== "off") {
+    return { error: "indicatorStyle must be digits|off" };
   }
   const poll = optInt(raw, "indicatorPollSeconds", 30, 10, 600);
   if (typeof poll === "string") return { error: poll };

@@ -22,7 +22,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint src tests packages/opencode-plugin/src",
     "test": "tsc -p tsconfig.json && node --test dist/tests/",
-    "verify": "npm run typecheck && npm run lint && npm run test && npm run build",
+    "verify": "npm run typecheck && npm run lint && npm run test && npm run build && npm run build:gui && git diff --exit-code -- packages/opencode-plugin/dist/gui-experimental.cjs && npm run verify:plugin-compiled",
     "build:gui": "vite build --config packages/opencode-plugin/vite.gui.config.ts",
     "verify:plugin-compiled": "node --input-type=module -e \"import assert from 'node:assert/strict'; import {existsSync} from 'node:fs'; import {Host} from '@opencode/plugin/host'; import plugin from './dist/packages/opencode-plugin/src/index.js'; assert.equal(plugin.id, 'modeltally'); assert.equal(typeof plugin.setup, 'function'); assert.ok(existsSync('packages/opencode-plugin/dist/gui-experimental.cjs')); const entries = Host.resolve({directory: process.cwd().replaceAll('\\\\', '/') + '/packages/opencode-plugin'}); assert.ok(entries.gui?.endsWith('gui-experimental.cjs')); assert.ok(entries.server?.endsWith('src/index.ts'));\""
   },

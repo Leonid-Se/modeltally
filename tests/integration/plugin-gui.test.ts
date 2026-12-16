@@ -108,14 +108,14 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     const pill = pills[0]!;
     const shown = pill.show({});
     assert.ok(shown);
-    assert.equal(shown.label, "5h ≤90% · weekly ≤4.0%");
-    assert.equal(shown.tone, "danger");
+    assert.equal(shown.label, "5h ≤90% · weekly ≤4.0% · observe");
+    assert.equal(shown.tone, "warning"); // hypothetical block in observe never renders as applied danger
     assert.equal(shown.rows?.length, 2);
     assert.match(shown.rows?.[1]?.detail ?? "", /≤4\.0%/);
     emit(indicatorState("50000000"));
     const updated = pill.show({});
-    assert.equal(updated?.label, "5h ≤90% · weekly ≤50%");
-    assert.equal(updated?.tone, "success");
+    assert.equal(updated?.label, "5h ≤90% · weekly ≤50% · observe");
+    assert.equal(updated?.tone, "warning");
   });
 
   test("host-limits fallback unwraps the {data} envelope and labels itself", async () => {
@@ -155,10 +155,10 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     );
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
     emit(indicatorState("4000000"));
-    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · weekly ≤4.0%");
+    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · weekly ≤4.0% · observe");
     resolveLimits({ data: { go: { weekly: { percent: 10, limited: false, resetsAt: Date.now() + 3_600_000 } } } });
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
-    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · weekly ≤4.0%");
+    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · weekly ≤4.0% · observe");
   });
 
   test("window death re-renders on the reactive clock tick without a successful poll", async (t) => {
@@ -181,13 +181,31 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
       const { pills } = await loadGuiSetup({ indicatorPollSeconds: 10 }, "2.5.1", dying, {
         getIndicator: async () => dying,
       });
-      assert.equal(pills[0]?.show({})?.label, "5h ≤4.0% · weekly ≤50%");
+      assert.equal(pills[0]?.show({})?.label, "5h ≤4.0% · weekly ≤50% · observe");
       t.mock.method(Date, "now", () => now + 2_000);
       for (const entry of intervals) if (entry.ms === 1000) entry.cb();
-      assert.equal(pills[0]?.show({})?.label, "weekly ≤50% · partial");
+      assert.equal(pills[0]?.show({})?.label, "weekly ≤50% · partial · observe");
     } finally {
       globalThis.setInterval = realSetInterval;
     }
+  });
+
+  test("invalid gate option does not hide the pill: server inert payload renders", async () => {
+    const inertState: QuotaIndicatorState = {
+      ...indicatorState("4000000"),
+      decision: "allow",
+      action: "allow",
+      reason: "invalid_options",
+      inert: "invalid_options",
+      windows: [],
+    };
+    const { pills } = await loadGuiSetup(
+      { warnRemainingPercent: 101, indicatorPollSeconds: 10 },
+      "2.5.1",
+      inertState,
+    );
+    assert.equal(pills.length, 1);
+    assert.equal(pills[0]?.show({})?.label, "quota inert");
   });
 
   test("style off and host drift contribute nothing", async () => {

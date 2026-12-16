@@ -31,7 +31,11 @@ function snapshot(windows: Array<{ key: string; percent: number; resetsAtMs?: nu
   } as ProviderUsageSnapshot;
 }
 
-function stateFrom(windows: Array<{ key: string; percent: number; resetsAtMs?: number }>, nowMs = NOW): QuotaIndicatorState {
+function stateFrom(
+  windows: Array<{ key: string; percent: number; resetsAtMs?: number }>,
+  nowMs = NOW,
+  mode: "warn" | "block" | "observe" | "off" = "warn",
+): QuotaIndicatorState {
   const evaluation = evaluateUsageGate({
     snapshot: snapshot(windows, nowMs),
     nowMs,
@@ -40,7 +44,7 @@ function stateFrom(windows: Array<{ key: string; percent: number; resetsAtMs?: n
     ttlMs: TTL,
   });
   return indicatorFromEvaluation(evaluation, {
-    mode: "warn",
+    mode,
     thresholds: THRESHOLDS,
     ttlMs: TTL,
     hardStaleMs: HARD,
@@ -162,19 +166,22 @@ describe("indicatorView death rules", () => {
     assert.equal(indicatorView(undefined, NOW).textLabel, "quota ?");
   });
 
-  test("publication-instant tone agrees with the gate decision", () => {
-    const cases: Array<{ weekly: number; tone: string }> = [
-      { weekly: 10, tone: "ok" },
-      { weekly: 85, tone: "warn" },
-      { weekly: 97, tone: "block" },
+  test("publication-instant tone follows the action, not the hypothetical decision", () => {
+    const windows = (weekly: number) => [
+      { key: "rolling", percent: 5, resetsAtMs: NOW + 60_000 },
+      { key: "weekly", percent: weekly, resetsAtMs: NOW + 3_600_000 },
     ];
-    for (const c of cases) {
-      const s = stateFrom([
-        { key: "rolling", percent: 5, resetsAtMs: NOW + 60_000 },
-        { key: "weekly", percent: c.weekly, resetsAtMs: NOW + 3_600_000 },
-      ]);
-      assert.equal(indicatorView(s, NOW).tone, c.tone, `weekly=${c.weekly}`);
-    }
+    // warn mode: block decision maps to warn action.
+    assert.equal(indicatorView(stateFrom(windows(97), NOW, "warn"), NOW).tone, "warn");
+    assert.equal(indicatorView(stateFrom(windows(85), NOW, "warn"), NOW).tone, "warn");
+    assert.equal(indicatorView(stateFrom(windows(10), NOW, "warn"), NOW).tone, "ok");
+    // block mode: block decision is an applied block.
+    assert.equal(indicatorView(stateFrom(windows(97), NOW, "block"), NOW).tone, "block");
+    // observe: hypothetical severity recolours to warn and labels itself.
+    const observed = indicatorView(stateFrom(windows(97), NOW, "observe"), NOW);
+    assert.equal(observed.tone, "warn");
+    assert.match(observed.textLabel, /· observe$/);
+    assert.equal(indicatorView(stateFrom(windows(10), NOW, "observe"), NOW).tone, "ok");
   });
 });
 

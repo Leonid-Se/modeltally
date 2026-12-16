@@ -675,7 +675,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
-  test("indicator RPC registration failure is swallowed and the gate still works", async () => {
+  test("indicator RPC registration failure is swallowed, gate works, status shows it", async () => {
     const fx = await setupFixture({ mode: "warn" }, "2.5.1", { failRpc: true });
     try {
       const scoped = fx.hooks.find((h) => h.opts !== undefined);
@@ -684,6 +684,9 @@ describe("plugin gate wiring (fake ctx)", () => {
       await scoped.cb(fakeEvent());
       assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
       assert.equal(fx.rpcEmitted.length, 0);
+      const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as { rpcRegistrationError?: { kind: string } };
+      assert.equal(parsed.rpcRegistrationError?.kind, "TypeError");
     } finally {
       fx.cleanup();
     }
@@ -703,10 +706,9 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
     const inert = await setupFixture({ mode: "observe" }, "9.9.9");
     try {
-      const handler = inert.rpcHandlers?.["getIndicator"];
-      assert.ok(handler);
-      const state = (await handler({})) as { inert?: string; mode?: string };
-      assert.equal(state.inert, "unsupported_host_version");
+      // Unsupported host: plugin is inert and registers no RPC at all.
+      assert.equal(inert.rpcDef, undefined);
+      assert.equal(inert.rpcHandlers, undefined);
     } finally {
       inert.cleanup();
     }

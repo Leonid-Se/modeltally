@@ -34,10 +34,8 @@ import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
 import { indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
-import { validateOptions, type ResolvedConfig } from "./options.js";
-export { validateOptions } from "./options.js";
-
-export const SUPPORTED_HOST_VERSION = "2.5.1";
+import { validateOptions, SUPPORTED_HOST_VERSION, type ResolvedConfig } from "./options.js";
+export { validateOptions, SUPPORTED_HOST_VERSION } from "./options.js";
 const ENTRY_KEY = "modeltally-quota";
 const NEGATIVE_CACHE_MS = 60_000;
 const KEY_MEMO_MS = 60_000;
@@ -377,9 +375,10 @@ export default Plugin.define({
     // Indicator publisher (tui-quota-indicator §5b/5c): one RPC
     // contract serves every UI part; the handler is cache-only
     // (the status tool's path) and never fetches. Registration is
-    // best-effort and happens even when inert/off (decision D2:
-    // publish an explicit off/inert state); failures never touch
-    // the gate.
+    // best-effort on supported hosts and happens even when
+    // off/invalid (decision D2: publish an explicit off/inert
+    // state); on an unsupported host nothing registers at all.
+    // Failures never touch the gate and surface in status.
     let rpcRegistration: { events: { emit: (...args: never[]) => Promise<void> } } | undefined;
     function publishIndicator(state: QuotaIndicatorState): void {
       try {
@@ -412,6 +411,40 @@ export default Plugin.define({
         publishedAtMs: nowMs,
       };
     }
+    // Shared cache-only quota path for the indicator RPC handler
+    // and the status tool: identity resolution (bounded by the
+    // caller's signal), cache load, snapshot, evaluation. Never
+    // fetches /usage. Resolution may spawn the credential worker
+    // exactly as the status tool always could; the signal bounds it.
+    async function quotaEvaluationFromCache(
+      nowMs: number,
+      signal?: AbortSignal,
+    ): Promise<{ evaluation: GateEvaluation; result: GateSnapshotResult | undefined }> {
+      const settings = config!;
+      const thresholds = {
+        warnRemainingPercent: settings.warnRemainingPercent,
+        blockRemainingPercent: settings.blockRemainingPercent,
+      };
+      try {
+        const { identity } = await resolveKey(nowMs, signal);
+        const entry = await cache.load(identity, nowMs, settings.ttlMs, NEGATIVE_CACHE_MS);
+        const result = snapshotFromCacheEntry(entry, identity, nowMs, settings.hardStaleMs, settings.ttlMs);
+        const evaluation = evaluateUsageGate({
+          ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          nowMs,
+          thresholds,
+          policy: GO_QUOTA_POLICY,
+          ttlMs: settings.ttlMs,
+          ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
+        });
+        return { evaluation, result };
+      } catch {
+        return {
+          evaluation: evaluateUsageGate({ nowMs, thresholds, policy: GO_QUOTA_POLICY, ttlMs: settings.ttlMs }),
+          result: undefined,
+        };
+      }
+    }
     async function buildIndicatorFromCache(nowMs: number): Promise<QuotaIndicatorState> {
       const thresholds = config !== undefined
         ? { warnRemainingPercent: config.warnRemainingPercent, blockRemainingPercent: config.blockRemainingPercent }
@@ -431,17 +464,7 @@ export default Plugin.define({
         return unavailableIndicator("registration_failed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }
       try {
-        const { identity } = await resolveKey(nowMs);
-        const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);
-        const result = snapshotFromCacheEntry(entry, identity, nowMs, config.hardStaleMs, config.ttlMs);
-        const evaluation = evaluateUsageGate({
-          ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-          nowMs,
-          thresholds,
-          policy: GO_QUOTA_POLICY,
-          ttlMs: config.ttlMs,
-          ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
-        });
+        const { evaluation } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
         return indicatorFromEvaluation(evaluation, {
           mode: config.mode,
           thresholds,
@@ -453,17 +476,25 @@ export default Plugin.define({
         return unavailableIndicator(undefined, config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
       }
     }
-    try {
-      const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
-      if (typeof rpc?.register === "function") {
-        rpcRegistration = await (rpc.register as (definition: unknown, handlers: unknown) => Promise<typeof rpcRegistration>)(
-          QuotaIndicatorRpc,
-          { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
-        );
-        if (rpcRegistration !== undefined) registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+    // Policy split (audit N2): on an unsupported host the plugin
+    // is inert and registers nothing (plugin-enforce inert
+    // policy); on a supported host, off/invalid configurations
+    // still publish their explicit off/inert payloads (D2).
+    let rpcRegistrationError: { kind: string } | undefined;
+    if (hostVersion === SUPPORTED_HOST_VERSION) {
+      try {
+        const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
+        if (typeof rpc?.register === "function") {
+          rpcRegistration = await (rpc.register as (definition: unknown, handlers: unknown) => Promise<typeof rpcRegistration>)(
+            QuotaIndicatorRpc,
+            { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
+          );
+          if (rpcRegistration !== undefined) registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+        }
+      } catch (err) {
+        rpcRegistrationError = { kind: err instanceof Error ? err.name : "Error" };
+        console.error(`[modeltally] indicator rpc registration failed: ${rpcRegistrationError.kind}`);
       }
-    } catch (err) {
-      console.error(`[modeltally] indicator rpc registration failed: ${err instanceof Error ? err.name : "Error"}`);
     }
 
     let registrationError: { hook: "context" | "cleanup"; kind: string } | undefined;
@@ -595,6 +626,7 @@ export default Plugin.define({
           config !== undefined && config.mode !== "off",
         ...(inertReason !== undefined ? { inertReason } : {}),
         ...(registrationError !== undefined ? { registrationError } : {}),
+        ...(rpcRegistrationError !== undefined ? { rpcRegistrationError } : {}),
         ...(config !== undefined
           ? {
               thresholds: {
@@ -614,25 +646,7 @@ export default Plugin.define({
       // Status is cache-only: it never fetches and writes nothing
       // (no cache saves, no journal appends) — quota_unknown when
       // no usable cached snapshot exists.
-      let result: GateSnapshotResult | undefined;
-      try {
-        const { identity } = await resolveKey(nowMs);
-        const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);
-        result = snapshotFromCacheEntry(entry, identity, nowMs, config.hardStaleMs, config.ttlMs);
-      } catch {
-        result = undefined;
-      }
-      const evaluation = evaluateUsageGate({
-        ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
-        nowMs,
-        thresholds: {
-          warnRemainingPercent: config.warnRemainingPercent,
-          blockRemainingPercent: config.blockRemainingPercent,
-        },
-        policy: GO_QUOTA_POLICY,
-        ttlMs: config.ttlMs,
-        ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
-      });
+      const { evaluation, result } = await quotaEvaluationFromCache(nowMs, AbortSignal.timeout(config.hookBudgetMs));
       const action = gateActionFor(config.mode, evaluation);
       const lastObserve = config.mode === "observe" ? records.filter((r) => r.mode === "observe").at(-1) : undefined;
       return {
