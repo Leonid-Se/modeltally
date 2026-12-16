@@ -16,9 +16,13 @@ reconcile, plan windows/residual, entitlement eras (free period vs
 paid subscription comparison via `compare`), versioned export
 envelope and a CLI
 (`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
-Live `/usage` reconciliation needs a Go API key resolved from
-`MODELTALLY_GO_API_KEY` (or the configured env name), the OpenCode
-credential store (default endpoint), or config. An OpenCode plugin (quota gate) is in
+Live `/usage` reconciliation needs a Go API key from an
+environment variable — `MODELTALLY_GO_API_KEY` by default, or the
+name configured as `apiKeyEnv` in config (config supplies the
+variable name, never the secret; a configured name replaces the
+default). If that variable is unset or empty, the OpenCode
+credential store is tried, but only for the default endpoint and
+when a source database path is available. An OpenCode plugin (quota gate) is in
 `packages/opencode-plugin/` — see the Plugin section below. No UI yet.
 
 ## Principles

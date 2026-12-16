@@ -121,9 +121,11 @@ committed.
 Exports are versioned envelopes (schema version, device id,
 cursor, timestamp, checksum) with idempotent import and
 de-duplication on merge; long-lived entities carry global ULIDs,
-rowid stays an internal key. Dry-run mode previews ingest, sync
-and signals changes without writing (`price` itself has no
-dry-run and always writes).
+rowid stays an internal key. Dry-run mode previews ingest and
+signals changes without writing (`sync --dry-run` previews only
+its ingest step: it skips catalog fetch, pricing and signals,
+then proceeds to reconciliation). `price` itself has no dry-run
+protection and may write — never treat it as a preview.
 
 ### Entitlement eras: free period vs paid subscription
 
