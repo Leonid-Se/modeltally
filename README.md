@@ -20,7 +20,9 @@ Live `/usage` reconciliation needs a Go API key from an
 environment variable — `MODELTALLY_GO_API_KEY` by default, or the
 name configured as `apiKeyEnv` in config (config supplies the
 variable name, never the secret; a configured name replaces the
-default). If that variable is unset or empty, the OpenCode
+default — one exception: the legacy double-T spelling
+`MODELTTALLY_GO_API_KEY`, if configured, is normalised to the
+canonical name and never read as-is). If that variable is unset or empty, the OpenCode
 credential store is tried, but only for the default endpoint and
 when a source database path is available. An OpenCode plugin (quota gate) is in
 `packages/opencode-plugin/` — see the Plugin section below. No UI yet.
