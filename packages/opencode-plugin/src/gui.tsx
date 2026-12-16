@@ -48,10 +48,12 @@ export default Plugin.define({
     const ttlRaw = numOr("usageTtlSeconds", 300);
     const hardRaw = numOr("usageHardStaleSeconds", 3600);
     const fallbackTtlMs = Number.isInteger(ttlRaw) && ttlRaw >= 10 && ttlRaw <= 86400 ? ttlRaw * 1000 : 300_000;
+    // Keep the pair internally consistent (hard >= ttl) even when
+    // only one of the two gate options is valid.
     const fallbackHardStaleMs =
       Number.isInteger(hardRaw) && hardRaw >= 11 && hardRaw <= 604800 && hardRaw * 1000 > fallbackTtlMs
         ? hardRaw * 1000
-        : 3_600_000;
+        : Math.max(3_600_000, fallbackTtlMs);
     const config = {
       indicatorPollSeconds: pollRaw,
       indicatorHostFallback: fallbackRaw,
@@ -153,8 +155,10 @@ export default Plugin.define({
         const tone: "success" | "warning" | "danger" | undefined =
           view.tone === "block" ? "danger" : view.tone === "warn" ? "warning" : view.tone === "ok" ? "success" : undefined;
         const ageMs = current?.observedAtMs !== undefined ? now - current.observedAtMs : undefined;
+        const hardDead = ageMs !== undefined && current !== undefined && ageMs > current.hardStaleMs;
         const rows = (current?.windows ?? []).map((w) => {
           const dead =
+            hardDead ||
             (w.resetsAtMs !== undefined && w.resetsAtMs <= now) ||
             (w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs);
           const bound = w.remainingBoundScaled !== undefined && !dead ? BigInt(w.remainingBoundScaled) : undefined;
@@ -184,7 +188,9 @@ export default Plugin.define({
         });
         // Label shows the two headline windows (5h rolling +
         // weekly) when present; tone still follows the tightest.
-        const headline = (current?.windows ?? [])
+        const headline = hardDead
+          ? ""
+          : (current?.windows ?? [])
           .filter(
             (w) =>
               (w.key === "rolling" || w.key === "weekly") &&

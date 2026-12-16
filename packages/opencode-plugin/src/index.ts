@@ -484,12 +484,18 @@ export default Plugin.define({
     if (hostVersion === SUPPORTED_HOST_VERSION) {
       try {
         const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
-        if (typeof rpc?.register === "function") {
+        if (typeof rpc?.register !== "function") {
+          rpcRegistrationError = { kind: "unavailable" };
+        } else {
           rpcRegistration = await (rpc.register as (definition: unknown, handlers: unknown) => Promise<typeof rpcRegistration>)(
             QuotaIndicatorRpc,
             { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
           );
-          if (rpcRegistration !== undefined) registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+          if (rpcRegistration === undefined) {
+            rpcRegistrationError = { kind: "unresolved" };
+          } else {
+            registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+          }
         }
       } catch (err) {
         rpcRegistrationError = { kind: err instanceof Error ? err.name : "Error" };

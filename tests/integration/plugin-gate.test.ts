@@ -76,7 +76,7 @@ interface FixtureState {
 async function setupFixture(
   options: unknown,
   appVersion = "2.5.1",
-  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean },
+  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean },
 ): Promise<FixtureState> {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
   const stateDir = preset?.stateDir ?? join(dir, "state");
@@ -137,6 +137,7 @@ async function setupFixture(
     rpc: {
       register: async (def: { id: string }, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
         if (preset?.failRpc === true) throw new TypeError("rpc unavailable in fixture");
+        if (preset?.rpcUnresolved === true) return undefined as never;
         state.rpcDef = def;
         state.rpcHandlers = handlers;
         return {
@@ -195,6 +196,7 @@ async function setupFixture(
       },
     },
   };
+  if (preset?.noRpc === true) (ctx as { rpc?: unknown }).rpc = undefined;
   const plugin = await loadPlugin();
   const pluginCleanup = await plugin.setup(ctx);
   state.pluginCleanup = pluginCleanup;
@@ -689,6 +691,23 @@ describe("plugin gate wiring (fake ctx)", () => {
       assert.equal(parsed.rpcRegistrationError?.kind, "TypeError");
     } finally {
       fx.cleanup();
+    }
+  });
+
+  test("indicator RPC absence or unresolved registration is reported in status", async () => {
+    for (const [preset, kind] of [
+      [{ noRpc: true }, "unavailable"],
+      [{ rpcUnresolved: true }, "unresolved"],
+    ] as const) {
+      const fx = await setupFixture({ mode: "observe" }, "2.5.1", preset);
+      try {
+        assert.equal(fx.rpcDef, undefined);
+        const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as { rpcRegistrationError?: { kind: string } };
+        assert.equal(parsed.rpcRegistrationError?.kind, kind);
+      } finally {
+        fx.cleanup();
+      }
     }
   });
 

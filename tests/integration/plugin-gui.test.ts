@@ -221,6 +221,36 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     assert.equal(pills[0]?.show({})?.label, "quota inert");
   });
 
+  test("hard-stale state renders quota ? headline and expired rows, no numeric headline", async () => {
+    const stale: QuotaIndicatorState = {
+      ...indicatorState("4000000"),
+      observedAtMs: Date.now() - 7_200_000,
+      publishedAtMs: Date.now() - 7_200_000,
+    };
+    const { pills } = await loadGuiSetup({ indicatorPollSeconds: 10 }, "2.5.1", stale);
+    const shown = pills[0]?.show({});
+    assert.equal(shown?.label, "quota ?");
+    assert.equal(shown?.tone, undefined);
+    assert.ok((shown?.rows ?? []).every((r) => r.detail === "expired" && r.tone === undefined));
+  });
+
+  test("fallback with extreme TTL still yields a consistent host-limits payload", async () => {
+    const { pills } = await loadGuiSetup(
+      { indicatorPollSeconds: 10, indicatorHostFallback: true, usageTtlSeconds: 86400, usageHardStaleSeconds: 20 },
+      "2.5.1",
+      indicatorState("4000000"),
+      {
+        getIndicator: async () => {
+          throw new Error("rpc unavailable");
+        },
+        limits: async () => ({
+          data: { go: { weekly: { percent: 96, limited: false, resetsAt: Date.now() + 3_600_000 } } },
+        }),
+      },
+    );
+    assert.equal(pills[0]?.show({})?.label, "host weekly ≤4.0%");
+  });
+
   test("style off and host drift contribute nothing", async () => {
     const off = await loadGuiSetup({ indicatorStyle: "off" });
     assert.equal(off.pills.length, 0);
