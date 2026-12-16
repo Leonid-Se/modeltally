@@ -15,3 +15,4 @@ export * from "./core/export.js";
 export * from "./core/signals.js";
 export * from "./core/recommend.js";
 export * from "./core/quota-gate.js";
+export * from "./core/quota-indicator.js";

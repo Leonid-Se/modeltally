@@ -327,7 +327,7 @@ export interface GateEvaluation {
   readonly staleAgeMs?: number;
 }
 
-function validGateThresholds(thresholds: unknown): thresholds is GateThresholds {
+export function validGateThresholds(thresholds: unknown): thresholds is GateThresholds {
   if (!isRecord(thresholds)) return false;
   const { warnRemainingPercent: warn, blockRemainingPercent: block } = thresholds;
   return typeof warn === "number" && warn > 0 && warn <= 100 &&

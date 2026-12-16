@@ -61,6 +61,9 @@ interface FixtureState {
   hangSynthetic?: boolean;
   failSynthetic?: boolean;
   syntheticAttempts: number;
+  rpcDef?: { id: string };
+  rpcHandlers?: Record<string, (input: unknown) => Promise<unknown>>;
+  readonly rpcEmitted: Array<{ name: string; data: unknown }>;
   fetchDelay?: Promise<void>;
   putDelay?: Promise<void>;
   removeDelay?: Promise<void>;
@@ -73,7 +76,7 @@ interface FixtureState {
 async function setupFixture(
   options: unknown,
   appVersion = "2.5.1",
-  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean },
+  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean },
 ): Promise<FixtureState> {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
   const stateDir = preset?.stateDir ?? join(dir, "state");
@@ -81,6 +84,7 @@ async function setupFixture(
   const entries = new Map<string, string>();
   const removed: string[] = [];
   const synthetics: FixtureState["synthetics"] = [];
+  const rpcEmitted: FixtureState["rpcEmitted"] = [];
   const tools = new Map<string, FakeToolDef>();
   const state: FixtureState = {
     dir,
@@ -89,6 +93,7 @@ async function setupFixture(
     entries,
     removed,
     synthetics,
+    rpcEmitted,
     tools,
     percent: 10,
     syntheticAttempts: 0,
@@ -129,6 +134,21 @@ async function setupFixture(
     app: { version: appVersion },
     location: { directory: dir },
     options,
+    rpc: {
+      register: async (def: { id: string }, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
+        if (preset?.failRpc === true) throw new TypeError("rpc unavailable in fixture");
+        state.rpcDef = def;
+        state.rpcHandlers = handlers;
+        return {
+          events: {
+            emit: async (name: string, data: unknown) => {
+              rpcEmitted.push({ name, data });
+            },
+          },
+          dispose: async () => {},
+        };
+      },
+    },
     session: {
       hook: async (name: string, cb: CapturedHook["cb"], opts?: Record<string, unknown>) => {
         if (preset?.failHook === (opts === undefined ? "cleanup" : "context")) {
@@ -624,6 +644,82 @@ describe("plugin gate wiring (fake ctx)", () => {
       fx.percent = 97;
       await assert.rejects(scoped.cb(fakeEvent()));
       assert.equal(fx.synthetics.length, 1);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("indicator RPC: registered, emits on evaluation, handler is cache-only", async () => {
+    const fx = await setupFixture({ mode: "observe" });
+    try {
+      assert.equal(fx.rpcDef?.id, "modeltally-indicator");
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      fx.percent = 97;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.rpcEmitted.length, 1);
+      assert.equal(fx.rpcEmitted[0]?.name, "changed");
+      const emitted = fx.rpcEmitted[0]?.data as { decision?: string; action?: string; source?: string };
+      assert.equal(emitted.decision, "block");
+      assert.equal(emitted.action, "observe");
+      assert.equal(emitted.source, "gate");
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      const fetches = fx.fetchCalls;
+      const state = (await handler({})) as { decision?: string; mode?: string };
+      assert.equal(fx.fetchCalls, fetches); // cache-only: no /usage fetch
+      assert.equal(state.decision, "block");
+      assert.equal(state.mode, "observe");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("indicator RPC registration failure is swallowed and the gate still works", async () => {
+    const fx = await setupFixture({ mode: "warn" }, "2.5.1", { failRpc: true });
+    try {
+      const scoped = fx.hooks.find((h) => h.opts !== undefined);
+      assert.ok(scoped);
+      fx.percent = 90;
+      await scoped.cb(fakeEvent());
+      assert.match(fx.entries.get("ses_fixture") ?? "", /quota warning/);
+      assert.equal(fx.rpcEmitted.length, 0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("indicator RPC publishes explicit off and inert states (D2)", async () => {
+    const off = await setupFixture({ mode: "off" });
+    try {
+      const handler = off.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      const state = (await handler({})) as { mode?: string; reason?: string; action?: string };
+      assert.equal(state.mode, "off");
+      assert.equal(state.reason, "mode_off");
+      assert.equal(state.action, "allow");
+    } finally {
+      off.cleanup();
+    }
+    const inert = await setupFixture({ mode: "observe" }, "9.9.9");
+    try {
+      const handler = inert.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      const state = (await handler({})) as { inert?: string; mode?: string };
+      assert.equal(state.inert, "unsupported_host_version");
+    } finally {
+      inert.cleanup();
+    }
+  });
+
+  test("indicator RPC reports registration_failed when hook registration failed", async () => {
+    const fx = await setupFixture({ mode: "observe" }, "2.5.1", { failHook: "context" });
+    try {
+      const handler = fx.rpcHandlers?.["getIndicator"];
+      assert.ok(handler);
+      const state = (await handler({})) as { inert?: string; reason?: string };
+      assert.equal(state.inert, "registration_failed");
+      assert.equal(state.reason, "registration_failed");
     } finally {
       fx.cleanup();
     }

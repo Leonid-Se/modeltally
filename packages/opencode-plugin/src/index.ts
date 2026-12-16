@@ -32,114 +32,16 @@ import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/ad
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
 import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
+import { indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
+import { QuotaIndicatorRpc } from "./rpc-contract.js";
+import { validateOptions, type ResolvedConfig } from "./options.js";
+export { validateOptions } from "./options.js";
 
 export const SUPPORTED_HOST_VERSION = "2.5.1";
 const ENTRY_KEY = "modeltally-quota";
 const NEGATIVE_CACHE_MS = 60_000;
 const KEY_MEMO_MS = 60_000;
 
-interface ResolvedConfig {
-  readonly mode: GateMode;
-  readonly warnRemainingPercent: number;
-  readonly blockRemainingPercent: number;
-  readonly ttlMs: number;
-  readonly hardStaleMs: number;
-  readonly hookBudgetMs: number;
-  readonly goUrl?: string;
-  readonly apiKeyEnv?: string;
-  readonly dbPath?: string;
-}
-
-const KNOWN_OPTIONS = new Set([
-  "mode",
-  "warnRemainingPercent",
-  "blockRemainingPercent",
-  "usageTtlSeconds",
-  "usageHardStaleSeconds",
-  "hookBudgetMs",
-  "goUrl",
-  "apiKeyEnv",
-  "dbPath",
-]);
-
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
-function optNumber(raw: Record<string, unknown>, key: string, fallback: number): number | string {
-  const v = raw[key];
-  if (v === undefined) return fallback;
-  return typeof v === "number" && Number.isFinite(v) ? v : `${key} must be a finite number`;
-}
-
-function optInt(
-  raw: Record<string, unknown>,
-  key: string,
-  fallback: number,
-  min: number,
-  max: number,
-): number | string {
-  const v = optNumber(raw, key, fallback);
-  if (typeof v === "string") return v;
-  if (!Number.isInteger(v) || v < min || v > max) return `${key} must be an integer in [${min}, ${max}]`;
-  return v;
-}
-
-function optString(raw: Record<string, unknown>, key: string): string | undefined | string {
-  const v = raw[key];
-  if (v === undefined) return undefined;
-  return typeof v === "string" && v !== "" ? v : `${key} must be a non-empty string`;
-}
-
-export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonly error: string } {
-  const raw = rawUnknown === undefined ? {} : rawUnknown;
-  if (!isRecord(raw)) return { error: "options must be an object" };
-  for (const key of Object.keys(raw)) {
-    if (!KNOWN_OPTIONS.has(key)) return { error: `unknown option: ${key}` };
-  }
-  const modeRaw = raw["mode"] === undefined ? "warn" : raw["mode"];
-  if (modeRaw !== "warn" && modeRaw !== "block" && modeRaw !== "observe" && modeRaw !== "off") {
-    return { error: "mode must be warn|block|observe|off" };
-  }
-  const warn = optNumber(raw, "warnRemainingPercent", 20);
-  if (typeof warn === "string") return { error: warn };
-  if (!(warn > 0 && warn <= 100)) return { error: "warnRemainingPercent must be in (0, 100]" };
-  const block = optNumber(raw, "blockRemainingPercent", 5);
-  if (typeof block === "string") return { error: block };
-  if (!(block >= 0 && block < warn)) {
-    return { error: "blockRemainingPercent must be >= 0 and < warnRemainingPercent" };
-  }
-  const ttl = optInt(raw, "usageTtlSeconds", 300, 10, 86400);
-  if (typeof ttl === "string") return { error: ttl };
-  const hard = optInt(raw, "usageHardStaleSeconds", 3600, 11, 604800);
-  if (typeof hard === "string") return { error: hard };
-  if (hard <= ttl) return { error: "usageHardStaleSeconds must be > usageTtlSeconds" };
-  const budget = optInt(raw, "hookBudgetMs", 3000, 100, 30000);
-  if (typeof budget === "string") return { error: budget };
-  const goUrl = optString(raw, "goUrl");
-  if (typeof goUrl === "string" && raw["goUrl"] !== undefined && goUrl === "goUrl must be a non-empty string") {
-    return { error: goUrl };
-  }
-  const apiKeyEnv = optString(raw, "apiKeyEnv");
-  if (typeof apiKeyEnv === "string" && raw["apiKeyEnv"] !== undefined && apiKeyEnv === "apiKeyEnv must be a non-empty string") {
-    return { error: apiKeyEnv };
-  }
-  const dbPath = optString(raw, "dbPath");
-  if (typeof dbPath === "string" && raw["dbPath"] !== undefined && dbPath === "dbPath must be a non-empty string") {
-    return { error: dbPath };
-  }
-  return {
-    mode: modeRaw,
-    warnRemainingPercent: warn,
-    blockRemainingPercent: block,
-    ttlMs: ttl * 1000,
-    hardStaleMs: hard * 1000,
-    hookBudgetMs: budget,
-    ...(typeof goUrl === "string" && raw["goUrl"] !== undefined ? { goUrl } : {}),
-    ...(typeof apiKeyEnv === "string" && raw["apiKeyEnv"] !== undefined ? { apiKeyEnv } : {}),
-    ...(typeof dbPath === "string" && raw["dbPath"] !== undefined ? { dbPath } : {}),
-  };
-}
 
 function safeIso(ts: number): string {
   try {
@@ -380,6 +282,13 @@ export default Plugin.define({
           thresholds,
         }),
       );
+      publishIndicator(indicatorFromEvaluation(evaluation, {
+        mode: settings.mode,
+        thresholds,
+        ttlMs: settings.ttlMs,
+        hardStaleMs: settings.hardStaleMs,
+        publishedAtMs: nowMs,
+      }));
       return { evaluation, appended };
     }
 
@@ -464,6 +373,99 @@ export default Plugin.define({
     }
 
     const registrations: Array<{ dispose?: () => Promise<void> | void }> = [];
+
+    // Indicator publisher (tui-quota-indicator §5b/5c): one RPC
+    // contract serves every UI part; the handler is cache-only
+    // (the status tool's path) and never fetches. Registration is
+    // best-effort and happens even when inert/off (decision D2:
+    // publish an explicit off/inert state); failures never touch
+    // the gate.
+    let rpcRegistration: { events: { emit: (...args: never[]) => Promise<void> } } | undefined;
+    function publishIndicator(state: QuotaIndicatorState): void {
+      try {
+        void rpcRegistration?.events.emit(...(["changed", state] as never[]))?.catch(() => {});
+      } catch {
+        // Best-effort: emit failures never reach the hook.
+      }
+    }
+    function unavailableIndicator(
+      inert: string | undefined,
+      mode: GateMode,
+      thresholds: { warnRemainingPercent: number; blockRemainingPercent: number },
+      ttlMs: number,
+      hardStaleMs: number,
+      nowMs: number,
+    ): QuotaIndicatorState {
+      return {
+        v: 1,
+        source: "gate",
+        mode,
+        ...(inert !== undefined ? { inert } : {}),
+        decision: "allow",
+        action: "allow",
+        reason: inert ?? (mode === "off" ? "mode_off" : "quota_unknown"),
+        partialBlind: false,
+        windows: [],
+        thresholds,
+        ttlMs,
+        hardStaleMs,
+        publishedAtMs: nowMs,
+      };
+    }
+    async function buildIndicatorFromCache(nowMs: number): Promise<QuotaIndicatorState> {
+      const thresholds = config !== undefined
+        ? { warnRemainingPercent: config.warnRemainingPercent, blockRemainingPercent: config.blockRemainingPercent }
+        : { warnRemainingPercent: 20, blockRemainingPercent: 5 };
+      const ttlMs = config?.ttlMs ?? 300_000;
+      const hardStaleMs = config?.hardStaleMs ?? 3_600_000;
+      if (inertReason !== undefined || config === undefined) {
+        return unavailableIndicator(inertKind, config?.mode ?? "off", thresholds, ttlMs, hardStaleMs, nowMs);
+      }
+      if (config.mode === "off") {
+        return unavailableIndicator(undefined, "off", thresholds, ttlMs, hardStaleMs, nowMs);
+      }
+      if (disposed) {
+        return unavailableIndicator("disposed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
+      }
+      if (registrationError !== undefined) {
+        return unavailableIndicator("registration_failed", config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
+      }
+      try {
+        const { identity } = await resolveKey(nowMs);
+        const entry = await cache.load(identity, nowMs, config.ttlMs, NEGATIVE_CACHE_MS);
+        const result = snapshotFromCacheEntry(entry, identity, nowMs, config.hardStaleMs, config.ttlMs);
+        const evaluation = evaluateUsageGate({
+          ...(result?.snapshot !== undefined ? { snapshot: result.snapshot } : {}),
+          nowMs,
+          thresholds,
+          policy: GO_QUOTA_POLICY,
+          ttlMs: config.ttlMs,
+          ...(result?.staleAgeMs !== undefined ? { staleAgeMs: result.staleAgeMs } : {}),
+        });
+        return indicatorFromEvaluation(evaluation, {
+          mode: config.mode,
+          thresholds,
+          ttlMs: config.ttlMs,
+          hardStaleMs: config.hardStaleMs,
+          publishedAtMs: nowMs,
+        });
+      } catch {
+        return unavailableIndicator(undefined, config.mode, thresholds, ttlMs, hardStaleMs, nowMs);
+      }
+    }
+    try {
+      const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
+      if (typeof rpc?.register === "function") {
+        rpcRegistration = await (rpc.register as (definition: unknown, handlers: unknown) => Promise<typeof rpcRegistration>)(
+          QuotaIndicatorRpc,
+          { getIndicator: async () => buildIndicatorFromCache(Date.now()) },
+        );
+        if (rpcRegistration !== undefined) registrations.push(rpcRegistration as { dispose?: () => Promise<void> | void });
+      }
+    } catch (err) {
+      console.error(`[modeltally] indicator rpc registration failed: ${err instanceof Error ? err.name : "Error"}`);
+    }
+
     let registrationError: { hook: "context" | "cleanup"; kind: string } | undefined;
     function hookRegistrationFailed(hook: "context" | "cleanup", err: unknown) {
       const kind = err instanceof Error ? err.name : "Error";

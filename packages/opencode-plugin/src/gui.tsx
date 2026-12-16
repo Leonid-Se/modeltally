@@ -1,0 +1,168 @@
+// GUI part (tui-quota-indicator §5c): a ComposerPill above the
+// session composer showing the gate's remaining quota bound as
+// digits (decision D4). Data comes only from the server part's
+// indicator RPC (cache-only there) — this part never fetches
+// /usage, never reads keys or files. Host limits are an opt-in
+// labelled fallback (`indicatorHostFallback`, default off) and
+// never overwrite a gate answer, whenever it lands.
+
+import { Plugin, ComposerPill } from "@opencode/plugin/gui";
+import { createSignal, onCleanup } from "solid-js";
+import {
+  formatBoundPercent,
+  indicatorFromLimits,
+  indicatorView,
+  isQuotaIndicatorState,
+  type HostLimitsInfo,
+  type QuotaIndicatorState,
+} from "../../../src/core/quota-indicator.js";
+import { validateOptions } from "./options.js";
+import { QuotaIndicatorRpc } from "./rpc-contract.js";
+
+// Mirrors SUPPORTED_HOST_VERSION in the server entry (kept local
+// so the bundle never imports the server entry).
+const SUPPORTED_HOST_VERSION = "2.5.1";
+
+export default Plugin.define({
+  setup(ctx) {
+    if (ctx.app.version !== SUPPORTED_HOST_VERSION) return;
+    const validated = validateOptions(ctx.options);
+    if ("error" in validated || validated.indicatorStyle === "off") return;
+    const config = validated;
+
+    const [state, setState] = createSignal<QuotaIndicatorState | undefined>(undefined);
+    const [answered, setAnswered] = createSignal(false);
+    const [nowTick, setNowTick] = createSignal(Date.now());
+    let answeredByGate = false;
+    let lastGatePublishedAtMs = -1;
+    let inFlight = false;
+    let stopped = false;
+
+    const applyState = (next: QuotaIndicatorState, byGate: boolean) => {
+      if (stopped) return;
+      if (byGate) {
+        // Older RPC answers must not overwrite newer events.
+        if (next.publishedAtMs < lastGatePublishedAtMs) return;
+        lastGatePublishedAtMs = next.publishedAtMs;
+        answeredByGate = true;
+      } else if (answeredByGate) {
+        // A late fallback answer never replaces gate state.
+        return;
+      }
+      setState(next);
+      setAnswered(true);
+    };
+
+    const refresh = async () => {
+      if (inFlight || stopped) return;
+      inFlight = true;
+      try {
+        const raw: unknown = await ctx.client.rpc(QuotaIndicatorRpc).getIndicator({});
+        if (isQuotaIndicatorState(raw)) {
+          applyState(raw, true);
+          return;
+        }
+        throw new Error("invalid indicator payload");
+      } catch {
+        if (!answeredByGate && config.indicatorHostFallback && !stopped) {
+          try {
+            const out = (await ctx.client.experimental.usage.limits()) as { data?: HostLimitsInfo | null } | null;
+            applyState(
+              indicatorFromLimits(out?.data ?? undefined, {
+                nowMs: Date.now(),
+                thresholds: {
+                  warnRemainingPercent: config.warnRemainingPercent,
+                  blockRemainingPercent: config.blockRemainingPercent,
+                },
+              }),
+              false,
+            );
+          } catch {
+            // Fallback unavailable: stay pending/hidden (D3).
+          }
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    let unsubscribe: (() => void) | undefined;
+    try {
+      unsubscribe = ctx.client.rpc(QuotaIndicatorRpc).events.on("changed", (event) => {
+        const next: unknown = event.data;
+        if (isQuotaIndicatorState(next)) applyState(next, true);
+      });
+    } catch {
+      // Poll backstop below still refreshes.
+    }
+
+    void refresh();
+    const pollTimer = setInterval(() => void refresh(), config.indicatorPollSeconds * 1000);
+    (pollTimer as { unref?: () => void }).unref?.();
+    // Reactive clock: window death (reset/TTL/hard-stale) must be
+    // re-rendered even when every poll keeps failing.
+    const clockTimer = setInterval(() => setNowTick(Date.now()), 1000);
+    (clockTimer as { unref?: () => void }).unref?.();
+    onCleanup(() => {
+      stopped = true;
+      clearInterval(pollTimer);
+      clearInterval(clockTimer);
+      try {
+        unsubscribe?.();
+      } catch {
+        // Already gone host-side.
+      }
+    });
+
+    ctx.add(ComposerPill, {
+      id: "quota",
+      show: () => {
+        if (!answered()) return undefined; // D3: no source ever answered -> hidden
+        const current = state();
+        const now = nowTick();
+        const view = indicatorView(current, now);
+        const tone =
+          view.tone === "block" ? "danger" : view.tone === "warn" ? "warning" : view.tone === "ok" ? "success" : undefined;
+        const ageMs = current?.observedAtMs !== undefined ? now - current.observedAtMs : undefined;
+        const rows = (current?.windows ?? []).map((w) => {
+          const dead =
+            (w.resetsAtMs !== undefined && w.resetsAtMs <= now) ||
+            (w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs);
+          return {
+            id: w.key,
+            label: w.key,
+            detail:
+              w.remainingBoundScaled !== undefined && !dead
+                ? `≤${formatBoundPercent(BigInt(w.remainingBoundScaled))}` +
+                  (w.resetsAtMs !== undefined ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}` : "")
+                : dead
+                  ? "expired"
+                  : w.state,
+          };
+        });
+        // Label shows the two headline windows (5h rolling +
+        // weekly) when present; tone still follows the tightest.
+        const headline = (current?.windows ?? [])
+          .filter(
+            (w) =>
+              (w.key === "rolling" || w.key === "weekly") &&
+              w.remainingBoundScaled !== undefined &&
+              (w.state === "usable" || w.state === "fresh_no_reset") &&
+              (w.resetsAtMs === undefined || w.resetsAtMs > now) &&
+              !(w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs),
+          )
+          .sort((a, b) => (a.key === "rolling" ? -1 : b.key === "rolling" ? 1 : 0))
+          .map((w) => `${w.key === "rolling" ? "5h" : "weekly"} ≤${formatBoundPercent(BigInt(w.remainingBoundScaled!))}`)
+          .join(" · ");
+        const suffix = view.kind === "partial" ? " · partial" : view.kind === "stale" ? " · stale" : "";
+        const label = headline !== "" ? `${current?.source === "host-limits" ? "host " : ""}${headline}${suffix}` : view.textLabel;
+        return {
+          label,
+          title: view.textLabel,
+          ...(tone !== undefined ? { tone } : {}),
+          ...(rows.length > 0 ? { rows } : {}),
+        };
+      },
+    });
+  },
+});
