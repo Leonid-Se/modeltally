@@ -1791,6 +1791,100 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     }
   });
 
+  test("alias-only owner survives storage round-trip and keeps shared alias ambiguous (Terra PR #11 P1)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-only-owner-sidecar.db");
+    const fetchedAtMs = Date.UTC(2026, 0, 2);
+    const snapshot = {
+      id: createUlid(fetchedAtMs, new Uint8Array(10).fill(41)),
+      sourceKind: "go" as const,
+      sourceUrl: "test://privacy-seed",
+      fetchedAtMs,
+      contentHash: "privacy-seed-alias-only-owner",
+      models: [
+        {
+          providerId: "opencode-go", modelId: "a", aliases: ["shared"],
+          rates: [], timeMultipliers: [],
+          privacy: { training: false, zdr: true },
+        },
+        {
+          providerId: "opencode-go", modelId: "b", aliases: ["shared"],
+          rates: [], timeMultipliers: [],
+        },
+      ],
+    };
+    const before = privacyAttributesFor([snapshot], "opencode-go", "shared");
+    assert.equal(before.group, "UNK");
+    assert.equal(before.classificationReason, "alias_ambiguous");
+    const store = openSidecar(sidecarPath, { create: true });
+    store.database.transaction((tx) => {
+      store.store.saveSnapshot(tx, snapshot);
+    });
+    store.database.close();
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(snaps.length, 1);
+      const models = snaps[0]!.models;
+      assert.deepEqual(models.map((m) => m.modelId), ["a", "b"]);
+      const b = models.find((m) => m.modelId === "b");
+      assert.deepEqual(b?.aliases, ["shared"]);
+      assert.deepEqual(b?.rates, []);
+      assert.equal(b?.privacy, undefined);
+      // Both owners still claim `shared`: strict resolution stays UNK
+      // rather than collapsing to A's ZDR+ privacy.
+      const after = privacyAttributesFor(snaps, "opencode-go", "shared");
+      assert.equal(after.group, "UNK");
+      assert.equal(after.classificationReason, "alias_ambiguous");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "a").group, "ZDR+");
+      const latest = opened.database.transaction((tx) => opened.store.listLatestSnapshots(tx));
+      const afterLatest = privacyAttributesFor(latest, "opencode-go", "shared");
+      assert.equal(afterLatest.group, "UNK");
+      assert.equal(afterLatest.classificationReason, "alias_ambiguous");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("canonicalId-only alias-only owner survives without inventing a canonical model (Terra PR #11 P1)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-only-canonical-owner-sidecar.db");
+    const snapshot = {
+      id: createUlid(Date.UTC(2026, 0, 2), new Uint8Array(10).fill(42)),
+      sourceKind: "go" as const,
+      sourceUrl: "test://privacy-seed",
+      fetchedAtMs: Date.UTC(2026, 0, 2),
+      contentHash: "privacy-seed-alias-only-canonical-owner",
+      models: [{
+        providerId: "opencode-go", modelId: "ghost", canonicalId: "canonical-ghost",
+        aliases: ["ghost-alias"], rates: [], timeMultipliers: [],
+      }],
+    };
+    const store = openSidecar(sidecarPath, { create: true });
+    store.database.transaction((tx) => {
+      store.store.saveSnapshot(tx, snapshot);
+    });
+    store.database.close();
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(snaps.length, 1);
+      const models = snaps[0]!.models;
+      // Only the stamped owner exists; canonical_model_id is not
+      // materialized as a separate model.
+      assert.deepEqual(models.map((m) => m.modelId), ["ghost"]);
+      assert.equal(models[0]?.canonicalId, "canonical-ghost");
+      assert.deepEqual(models[0]?.aliases, ["ghost-alias"]);
+      assert.deepEqual(models[0]?.rates, []);
+      assert.equal(models[0]?.privacy, undefined);
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical-ghost").group, "UNK");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "ghost-alias").group, "UNK");
+      assert.equal(resolveCatalogModel(snaps[0]!, "opencode-go", "canonical-ghost")?.modelId, "ghost");
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("canonicalId-only entry keeps its extra aliases after storage round-trip (Terra re-check)", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "alias-canonical-sidecar.db");

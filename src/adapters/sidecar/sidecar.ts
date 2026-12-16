@@ -999,18 +999,26 @@ export class SqliteSidecar implements SidecarStorePort {
       // Alias rows are owner-stamped: (owner, alias, canonical).
       // The row with alias == owner carries the owner's
       // canonicalId; every other row adds the alias to the
-      // owner's aliases. Entries are only updated in place —
-      // never created here — so pricing keeps returning the
-      // rate-carrying entry, an alias claimed by two owners
-      // stays ambiguous for strict resolvers, and an alias of a
-      // TRN entry can never migrate to a separate canonical
-      // entry. Rows exported before owner stamping have no
-      // owner_model_id; fall back to the canonical target.
+      // owner's aliases. An owner-stamped row whose owner has no
+      // other attributes still materializes a minimal entry for
+      // that owner (no invented rates/privacy/usage/multiplier):
+      // dropping it would let an alias shared with an
+      // attribute-less model resolve unambiguously to the other
+      // owner. Ownerless rows never create a model from the
+      // canonical target. Existing owners are updated in place, so
+      // pricing keeps returning the rate-carrying entry and a
+      // canonicalId target is never materialized as a separate
+      // model.
       for (const a of aliasRows) {
-        const ownerId = String(a["owner_model_id"] ?? a["canonical_model_id"]);
-        const ownerKey = key(a["provider_id"], ownerId);
-        const owner = modelMap.get(ownerKey);
-        if (owner === undefined) continue;
+        const stampedOwner = a["owner_model_id"];
+        const ownerId = String(stampedOwner ?? a["canonical_model_id"]);
+        const providerId = String(a["provider_id"]);
+        const ownerKey = key(providerId, ownerId);
+        let owner = modelMap.get(ownerKey);
+        if (owner === undefined) {
+          if (stampedOwner === undefined || stampedOwner === null) continue;
+          owner = ensure(providerId, ownerId);
+        }
         const alias = String(a["alias"]);
         if (alias === owner.modelId) {
           const canonicalId = String(a["canonical_model_id"]);

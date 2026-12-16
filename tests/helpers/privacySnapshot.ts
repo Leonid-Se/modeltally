@@ -15,7 +15,7 @@ export function seedPrivacySnapshot(
       readonly modelId: string;
       readonly canonicalId?: string;
       readonly aliases?: readonly string[];
-      readonly privacy: {
+      readonly privacy?: {
         readonly training?: boolean;
         readonly zdr?: boolean;
         readonly limitedRegions?: boolean;
@@ -40,7 +40,7 @@ export function seedPrivacySnapshot(
           aliases: m.aliases ?? [],
           rates: [],
           timeMultipliers: [],
-          privacy: m.privacy,
+          ...(m.privacy !== undefined ? { privacy: m.privacy } : {}),
         })),
       });
     });
