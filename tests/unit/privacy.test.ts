@@ -35,13 +35,16 @@ function snapshot(partial: {
   readonly id: string;
   readonly sourceKind?: CatalogSnapshot["sourceKind"];
   readonly fetchedAtMs?: number;
+  readonly lastSeenAtMs?: number;
   readonly models: CatalogSnapshot["models"];
 }): CatalogSnapshot {
+  const seed = partial.id.split("").reduce((acc, c) => acc + c.charCodeAt(0) % 256, 0) % 255 + 1;
   return {
-    id: createUlid(partial.fetchedAtMs ?? NOW - 1000, new Uint8Array(10).fill(1)),
+    id: createUlid(partial.fetchedAtMs ?? NOW - 1000, new Uint8Array(10).fill(seed)),
     sourceKind: partial.sourceKind ?? "go",
     sourceUrl: "test://privacy",
     fetchedAtMs: partial.fetchedAtMs ?? NOW - 1000,
+    ...(partial.lastSeenAtMs !== undefined ? { lastSeenAtMs: partial.lastSeenAtMs } : {}),
     contentHash: `hash-${partial.id}`,
     models: partial.models,
   };
@@ -94,6 +97,32 @@ describe("privacyAttributesFor (snapshot selection)", () => {
       goSnapshot("snap-new", NOW - 1000, { training: false, zdr: true }),
     ];
     assert.equal(privacyAttributesFor(snaps, "opencode-go", "m-zdrplus").group, "ZDR+");
+  });
+
+  test("refetched older content (lastSeen newer) beats newer fetchedAt (Terra)", () => {
+    // A: TRN content first fetched at t-5000, seen again at t-1000.
+    // B: ZDR+ content fetched at t-3000. Current catalog is A.
+    const a = snapshot({
+      id: "snap-a", fetchedAtMs: NOW - 5000, lastSeenAtMs: NOW - 1000,
+      models: [{ providerId: "opencode-go", modelId: "m-zdrplus", aliases: [], rates: [], timeMultipliers: [], privacy: { training: true, zdr: false } }],
+    });
+    const b = goSnapshot("snap-b", NOW - 3000, { training: false, zdr: true });
+    const c = privacyAttributesFor([b, a], "opencode-go", "m-zdrplus");
+    assert.equal(c.group, "TRN");
+    assert.equal(c.snapshot?.lastSeenAtMs, NOW - 1000);
+  });
+
+  test("equal seen/fetched tie-break is deterministic by snapshot id", () => {
+    const a = snapshot({
+      id: "snap-a", fetchedAtMs: NOW - 1000, lastSeenAtMs: NOW - 1000,
+      models: [{ providerId: "opencode-go", modelId: "m-zdrplus", aliases: [], rates: [], timeMultipliers: [], privacy: { training: false, zdr: true } }],
+    });
+    const b = snapshot({
+      id: "snap-b", fetchedAtMs: NOW - 1000, lastSeenAtMs: NOW - 1000,
+      models: [{ providerId: "opencode-go", modelId: "m-zdrplus", aliases: [], rates: [], timeMultipliers: [], privacy: { training: true, zdr: false } }],
+    });
+    assert.equal(privacyAttributesFor([a, b], "opencode-go", "m-zdrplus").group, "TRN");
+    assert.equal(privacyAttributesFor([b, a], "opencode-go", "m-zdrplus").group, "TRN");
   });
 
   test("model absent from newest snapshot -> UNK, no older fallback", () => {
@@ -182,6 +211,23 @@ describe("resolvePrivacyPolicy", () => {
     assert.deepEqual(p2.levelFor("ZDR-"), { level: "shadow", source: "builtin" });
   });
 
+  test("inference ties resolve by fixed group order (ZDR+ first)", () => {
+    const p = resolvePrivacyPolicy(
+      [{ groups: { "ZDR+": "deny", "ZDR-": "shadow" } }],
+      [cls("ZDR+"), cls("ZDR-")],
+    );
+    assert.deepEqual(p.levelFor("TRN"), { level: "deny", source: "most_numerous" });
+  });
+
+  test("exact ZDR30 label key beats the ZDR<n> family key", () => {
+    const p = resolvePrivacyPolicy(
+      [{ groups: { "ZDR<n>": "deny", ZDR30: "advise" } }],
+      [],
+    );
+    assert.deepEqual(p.levelFor("ZDR<n>", "ZDR30"), { level: "advise", source: "explicit" });
+    assert.deepEqual(p.levelFor("ZDR<n>", "ZDR7"), { level: "deny", source: "explicit" });
+  });
+
   test("explicit UNK advise is honoured", () => {
     const p = resolvePrivacyPolicy([{ groups: { UNK: "advise" } }], []);
     assert.deepEqual(p.levelFor("UNK"), { level: "advise", source: "explicit" });
@@ -260,6 +306,42 @@ describe("computeEligibleRecommendations", () => {
       privacyLayers: [{ groups: { "ZDR+": "advise" } }],
     });
     assert.equal(explicit.groups[0]?.status, "advise");
+    const explicitDefault = computeEligibleRecommendations(untagged, NOW, {
+      snapshots: snapsZdrPlus,
+      privacyLayers: [{ default: "advise" }],
+    });
+    assert.equal(explicitDefault.groups[0]?.status, "advise");
+    assert.equal(explicitDefault.groups[0]?.privacy?.source, "default");
+  });
+
+  test("inference population counts each distinct model once across variants", () => {
+    const snaps = [snapshot({
+      id: "snap-multi",
+      models: [
+        { providerId: "opencode-go", modelId: "m-zdrminus", aliases: [], rates: [], timeMultipliers: [], privacy: { training: false, zdr: false } },
+        { providerId: "opencode-go", modelId: "m-zdrplus", aliases: [], rates: [], timeMultipliers: [], privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "m-trn", aliases: [], rates: [], timeMultipliers: [], privacy: { training: true, zdr: false } },
+      ],
+    })];
+    const outcomes = [
+      outcome({ modelId: "m-zdrminus", variant: "v1" }), outcome({ modelId: "m-zdrminus", variant: "v1" }),
+      outcome({ modelId: "m-zdrminus", variant: "v2" }), outcome({ modelId: "m-zdrminus", variant: "v2" }),
+      ...twoSuccesses("m-zdrplus"),
+      ...twoSuccesses("m-trn"),
+    ];
+    const r = computeEligibleRecommendations(outcomes, NOW, {
+      snapshots: snaps,
+      privacyLayers: [{ groups: { "ZDR+": "deny", "ZDR-": "shadow" } }],
+    });
+    // Deduped counts tie 1-1-1; fixed order makes ZDR+ (deny) the
+    // inference source, so TRN is denied via most_numerous.
+    // Without dedupe ZDR- (2 variants) would win and TRN would be shadow.
+    const trn = r.deniedGroups.find((g) => g.modelId === "m-trn");
+    assert.equal(trn?.privacy?.source, "most_numerous");
+    assert.equal(trn?.privacy?.level, "deny");
+    assert.ok(r.groups.filter((g) => g.modelId === "m-zdrminus").every(
+      (g) => g.privacy?.group === "ZDR-" && g.status === "shadow",
+    ));
   });
 
   test("explicit UNK advise honoured end-to-end", () => {

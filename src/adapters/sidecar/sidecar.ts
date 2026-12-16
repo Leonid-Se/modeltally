@@ -868,6 +868,34 @@ export class SqliteSidecar implements SidecarStorePort {
       tx,
       "SELECT id, source_kind, source_url, fetched_at, last_seen_at, content_hash FROM price_snapshot ORDER BY fetched_at ASC",
     );
+    return this.hydrateSnapshots(tx, snaps);
+  }
+
+  listLatestSnapshots(tx: StorageTransaction): CatalogSnapshot[] {
+    const picked = this.all(
+      tx,
+      `SELECT id FROM (
+         SELECT id, ROW_NUMBER() OVER (
+           PARTITION BY source_kind
+           ORDER BY COALESCE(last_seen_at, fetched_at) DESC, fetched_at DESC, id DESC
+         ) AS rn FROM price_snapshot
+       ) WHERE rn = 1`,
+    );
+    if (picked.length === 0) return [];
+    const ids = picked.map((r) => String(r["id"]));
+    const snaps = this.all(
+      tx,
+      `SELECT id, source_kind, source_url, fetched_at, last_seen_at, content_hash
+       FROM price_snapshot WHERE id IN (${ids.map(() => "?").join(", ")}) ORDER BY fetched_at ASC`,
+      ids,
+    );
+    return this.hydrateSnapshots(tx, snaps);
+  }
+
+  private hydrateSnapshots(
+    tx: StorageTransaction,
+    snaps: ReadonlyArray<Record<string, SqlValue>>,
+  ): CatalogSnapshot[] {
     const out: CatalogSnapshot[] = [];
     for (const snap of snaps) {
       const snapshotId = String(snap["id"]) as EntityId;
@@ -958,6 +986,24 @@ export class SqliteSidecar implements SidecarStorePort {
               : {}),
           },
         });
+      }
+      // Reattach alias ids to the canonical model entry when that
+      // entry exists in the row-built map; the alias entry itself
+      // keeps its canonicalId (set in ensure above). Never creates
+      // a canonical entry out of thin air: resolveCatalogModel must
+      // keep returning the rate-carrying alias entry, not an empty
+      // canonical shell.
+      for (const a of aliasRows) {
+        const canonicalKey = key(a["provider_id"], a["canonical_model_id"]);
+        const target = modelMap.get(canonicalKey);
+        const alias = String(a["alias"]);
+        if (
+          target !== undefined &&
+          alias !== String(a["canonical_model_id"]) &&
+          !target.aliases.includes(alias)
+        ) {
+          modelMap.set(canonicalKey, { ...target, aliases: [...target.aliases, alias] });
+        }
       }
       out.push({
         id: snapshotId,

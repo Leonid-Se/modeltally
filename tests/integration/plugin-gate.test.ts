@@ -1034,6 +1034,80 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("status recommend applies the privacy plugin option and reports deniedGroups", async () => {
+    const sidecarDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-priv-"));
+    const sidecarPath = join(sidecarDir, "sidecar.db");
+    const opened = createSidecar(sidecarPath);
+    opened.database.transaction((tx) => {
+      opened.store.saveSnapshot(tx, {
+        id: createUlid(Date.now(), randomBytes(10)),
+        sourceKind: "go",
+        sourceUrl: "test://privacy-seed",
+        fetchedAtMs: Date.now(),
+        contentHash: `privacy-seed-${randomBytes(4).toString("hex")}`,
+        models: [{
+          providerId: "opencode-go",
+          modelId: "trainy",
+          aliases: [],
+          rates: [],
+          timeMultipliers: [],
+          privacy: { training: true, zdr: false },
+        }],
+      });
+      for (let i = 0; i < 2; i++) {
+        opened.store.recordOutcome(tx, {
+          id: createUlid(Date.now(), randomBytes(10)),
+          recordedAtMs: Date.now(),
+          providerId: "opencode-go",
+          modelId: "trainy",
+          verdict: "success",
+          source: "manual",
+          signal: "manual_mark",
+          taskClass: "coding",
+        });
+      }
+    });
+    opened.database.close();
+    try {
+      const deniedFx = await setupFixture({ mode: "observe" }, "2.5.1", { dbPath: sidecarPath });
+      try {
+        const out = await deniedFx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as {
+          recommend: {
+            groups: Array<Record<string, unknown>>;
+            deniedGroups: Array<{ privacy?: { group?: string } }>;
+          };
+        };
+        assert.equal(parsed.recommend.groups.length, 0);
+        assert.equal(parsed.recommend.deniedGroups.length, 1);
+        assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "TRN");
+      } finally {
+        deniedFx.cleanup();
+      }
+      const shadowFx = await setupFixture(
+        { mode: "observe", privacy: { groups: { TRN: "shadow" } } },
+        "2.5.1",
+        { dbPath: sidecarPath },
+      );
+      try {
+        const out = await shadowFx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as {
+          recommend: {
+            groups: Array<{ status?: string; privacy?: { group?: string; reason?: string } }>;
+            deniedGroups: unknown[];
+          };
+        };
+        assert.equal(parsed.recommend.deniedGroups.length, 0);
+        assert.equal(parsed.recommend.groups[0]?.status, "shadow");
+        assert.equal(parsed.recommend.groups[0]?.privacy?.reason, "policy_shadow");
+      } finally {
+        shadowFx.cleanup();
+      }
+    } finally {
+      rmSync(sidecarDir, { recursive: true, force: true });
+    }
+  });
+
   test("journal write failure never breaks the hook", async () => {
     const blockerDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-block-"));
     const blocker = join(blockerDir, "blocker-file");

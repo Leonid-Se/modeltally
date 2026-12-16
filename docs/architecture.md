@@ -281,8 +281,9 @@ for `peak_multiplier` (separate decision, with partial pricing).
   unknown/denied, never as permission (retention is the boolean ZDR
   flag today; "region" is the boolean limited-region flag). An untagged
   group has no task class to evaluate against: it must not advise
-  unless an explicit default privacy policy provides the applicable
-  rules (missing attributes remain unknown/denied). The untagged
+  unless an explicit owner privacy setting (a per-group level or
+  the default) provides the applicable rules (missing attributes
+  remain unknown/denied). The untagged
   aggregate remains diagnostic and is not an advise result. The
   local database may hold session titles and paths; exports and
   fixtures are sanitized.
@@ -311,7 +312,9 @@ for `peak_multiplier` (separate decision, with partial pricing).
   labels (not industry terms; ZDR alone covers retention only):
   `ZDR+` (retained 0 days, does not train), `ZDR<n>` (retained
   n days, does not train; needs a retention-days attribute the
-  catalogs do not carry yet — today only the boolean exists),
+  catalogs do not carry yet — today only the boolean exists, so
+  `ZDR<n>`/`ZDR30` config keys are accepted and reserved but
+  currently inert),
   `ZDR-` (retained, does not train, period unknown), `TRN`
   (trains on request data; retention as the provider states,
   e.g. "Not ZDR" contributor tiers), `UNK` (attributes unknown;
@@ -319,9 +322,12 @@ for `peak_multiplier` (separate decision, with partial pricing).
   separate attribute already gated upstream by the host. The
   owner configures, per group, whether models may be advised,
   only shown, or denied — scoped global default → project/
-  workspace → session, with task class as an additional dimension
-  once a classifier exists; unset settings fall back to the
-  policy of the most numerous group (the host restrictions above
+  workspace → session (session scope deferred in v1: the CLI
+  reads its config-file layer, the plugin its host-resolved
+  options layer; neither re-implements host config discovery),
+  with task class as an additional dimension once a classifier
+  exists; unset settings fall back to the policy of the most
+  numerous explicitly configured group (the host restrictions above
   remain the hard backstop a conservative user sets there, not
   here). Built-in levels when nothing is configured: `ZDR+`
   advise, `ZDR<n>`/`ZDR-` shadow, `TRN`/`UNK` deny; inference

@@ -189,31 +189,35 @@ function openCli(args: Args): {
     cwd: process.cwd(),
     exists: existsSync,
   });
-  // Dry-run previews (ingest / signals compute) open the sidecar
-  // read-only: no file creation, no migration, no device creation —
-  // a preview must truly write nothing.
+  // Dry-run previews (ingest / signals compute) and the read-only
+  // recommend query open the sidecar read-only: no file creation,
+  // no migration, no device creation — a preview/query must truly
+  // write nothing.
   const commandName = args.positionals[0] ?? "";
   const subName = args.positionals[1] ?? "";
+  const isRecommend = commandName === "recommend";
   const dryRunReadOnly =
     hasFlag(args, "dry-run") &&
     (commandName === "ingest" || commandName === "sync" || (commandName === "signals" && subName === "compute"));
   let opened: OpenedSidecar;
   let deviceId: DeviceId;
-  if (dryRunReadOnly) {
+  if (isRecommend || dryRunReadOnly) {
     if (!existsSync(resolved.sidecarDbPath)) {
       throw new Error(
-        `dry-run: sidecar does not exist: ${resolved.sidecarDbPath} (nothing written; run ingest first)`,
+        `${isRecommend ? "recommend" : "dry-run"}: sidecar does not exist: ${resolved.sidecarDbPath} (nothing written; run ingest first)`,
       );
     }
     opened = openSidecar(resolved.sidecarDbPath, { create: false, readOnly: true });
     const existing = opened.database.transaction((tx) => opened.store.deviceId(tx));
-    if (existing === undefined) {
+    if (existing === undefined && !isRecommend) {
       opened.database.close();
       throw new Error(
         "dry-run: sidecar has no device identity (nothing written; run a normal command first)",
       );
     }
-    deviceId = existing;
+    // recommend never uses deviceId; a placeholder avoids writing
+    // a device row just to satisfy the return type.
+    deviceId = existing ?? ("" as DeviceId);
   } else {
     opened = openSidecar(resolved.sidecarDbPath, { create: true });
     deviceId = ensureDevice(opened);
@@ -1411,12 +1415,13 @@ async function main(): Promise<void> {
     if (command === "recommend") {
       const { outcomes, snapshots } = opened.database.transaction((tx) => ({
         outcomes: opened.store.listOutcomes(tx, 100_001),
-        snapshots: opened.store.listSnapshots(tx),
+        snapshots: opened.store.listLatestSnapshots(tx),
       }));
       const outcomesTruncated = outcomes.length > 100_000;
       const taskFilter = flag(args, "task-class");
       const { groups, deniedGroups, untaggedFailures } = computeEligibleRecommendations(outcomes, Date.now(), {
         snapshots,
+        ...(config.providerAliases !== undefined ? { providerAliases: config.providerAliases } : {}),
         ...(config.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
         ...(taskFilter !== undefined ? { taskClass: taskFilter } : {}),
         ...(hasFlag(args, "manual-only") ? { manualOnly: true } : {}),

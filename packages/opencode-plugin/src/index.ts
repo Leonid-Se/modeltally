@@ -627,7 +627,7 @@ export default Plugin.define({
         try {
           const { outcomes, snapshots } = opened.database.transaction((tx) => ({
             outcomes: opened.store.listOutcomes(tx, 100_001),
-            snapshots: opened.store.listSnapshots(tx),
+            snapshots: opened.store.listLatestSnapshots(tx),
           }));
           const r = computeEligibleRecommendations(outcomes, Date.now(), {
             snapshots,
@@ -648,7 +648,8 @@ export default Plugin.define({
         } finally {
           opened.database.close();
         }
-      } catch {
+      } catch (err) {
+        console.error(`[modeltally] recommend status failed: ${err instanceof Error ? err.name : "Error"}`);
         return { sidecarUnavailable: true };
       }
     }

@@ -104,6 +104,14 @@ when a source database path is available. An OpenCode plugin (quota gate) is in
   (the aggregate is diagnostic). Per-class
   blocking by automatic signals is not claimed until they carry a
   real task class (owner decision).
+- Recommendations apply privacy eligibility on top of the host's
+  own model restrictions (workspace/app settings, policies —
+  never duplicated here): each used model is classified from its
+  newest catalog snapshot into `ZDR+`/`ZDR<n>`/`ZDR-`/`TRN`/`UNK`
+  (retention × training); per-group levels are configurable via
+  the `privacy` config section (CLI) or plugin option, denied
+  groups are returned separately as `deniedGroups`. See
+  `docs/architecture.md`.
 - Entitlement eras (free period vs paid): record episodes with
   `plan set --kind free_period --effective-from/--effective-to ...`;
   the pricing-time stamp wins, and reports resolve still-

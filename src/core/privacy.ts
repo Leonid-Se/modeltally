@@ -68,6 +68,7 @@ export interface PrivacyClassification {
     readonly id: EntityId;
     readonly sourceKind: CatalogSourceKind;
     readonly fetchedAtMs: number;
+    readonly lastSeenAtMs?: number;
   };
 }
 
@@ -177,18 +178,33 @@ function strictResolve(
 }
 
 function unk(reason: PrivacyClassificationReason): PrivacyClassification {
+  // The reason explains the UNK; do not also claim both attributes
+  // are missing when the cause is resolution, not attribute absence.
   return {
     group: "UNK",
     label: "UNK",
-    missingAttributes: ["training", "zdr"],
+    missingAttributes: [],
     classificationReason: reason,
   };
 }
 
+function snapshotProvenance(best: CatalogSnapshot): PrivacyClassification["snapshot"] {
+  return {
+    id: best.id,
+    sourceKind: best.sourceKind,
+    fetchedAtMs: best.fetchedAtMs,
+    ...(best.lastSeenAtMs !== undefined ? { lastSeenAtMs: best.lastSeenAtMs } : {}),
+  };
+}
+
 /**
- * Privacy classification for one (provider, model) from the newest
- * snapshot of the provider's authoritative source. Never borrows
- * another source and never falls back to older snapshots.
+ * Privacy classification for one (provider, model) from the most
+ * recently observed snapshot of the provider's authoritative
+ * source. "Newest" is by lastSeenAtMs (when this exact catalog
+ * content was last seen; refetching identical content refreshes
+ * it without moving fetchedAtMs, the snapshot-in-effect key used
+ * by pricing), then fetchedAtMs, then id. Never borrows another
+ * source and never falls back to older snapshots.
  */
 export function privacyAttributesFor(
   snapshots: readonly CatalogSnapshot[],
@@ -199,16 +215,16 @@ export function privacyAttributesFor(
   const effectiveProviderId = opts?.providerAliases?.[providerId] ?? providerId;
   const policy = policyForProvider(effectiveProviderId);
   const sourceKind = sourceKindForProvider(effectiveProviderId);
+  const seenOf = (s: CatalogSnapshot) => s.lastSeenAtMs ?? s.fetchedAtMs;
   let best: CatalogSnapshot | undefined;
   for (const s of snapshots) {
     if (s.sourceKind !== sourceKind) continue;
     if (
       best === undefined ||
-      s.fetchedAtMs > best.fetchedAtMs ||
-      (s.fetchedAtMs === best.fetchedAtMs &&
-        ((s.lastSeenAtMs ?? s.fetchedAtMs) > (best.lastSeenAtMs ?? best.fetchedAtMs) ||
-          ((s.lastSeenAtMs ?? s.fetchedAtMs) === (best.lastSeenAtMs ?? best.fetchedAtMs) &&
-            s.id > best.id)))
+      seenOf(s) > seenOf(best) ||
+      (seenOf(s) === seenOf(best) &&
+        (s.fetchedAtMs > best.fetchedAtMs ||
+          (s.fetchedAtMs === best.fetchedAtMs && s.id > best.id)))
     ) {
       best = s;
     }
@@ -216,20 +232,14 @@ export function privacyAttributesFor(
   if (best === undefined) return unk("no_snapshot");
   const resolved = strictResolve(best, policy.catalogProviderId, modelId);
   if (resolved === "ambiguous") {
-    return {
-      ...unk("alias_ambiguous"),
-      snapshot: { id: best.id, sourceKind: best.sourceKind, fetchedAtMs: best.fetchedAtMs },
-    };
+    return { ...unk("alias_ambiguous"), snapshot: snapshotProvenance(best) };
   }
   if (resolved === undefined) {
-    return {
-      ...unk("model_absent"),
-      snapshot: { id: best.id, sourceKind: best.sourceKind, fetchedAtMs: best.fetchedAtMs },
-    };
+    return { ...unk("model_absent"), snapshot: snapshotProvenance(best) };
   }
   return {
     ...classifyPrivacy(resolved.privacy),
-    snapshot: { id: best.id, sourceKind: best.sourceKind, fetchedAtMs: best.fetchedAtMs },
+    snapshot: snapshotProvenance(best),
   };
 }
 
@@ -368,7 +378,7 @@ export function computeEligibleRecommendations(
       });
       continue;
     }
-    if (level === "advise" && g.status === "advise" && g.taskClass === undefined) {
+    if (level === "advise" && g.status === "advise" && (g.taskClass === undefined || g.taskClass === "")) {
       if (source === "most_numerous" || source === "builtin") {
         groups.push({
           ...base,

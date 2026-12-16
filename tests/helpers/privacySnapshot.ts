@@ -13,6 +13,8 @@ export function seedPrivacySnapshot(
     readonly models: readonly {
       readonly providerId: string;
       readonly modelId: string;
+      readonly canonicalId?: string;
+      readonly aliases?: readonly string[];
       readonly privacy: {
         readonly training?: boolean;
         readonly zdr?: boolean;
@@ -34,7 +36,8 @@ export function seedPrivacySnapshot(
         models: input.models.map((m) => ({
           providerId: m.providerId,
           modelId: m.modelId,
-          aliases: [],
+          ...(m.canonicalId !== undefined ? { canonicalId: m.canonicalId } : {}),
+          aliases: m.aliases ?? [],
           rates: [],
           timeMultipliers: [],
           privacy: m.privacy,

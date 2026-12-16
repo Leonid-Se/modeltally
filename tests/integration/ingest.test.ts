@@ -28,6 +28,7 @@ import {
   insertSession,
 } from "../helpers/sourceDb.js";
 import { seedPrivacySnapshot } from "../helpers/privacySnapshot.js";
+import { privacyAttributesFor } from "../../src/core/privacy.js";
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
@@ -1492,6 +1493,44 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       () => run(["recommend", "--task-class", "coding", "--config", configPath]),
       /privacy\.groups\.TRN must be advise\|shadow\|deny/,
     );
+  });
+
+  test("persisted model alias resolves privacy after a storage round-trip", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "alias-sidecar.db");
+    seedPrivacySnapshot(sidecarPath, {
+      sourceKind: "go",
+      models: [{
+        providerId: "opencode-go", modelId: "canonical", aliases: ["alias"],
+        privacy: { training: false, zdr: true },
+      }],
+    });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    try {
+      const snaps = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "canonical").group, "ZDR+");
+      assert.equal(privacyAttributesFor(snaps, "opencode-go", "alias").group, "ZDR+");
+      const latest = opened.database.transaction((tx) => opened.store.listLatestSnapshots(tx));
+      assert.equal(latest.length, 1);
+      assert.equal(privacyAttributesFor(latest, "opencode-go", "alias").group, "ZDR+");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("CLI recommend on a missing sidecar fails without creating it", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "missing-sidecar.db");
+    const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [cliPath, "recommend", "--sidecar", sidecarPath], {
+          encoding: "utf8",
+          env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
+        }),
+      /recommend: sidecar does not exist/,
+    );
+    assert.equal(existsSync(sidecarPath), false);
   });
 
   // --- Luna/Beam audit regressions (delta 0658f11..963fa0e) ---
