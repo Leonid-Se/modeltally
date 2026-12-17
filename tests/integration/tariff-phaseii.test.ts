@@ -505,6 +505,15 @@ describe("phase iii supersedes foundation", () => {
         assert.equal(opened.store.insertPricingAttempt(tx, { ...attempt, reason: "unknown_model" }), true);
         const attempts = tx.queryOne("SELECT COUNT(*) AS c FROM pricing_attempt WHERE revision_id = 'rev-2'", [], (r) => r);
         assert.equal(Number(attempts?.["c"]), 2);
+        // A second head with no supersedes link is a broken chain:
+        // reported as a conflict, never silently picked by rowid.
+        assert.equal(insert(3_000_000n * 100n * 10_000n, serializeCostLines({
+          completeness: "full", lines: [lineOf(3_000_000n)], unknownLines: [],
+        })), true);
+        assert.throws(
+          () => opened.store.activeFact(tx, "rev-2", "at_time"),
+          /conflicting active facts/,
+        );
       });
     } finally {
       opened.database.close();

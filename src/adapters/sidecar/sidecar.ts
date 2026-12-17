@@ -867,20 +867,45 @@ export class SqliteSidecar implements SidecarStorePort {
     tx: StorageTransaction,
     revisionId: string,
     pricingBasis: string,
-  ): { readonly factId: string; readonly exactScaledUsd: bigint; readonly linesJson?: string } | undefined {
-    const row = this.one(
+  ):
+    | {
+        readonly factId: string;
+        readonly exactScaledUsd: bigint;
+        readonly linesJson?: string;
+        readonly snapshotId?: string;
+        readonly planVersionId?: string;
+      }
+    | undefined {
+    const rows = this.all(
       tx,
-      `SELECT c.fact_id, c.exact_scaled_usd, c.lines_json FROM msg_cost c
+      `SELECT c.fact_id, c.exact_scaled_usd, c.lines_json, c.snapshot_id, c.plan_version_id
+       FROM msg_cost c
        WHERE c.revision_id = ? AND c.pricing_basis = ? AND c.fact_id <> ''
          AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
-       ORDER BY c.rowid DESC LIMIT 1`,
+       ORDER BY c.rowid ASC`,
       [revisionId, pricingBasis],
     );
-    if (row === undefined) return undefined;
+    if (rows.length === 0) return undefined;
+    if (rows.length > 1) {
+      // Two active heads for one revision/basis means a broken
+      // supersede chain: report it, never pick one silently.
+      throw new Error(
+        `sidecar: conflicting active facts for revision ${revisionId} basis ${pricingBasis}: ${rows
+          .map((r) => String(r["fact_id"]))
+          .join(", ")}`,
+      );
+    }
+    const row = rows[0] as AnyRow;
     return {
       factId: String(row["fact_id"]),
       exactScaledUsd: BigInt(String(row["exact_scaled_usd"] ?? "0")),
       ...(row["lines_json"] != null ? { linesJson: String(row["lines_json"]) } : {}),
+      ...(row["snapshot_id"] != null && row["snapshot_id"] !== ""
+        ? { snapshotId: String(row["snapshot_id"]) }
+        : {}),
+      ...(row["plan_version_id"] != null && row["plan_version_id"] !== ""
+        ? { planVersionId: String(row["plan_version_id"]) }
+        : {}),
     };
   }
 

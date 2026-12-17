@@ -253,7 +253,15 @@ export interface PricingStorePort {
     tx: StorageTransaction,
     revisionId: string,
     pricingBasis: string,
-  ): { readonly factId: string; readonly exactScaledUsd: bigint; readonly linesJson?: string } | undefined;
+  ):
+    | {
+        readonly factId: string;
+        readonly exactScaledUsd: bigint;
+        readonly linesJson?: string;
+        readonly snapshotId?: string;
+        readonly planVersionId?: string;
+      }
+    | undefined;
   /** Subset of countUnpricedRevisions: partial current-gen row and no
    * full current-gen row (all-revisions scope). */
   countPartialRevisions(tx: StorageTransaction): number;

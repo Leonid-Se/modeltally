@@ -169,7 +169,9 @@ export function runPricing(input: {
           if (
             active !== undefined &&
             active.exactScaledUsd === result.exactScaledUsd &&
-            (active.linesJson ?? "") === linesJson
+            (active.linesJson ?? "") === linesJson &&
+            (active.snapshotId ?? "") === String(result.snapshotId ?? "") &&
+            (active.planVersionId ?? "") === String(planVersion?.id ?? "")
           ) {
             skipped++;
           } else {
@@ -206,7 +208,9 @@ export function runPricing(input: {
           if (
             active !== undefined &&
             active.exactScaledUsd === result.knownExactScaledUsd &&
-            (active.linesJson ?? "") === linesJson
+            (active.linesJson ?? "") === linesJson &&
+            (active.snapshotId ?? "") === String(result.snapshotId ?? "") &&
+            (active.planVersionId ?? "") === String(planVersion?.id ?? "")
           ) {
             partialAlreadyPresent++;
           } else {
