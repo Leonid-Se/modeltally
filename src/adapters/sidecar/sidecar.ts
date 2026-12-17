@@ -299,6 +299,10 @@ CREATE TABLE IF NOT EXISTS launch (
 );
 `;
 
+/** Current DDL text, exported for the one-time dev-DB converter
+ * (applied to copies only; product opens never migrate in place). */
+export const SIDECAR_SCHEMA_DDL = SCHEMA;
+
 function canonicalJsonText(text: string): string | undefined {
   try {
     const sortDeep = (x: unknown): unknown => {
