@@ -245,6 +245,23 @@ export interface PricingStorePort {
   /** Revisions with no FULL current-generation cost row (partial-only
    * revisions are included: they are unpriced as totals). */
   countUnpricedRevisions(tx: StorageTransaction): number;
+  /**
+   * Active (not superseded) fact of a revision for one basis, if any.
+   * Used by recalculation to supersede instead of double-counting.
+   */
+  activeFact(
+    tx: StorageTransaction,
+    revisionId: string,
+    pricingBasis: string,
+  ):
+    | {
+        readonly factId: string;
+        readonly exactScaledUsd: bigint;
+        readonly linesJson?: string;
+        readonly snapshotId?: string;
+        readonly planVersionId?: string;
+      }
+    | undefined;
   /** Subset of countUnpricedRevisions: partial current-gen row and no
    * full current-gen row (all-revisions scope). */
   countPartialRevisions(tx: StorageTransaction): number;
@@ -391,6 +408,57 @@ export interface SidecarStorePort
     readonly partialRows: number;
     readonly partialRevisions: number;
   }>;
+  /**
+   * Inputs for the dated-tariff report of one revision: its immutable
+   * fact chain (as-of metadata), recorded boundary evidence and the
+   * latest launch. `acceptedAtMs` equals `pricedAtMs` today: the store
+   * keeps one local time per fact (documented limitation).
+   */
+  tariffReportInputs(tx: StorageTransaction, revisionId: string): {
+    readonly facts: ReadonlyArray<{
+      readonly factId: string;
+      readonly revisionId: string;
+      readonly basis: string;
+      readonly recordedAtMs: number;
+      readonly acceptedAtMs: number;
+      readonly supersedesId?: string;
+      readonly completeness: "full" | "partial";
+    }>;
+    readonly boundary: ReadonlyArray<{
+      readonly category: string;
+      readonly observedBeforeMs?: number;
+      readonly observedAfterMs?: number;
+      readonly claimedEffectiveAtMs?: number;
+      readonly estimatedEffectiveAtMs?: number;
+      readonly method: string;
+    }>;
+    readonly launch?: {
+      readonly atMs: number;
+      readonly covered: boolean;
+      readonly refreshConfirmed: boolean;
+    };
+  };
+  /**
+   * Observer lease/fencing primitives (Phase iv). The core owns the
+   * contract; the store only persists the lease in meta atomically.
+   */
+  observerLease(
+    tx: StorageTransaction,
+    input: { readonly owner: string; readonly nowMs: number; readonly ttlMs: number },
+  ): { readonly fence: number } | undefined;
+  observerCommitAttempt(
+    tx: StorageTransaction,
+    input: {
+      readonly attemptId: string;
+      readonly fence: number;
+      readonly nowMs: number;
+      readonly state: string;
+    },
+  ): void;
+  observerInterruptedAttempts(
+    tx: StorageTransaction,
+    olderThanMs: number,
+  ): readonly string[];
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
   recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean;

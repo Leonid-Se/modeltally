@@ -33,6 +33,11 @@ export interface ResolvedConfig {
   readonly indicatorHostFallback: boolean;
   /** Privacy eligibility policy for recommend status (per-group levels). */
   readonly privacy?: PrivacyPolicyConfig;
+  /**
+   * Opt-in observation collector (Phase iv writer B). Default off and
+   * independent of gate mode; §4.4 stays closed either way.
+   */
+  readonly observationEnabled: boolean;
 }
 
 const KNOWN_OPTIONS = new Set([
@@ -49,6 +54,7 @@ const KNOWN_OPTIONS = new Set([
   "indicatorPollSeconds",
   "indicatorHostFallback",
   "privacy",
+  "observationEnabled",
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -127,6 +133,8 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
   if (typeof hostFallbackRaw !== "boolean") {
     return { error: "indicatorHostFallback must be a boolean" };
   }
+  const observationRaw = raw["observationEnabled"] === undefined ? false : raw["observationEnabled"];
+  if (typeof observationRaw !== "boolean") return { error: "observationEnabled must be a boolean" };
   let privacy: PrivacyPolicyConfig | undefined;
   if (raw["privacy"] !== undefined) {
     const validatedPrivacy = validatePrivacyPolicyConfig(raw["privacy"]);
@@ -146,6 +154,7 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
     indicatorStyle: styleRaw,
     indicatorPollSeconds: poll,
     indicatorHostFallback: hostFallbackRaw,
+    observationEnabled: observationRaw,
     ...(privacy !== undefined ? { privacy } : {}),
   };
 }

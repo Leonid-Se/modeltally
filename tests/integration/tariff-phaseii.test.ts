@@ -138,12 +138,21 @@ describe("phase ii payload blobs, observations and retention", () => {
           observedAtMs: FETCHED_AT + 4, acceptedAtMs: FETCHED_AT + 5,
           httpStatus: 304, status: "success",
         }),
+        obs304CrossScope: opened.store.insertObservation(tx, {
+          id: "obs-304-cross", kind: "catalog_fetch", sourceKind: "go",
+          sourceUrl: "https://example.invalid/other",
+          scope: "other-account",
+          observedAtMs: FETCHED_AT + 6, acceptedAtMs: FETCHED_AT + 7,
+          httpStatus: 304, contentHash: hash, status: "success",
+        }),
       }));
       assert.equal(results.first, true);
       assert.equal(results.dup, false);
       assert.deepEqual(results.obsOk, { inserted: true, bound: true });
       assert.deepEqual(results.obs304, { inserted: true, bound: true });
       assert.deepEqual(results.obs304NoBlob, { inserted: true, bound: false });
+      // Same hash but another source/URL/scope is not a revalidation.
+      assert.deepEqual(results.obs304CrossScope, { inserted: true, bound: false });
 
       opened.database.transaction((tx) => {
         const rows = tx.query(
@@ -244,8 +253,13 @@ describe("phase ii payload blobs, observations and retention", () => {
         }), /different content/);
         assert.throws(() => opened.store.insertInterpretation(tx, {
           id: "int-1", observationId: "obs-1", interpreter: "norm-v1",
-          interpretedAtMs: FETCHED_AT, resultJson: '{"changed":true}',
+          interpretedAtMs: FETCHED_AT, resultJson: '{"notes":"changed"}',
         }), /different content/);
+        // Arbitrary nested/unknown JSON never enters the structural columns.
+        assert.throws(() => opened.store.insertInterpretation(tx, {
+          id: "int-3", observationId: "obs-1", interpreter: "norm-v1",
+          interpretedAtMs: FETCHED_AT, resultJson: '{"secret":{"workspace":"/home/x"}}',
+        }), /not allowed/);
         assert.throws(() => opened.store.insertInterpretation(tx, {
           id: "int-2", observationId: "obs-missing", interpreter: "norm-v1",
           interpretedAtMs: FETCHED_AT,
@@ -314,10 +328,18 @@ describe("phase ii payload blobs, observations and retention", () => {
           bytes: new TextEncoder().encode("meta-bytes"), createdAtMs: FETCHED_AT,
         });
         assert.equal(filled, true);
+        // A 304 revalidates a prior same-source/URL/scope observation.
+        const prior = opened.store.insertObservation(tx, {
+          id: "obs-filled-200", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid/models",
+          observedAtMs: FETCHED_AT + 1, acceptedAtMs: FETCHED_AT + 1,
+          httpStatus: 200, contentHash: hash, status: "success",
+        });
+        assert.deepEqual(prior, { inserted: true, bound: true });
         const bound = opened.store.insertObservation(tx, {
           id: "obs-filled-304", kind: "catalog_fetch", sourceKind: "zen",
           sourceUrl: "https://example.invalid/models",
-          observedAtMs: FETCHED_AT + 1, acceptedAtMs: FETCHED_AT + 1,
+          observedAtMs: FETCHED_AT + 2, acceptedAtMs: FETCHED_AT + 2,
           httpStatus: 304, contentHash: hash, status: "success",
         });
         assert.deepEqual(bound, { inserted: true, bound: true });
@@ -408,17 +430,20 @@ describe("phase ii fact identity and supersedes", () => {
         const factId = String(row?.["fact_id"]);
         assert.match(factId, /^[0-9a-f]{64}$/);
         assert.match(String(row?.["idempotency_key"]), /^[0-9a-f]{64}$/);
-        // Identical re-insert is a no-op; different content conflicts.
+        // Identical re-insert is a no-op. Different content is a NEW fact
+        // (fact_id in the PK): Phase iii corrections append instead of
+        // colliding, and only the non-superseded head is active.
         assert.equal(opened.store.insertCostRow(tx, {
           revisionId: "rev-1" as never, normVersion: NORM_GENERATION,
           algoVersion: "pricegen-test", snapshotId: SNAPSHOT_ID,
           exactScaledUsd: 0n, linesJson, pricingBasis: "at_time",
         }), false);
-        assert.throws(() => opened.store.insertCostRow(tx, {
+        assert.equal(opened.store.insertCostRow(tx, {
           revisionId: "rev-1" as never, normVersion: NORM_GENERATION,
           algoVersion: "pricegen-test", snapshotId: SNAPSHOT_ID,
-          exactScaledUsd: 5n, linesJson, pricingBasis: "at_time",
-        }), /conflict/);
+          exactScaledUsd: 0n, linesJson, pricingBasis: "at_time",
+          correctionOpId: "op-0",
+        }), true);
         // Supersede with a new snapshot; unknown supersedes target throws.
         assert.throws(() => opened.store.insertCostRow(tx, {
           revisionId: "rev-1" as never, normVersion: NORM_GENERATION,
@@ -442,6 +467,76 @@ describe("phase ii fact identity and supersedes", () => {
         () => parseCostLinesJson(linesJson, { expectedExactScaledUsd: 1n }),
         /does not equal|!=/,
       );
+    } finally {
+      opened.database.close();
+    }
+  });
+});
+
+describe("phase iii supersedes foundation", () => {
+  test("superseding facts stay stored, exactly one active, no double count", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      const lineOf = (rate: bigint): PricedLine => ({
+        kind: "input", unit: "tokens", count: 100n,
+        rateUsdMicrosPerMillionTokens: rate, tierMinContextTokens: 0,
+        factorScaled: 10_000, exactScaledUsd: rate * 100n * 10_000n,
+      });
+      const linesA = serializeCostLines({ completeness: "full", lines: [lineOf(1_000_000n)], unknownLines: [] });
+      const linesB = serializeCostLines({ completeness: "full", lines: [lineOf(2_000_000n)], unknownLines: [] });
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-2', ?, 'msg-2', 2, 'sess-1', 'assistant', 0, ?, ?, '{}', 'h2', ?)`,
+          [DEVICE, FETCHED_AT, FETCHED_AT, FETCHED_AT],
+        );
+        const insert = (exact: bigint, lines: string, supersedes?: string) =>
+          opened.store.insertCostRow(tx, {
+            revisionId: "rev-2" as never, normVersion: NORM_GENERATION,
+            algoVersion: "pricegen-test", snapshotId: SNAPSHOT_ID,
+            exactScaledUsd: exact, linesJson: lines, pricingBasis: "at_time",
+            ...(supersedes !== undefined ? { supersedesFactId: supersedes } : {}),
+          });
+        assert.equal(insert(1_000_000n * 100n * 10_000n, linesA), true);
+        const a = opened.store.activeFact(tx, "rev-2", "at_time");
+        assert.ok(a);
+        assert.equal(insert(2_000_000n * 100n * 10_000n, linesB, a.factId), true);
+        const b = opened.store.activeFact(tx, "rev-2", "at_time");
+        assert.ok(b);
+        assert.notEqual(b.factId, a.factId);
+        // Both rows remain (history), but only the head is active.
+        const stored = tx.queryOne("SELECT COUNT(*) AS c FROM msg_cost WHERE revision_id = 'rev-2'", [], (r) => r);
+        assert.equal(Number(stored?.["c"]), 2);
+        const facts = opened.store.listPricedFacts(tx);
+        const forRevision = facts.filter((f) => f.revisionId === "rev-2");
+        assert.equal(forRevision.length, 1);
+        assert.equal(forRevision[0]?.completeness, "full");
+        if (forRevision[0]?.completeness === "full") {
+          assert.equal(forRevision[0].exactScaledUsd, 2_000_000n * 100n * 10_000n);
+        }
+        // Identical attempt retry is a no-op; a distinct reason appends.
+        const attempt = {
+          revisionId: "rev-2" as never, normVersion: NORM_GENERATION,
+          algoVersion: "pricegen-test", pricingBasis: "at_time",
+          reason: "unknown_token_semantics" as const,
+        };
+        assert.equal(opened.store.insertPricingAttempt(tx, attempt), true);
+        assert.equal(opened.store.insertPricingAttempt(tx, attempt), false);
+        assert.equal(opened.store.insertPricingAttempt(tx, { ...attempt, reason: "unknown_model" }), true);
+        const attempts = tx.queryOne("SELECT COUNT(*) AS c FROM pricing_attempt WHERE revision_id = 'rev-2'", [], (r) => r);
+        assert.equal(Number(attempts?.["c"]), 2);
+        // A second head with no supersedes link is a broken chain:
+        // reported as a conflict, never silently picked by rowid.
+        assert.equal(insert(3_000_000n * 100n * 10_000n, serializeCostLines({
+          completeness: "full", lines: [lineOf(3_000_000n)], unknownLines: [],
+        })), true);
+        assert.throws(
+          () => opened.store.activeFact(tx, "rev-2", "at_time"),
+          /conflicting active facts/,
+        );
+      });
     } finally {
       opened.database.close();
     }
