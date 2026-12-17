@@ -10,7 +10,7 @@ import { asDeviceId, asUlid, createUlid } from "../../src/domain/identity.js";
 import { tokenCount } from "../../src/domain/tokens.js";
 import { listPriceUsdMicrosPerMillionTokens } from "../../src/domain/money.js";
 import type { CatalogSnapshot } from "../../src/core/catalog.js";
-import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
+import { openSidecar, SIDECAR_SCHEMA_DDL } from "../../src/adapters/sidecar/sidecar.js";
 import { parseOpenAiCatalog } from "../../src/adapters/catalog/normalize.js";
 import {
   parseCostLinesJson,
@@ -19,7 +19,10 @@ import {
   type PricedLine,
 } from "../../src/core/pricing.js";
 import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
-import { extractSessionEvidence } from "../../src/core/observations.js";
+import { extractSessionEvidence, type RuleAssertionInput } from "../../src/core/observations.js";
+import { runPricing } from "../../src/core/pricing-run.js";
+import { resolveTariffRuleFactorAt, TARIFF_RULE_FORMAT } from "../../src/core/tariff-rules.js";
+import { buildTariffReport } from "../../src/core/tariff-report.js";
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(3)));
@@ -78,6 +81,7 @@ describe("phase ii payload blobs, observations and retention", () => {
       id: "retry", kind: "catalog_fetch", sourceKind: "zen",
       sourceUrl: "https://example.invalid/models", observedAtMs: now,
       acceptedAtMs: now, httpStatus: 304, contentHash: hash, status: "success" as const,
+      provenanceJson: '{"etag":"\\"retry\\""}',
     };
     try {
       opened.database.transaction((tx) => {
@@ -85,7 +89,8 @@ describe("phase ii payload blobs, observations and retention", () => {
           contentHash: hash, mediaType: "application/json", bytes,
           createdAtMs: now, retentionExpiresAtMs: now + 1,
         });
-        opened.store.insertObservation(tx, observation);
+        opened.store.insertObservation(tx, { ...observation, id: "original", httpStatus: 200 });
+        assert.deepEqual(opened.store.insertObservation(tx, observation), { inserted: true, bound: true });
         const exported = opened.store.exportTables(tx);
         opened.store.evictPayloadBlobs(tx, now + 2);
         assert.deepEqual(opened.store.insertObservation(tx, observation), {
@@ -107,6 +112,48 @@ describe("phase ii payload blobs, observations and retention", () => {
     }
   });
 
+  test("304 cannot combine validator records or use an imported observation", () => {
+    const root = tmpRoot();
+    const source = openSidecar(join(root, "validators.db"), { create: true });
+    const target = openSidecar(join(root, "imported-validators.db"), { create: true });
+    const blob = {
+      contentHash: sha("validator-test"), bytes: new TextEncoder().encode("validator-test"),
+      mediaType: "application/json", createdAtMs: FETCHED_AT,
+    };
+    const base = {
+      kind: "catalog_fetch", sourceKind: "zen", sourceUrl: "https://example.invalid/models",
+      status: "success" as const, contentHash: blob.contentHash,
+    };
+    const observe = (id: string, httpStatus: number, at: number, provenance: object) => ({
+      ...base, id, httpStatus, observedAtMs: FETCHED_AT + at, acceptedAtMs: FETCHED_AT + at,
+      provenanceJson: JSON.stringify(provenance),
+    });
+    const etag = { etag: '"catalog"' };
+    const lastModified = { lastModified: "2026-01-01T00:00:00Z" };
+    try {
+      const archive = source.database.transaction((tx) => {
+        source.store.insertPayloadBlob(tx, blob);
+        source.store.insertObservation(tx, observe("etag", 200, 1, etag));
+        source.store.insertObservation(tx, observe("last-modified", 200, 2, lastModified));
+        const mixed = source.store.insertObservation(tx,
+          observe("mixed", 304, 3, { ...etag, ...lastModified }));
+        assert.equal(mixed.bound, false);
+        return source.store.exportTables(tx);
+      });
+      target.database.transaction((tx) => {
+        target.store.insertPayloadBlob(tx, blob);
+        target.store.importTables(tx, archive);
+        assert.equal(target.store.insertObservation(tx, observe("import-only", 304, 4, etag)).bound, false);
+        target.store.insertObservation(tx, observe("local", 200, 5, { ...etag, ...lastModified }));
+        assert.equal(target.store.insertObservation(tx,
+          observe("local-304", 304, 6, { ...etag, ...lastModified })).bound, true);
+      });
+    } finally {
+      source.database.close();
+      target.database.close();
+    }
+  });
+
   test("blob dedupe/hash/oversize, 304 binding, eviction keeps provenance", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "sidecar.db"), { create: true });
@@ -125,11 +172,26 @@ describe("phase ii payload blobs, observations and retention", () => {
           sourceUrl: "https://example.invalid/models?secret=1",
           observedAtMs: FETCHED_AT, acceptedAtMs: FETCHED_AT + 1,
           httpStatus: 200, contentHash: hash, status: "success",
+          provenanceJson: JSON.stringify({ etag: '"catalog-v1"' }),
         }),
         obs304: opened.store.insertObservation(tx, {
           id: "obs-304", kind: "catalog_fetch", sourceKind: "zen",
           sourceUrl: "https://example.invalid/models",
           observedAtMs: FETCHED_AT + 2, acceptedAtMs: FETCHED_AT + 3,
+          httpStatus: 304, contentHash: hash, status: "success",
+          provenanceJson: JSON.stringify({ etag: '"catalog-v1"' }),
+        }),
+        obs304WrongEtag: opened.store.insertObservation(tx, {
+          id: "obs-304-wrong-etag", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid/models",
+          observedAtMs: FETCHED_AT + 8, acceptedAtMs: FETCHED_AT + 9,
+          httpStatus: 304, contentHash: hash, status: "success",
+          provenanceJson: JSON.stringify({ etag: '"catalog-v2"' }),
+        }),
+        obs304NoValidator: opened.store.insertObservation(tx, {
+          id: "obs-304-no-validator", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid/models",
+          observedAtMs: FETCHED_AT + 10, acceptedAtMs: FETCHED_AT + 11,
           httpStatus: 304, contentHash: hash, status: "success",
         }),
         obs304NoBlob: opened.store.insertObservation(tx, {
@@ -150,6 +212,8 @@ describe("phase ii payload blobs, observations and retention", () => {
       assert.equal(results.dup, false);
       assert.deepEqual(results.obsOk, { inserted: true, bound: true });
       assert.deepEqual(results.obs304, { inserted: true, bound: true });
+      assert.deepEqual(results.obs304WrongEtag, { inserted: true, bound: false });
+      assert.deepEqual(results.obs304NoValidator, { inserted: true, bound: false });
       assert.deepEqual(results.obs304NoBlob, { inserted: true, bound: false });
       // Same hash but another source/URL/scope is not a revalidation.
       assert.deepEqual(results.obs304CrossScope, { inserted: true, bound: false });
@@ -334,6 +398,7 @@ describe("phase ii payload blobs, observations and retention", () => {
           sourceUrl: "https://example.invalid/models",
           observedAtMs: FETCHED_AT + 1, acceptedAtMs: FETCHED_AT + 1,
           httpStatus: 200, contentHash: hash, status: "success",
+          provenanceJson: JSON.stringify({ etag: '"meta-v1"' }),
         });
         assert.deepEqual(prior, { inserted: true, bound: true });
         const bound = opened.store.insertObservation(tx, {
@@ -341,8 +406,17 @@ describe("phase ii payload blobs, observations and retention", () => {
           sourceUrl: "https://example.invalid/models",
           observedAtMs: FETCHED_AT + 2, acceptedAtMs: FETCHED_AT + 2,
           httpStatus: 304, contentHash: hash, status: "success",
+          provenanceJson: JSON.stringify({ etag: '"meta-v1"' }),
         });
         assert.deepEqual(bound, { inserted: true, bound: true });
+        // A matching validator is required; absent provenance does not bind.
+        const unvalidated = opened.store.insertObservation(tx, {
+          id: "obs-filled-304-no-etag", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid/models",
+          observedAtMs: FETCHED_AT + 3, acceptedAtMs: FETCHED_AT + 3,
+          httpStatus: 304, contentHash: hash, status: "success",
+        });
+        assert.deepEqual(unvalidated, { inserted: true, bound: false });
         // Raw payload bytes in an import envelope are rejected, not dropped.
         assert.throws(() => opened.store.importTables(tx, {
           payload_blob: [{
@@ -456,8 +530,8 @@ describe("phase ii fact identity and supersedes", () => {
           revisionId: "rev-1" as never, normVersion: NORM_GENERATION,
           algoVersion: "pricegen-test",
           snapshotId: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV"),
-          exactScaledUsd: 0n, linesJson, pricingBasis: "retroactive_estimate",
-          supersedesFactId: factId, correctionOpId: "op-1",
+           exactScaledUsd: 0n, linesJson, pricingBasis: "at_time",
+           supersedesFactId: factId, correctionOpId: "op-1",
         }), true);
       });
       // Self-contained: lines verify arithmetically without pricing code.
@@ -631,6 +705,15 @@ describe("phase ii x0 round-trip and open shape gate", () => {
     raw2.prepare("INSERT INTO meta(key, value) VALUES ('layout', 'current')").run();
     raw2.close();
     assert.throws(() => openSidecar(metaOnly, { create: false }), /incompatible shape/);
+
+    const badClockPath = join(root, "bad-clock.db");
+    const badClock = new DatabaseSync(badClockPath);
+    badClock.exec(SIDECAR_SCHEMA_DDL.replace(
+      "CHECK(typeof(accepted_at) = 'integer' AND accepted_at BETWEEN 0 AND 9007199254740991)", "",
+    ));
+    badClock.prepare("INSERT INTO meta(key, value) VALUES ('layout', 'current')").run();
+    badClock.close();
+    assert.throws(() => openSidecar(badClockPath, { create: false }), /accepted_at integer range/);
   });
 
   test("session evidence extractor is structural-only", () => {
@@ -663,5 +746,649 @@ describe("phase ii x0 round-trip and open shape gate", () => {
     });
     assert.equal(switched?.modelId, "m2");
     assert.equal(switched?.previousModelId, "m1");
+  });
+});
+
+describe("phase ii explicit zero multiplier end-to-end", () => {
+  test("normalize -> price -> store lines -> parse accepts explicit zero factor", () => {
+    const snapshot = parseOpenAiCatalog({
+      payload: {
+        data: [{
+          id: "free-window-model",
+          cost: {
+            text: { input: { price: 1 }, output: { price: 2 } },
+            multipliers: [{
+              when: { date: { gte: "2026-01-01T00:00:00Z" } },
+              factor: 0,
+            }],
+          },
+        }],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "zero-factor-normalized",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const model = snapshot.models[0];
+    assert.deepEqual(model?.dateMultipliers, [{ factorScaled: 0, fromMs: FETCHED_AT }]);
+    const result = priceMessage({
+      counts: [tokenCount("input", "tokens", 1000)],
+      timestampMs: FETCHED_AT,
+      providerId: "opencode",
+      modelId: "free-window-model",
+      snapshots: [snapshot],
+      options: { reasoningUsesOutputRate: false },
+    });
+    assert.equal(result.status, "priced");
+    if (result.status !== "priced") return;
+    assert.equal(result.lines[0]?.factorScaled, 0);
+    assert.equal(result.exactScaledUsd, 0n);
+    const linesJson = serializeCostLines({
+      completeness: "full", lines: result.lines, unknownLines: [],
+    });
+    const parsed = parseCostLinesJson(linesJson, { expectedExactScaledUsd: 0n });
+    assert.equal(parsed.lines[0]?.factorScaled, 0);
+    assert.equal(parsed.lines[0]?.exactScaledUsd, 0n);
+  });
+
+  test("explicit zero time multiplier survives normalization", () => {
+    const snapshot = parseOpenAiCatalog({
+      payload: {
+        data: [{
+          id: "free-daytime-model",
+          cost: {
+            text: { input: { price: 1 }, output: { price: 2 } },
+            multipliers: [{
+              when: {
+                utc_days: { in: ["thu"] },
+                all: [
+                  { utc_hours: { gte: "00:00" } },
+                  { utc_hours: { lt: "23:59" } },
+                ],
+              },
+              factor: 0,
+            }],
+          },
+        }],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "zero-time-factor-normalized",
+      snapshotId: SNAPSHOT_ID,
+    });
+    assert.equal(snapshot.models[0]?.timeMultipliers[0]?.factorScaled, 0);
+  });
+
+  test("negative and tiny positive factors cannot become zero rules", () => {
+    const snapshot = parseOpenAiCatalog({
+      payload: {
+        data: [{
+          id: "no-zero-rules",
+          cost: {
+            text: { input: { price: 1 }, output: { price: 2 } },
+            multipliers: [
+              { when: { date: { gte: "2026-01-01T00:00:00Z" } }, factor: -1 },
+              { when: { date: { gte: "2026-01-02T00:00:00Z" } }, factor: 0.00001 },
+            ],
+          },
+        }],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "no-zero-rules",
+      snapshotId: SNAPSHOT_ID,
+    });
+    assert.equal(snapshot.models[0]?.dateMultipliers, undefined);
+  });
+});
+
+describe("phase iii dated rules, retraction and separate acceptedAt", () => {
+  function pricedModelSnapshot(contentHash: string, fetchedAtMs: number, includeModel: boolean): CatalogSnapshot {
+    return {
+      id: asUlid(contentHash === "snap-1" ? "01ARZ3NDEKTSV4RRFFQ69G5FAV" : "01ARZ3NDEKTSV4RRFFQ69G5FWV"),
+      sourceKind: "zen",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs,
+      contentHash,
+      models: includeModel ? [{
+        providerId: "opencode",
+        modelId: "m1",
+        aliases: [],
+        rates: [{
+          kind: "input" as const,
+          unit: "tokens" as const,
+          usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(1_000_000),
+          tierMinContextTokens: 0,
+        }],
+        timeMultipliers: [],
+      }] : [],
+    };
+  }
+
+  function seedRevision(opened: ReturnType<typeof openSidecar>): void {
+    opened.database.transaction((tx) => {
+      tx.execute(
+        `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+           session_id, source_type, seq, time_created, time_updated, provider_id, model_id,
+           raw_data, raw_hash, created_at)
+         VALUES ('rev-1', ?, 'msg-1', 1, 'sess-1', 'assistant', 0, ?, ?, 'opencode', 'm1',
+           '{}', 'h1', ?)`,
+        [DEVICE, FETCHED_AT, FETCHED_AT, FETCHED_AT],
+      );
+      tx.execute(
+        `INSERT INTO revision_norm(revision_id, norm_version, norm_status, created_at)
+         VALUES ('rev-1', ?, 'ok', ?)`,
+        [NORM_GENERATION, FETCHED_AT],
+      );
+      tx.execute(
+        `INSERT INTO token_count(revision_id, norm_version, kind, unit, count)
+         VALUES ('rev-1', ?, 'input', 'tokens', 1000)`,
+        [NORM_GENERATION],
+      );
+    });
+  }
+
+  function rule(id: string, factorScaled: number, overrides?: Partial<RuleAssertionInput>): RuleAssertionInput {
+    return {
+      id,
+      category: "multiplier",
+      scopeJson: JSON.stringify({ providerId: "opencode", modelId: "m1" }),
+      valueJson: JSON.stringify({ factorScaled }),
+      effectiveFromMs: FETCHED_AT,
+      recordedAtMs: FETCHED_AT,
+      acceptedAtMs: FETCHED_AT,
+      ruleFormat: TARIFF_RULE_FORMAT,
+      interpreterStamp: "test-v1",
+      ...overrides,
+    };
+  }
+
+  test("rule corrections affect only overlapping windows and cyclic graphs stay unknown", () => {
+    const resolve = (rules: RuleAssertionInput[], atMs = FETCHED_AT) => resolveTariffRuleFactorAt({
+      rules, atMs, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+    });
+    const original = rule("base", 10_000);
+    const correction = rule("new", 0, {
+      supersedes: original.id, effectiveFromMs: FETCHED_AT + 1, effectiveToMs: FETCHED_AT + 2,
+    });
+    const unsupported = rule("future", 0, {
+      ruleFormat: "future-format", valueJson: "{", effectiveFromMs: FETCHED_AT + 3,
+    });
+    assert.deepEqual(resolve([original, correction, unsupported]),
+      { status: "resolved", factorScaled: 10_000, ruleId: "base" });
+    assert.deepEqual(resolve([original, correction], FETCHED_AT + 1),
+      { status: "resolved", factorScaled: 0, ruleId: "new" });
+    assert.deepEqual(resolve([original, correction], FETCHED_AT + 2),
+      { status: "resolved", factorScaled: 10_000, ruleId: "base" });
+    assert.deepEqual(resolve([
+      { ...original, supersedes: correction.id },
+      { ...correction, effectiveFromMs: FETCHED_AT },
+    ]), { status: "unknown", reason: "invalid_rule_graph" });
+  });
+
+  test("rule limit is scoped and agreeing rules retain bounded provenance", () => {
+    const irrelevant = Array.from({ length: 2050 }, (_, i) =>
+      rule(`other-${i}`, 0, { scopeJson: '{"modelId":"another-model"}' }));
+    const matching = ["a", "b", "c"].map((id) => rule(id.repeat(2000), 0));
+    const resolve = (rules: RuleAssertionInput[]) => resolveTariffRuleFactorAt({
+      rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+    });
+    assert.deepEqual(resolve([...irrelevant, ...matching]), {
+      status: "resolved", factorScaled: 0, ruleId: matching[0]?.id,
+    });
+    assert.deepEqual(resolve(irrelevant.map((row) => ({ ...row, scopeJson: "{}" }))),
+      { status: "unknown", reason: "rule_limit" });
+  });
+
+  test("import archives active tariff rules without executing them", () => {
+    const root = tmpRoot();
+    const source = openSidecar(join(root, "rule-source.db"), { create: true });
+    const target = openSidecar(join(root, "rule-target.db"), { create: true });
+    try {
+      const envelope = source.database.transaction((tx) => {
+        source.store.insertRuleAssertion(tx, rule("free", 0, { scopeJson: "{}" }));
+        source.store.insertRuleAssertion(tx, rule("inactive", 0, { status: "inactive" }));
+        return source.store.exportTables(tx);
+      });
+      target.database.transaction((tx) => {
+        target.store.importTables(tx, envelope);
+        target.store.importTables(tx, envelope);
+        const rules = target.store.listRuleAssertions(tx);
+        assert.deepEqual(rules.map(({ id, status }) => [id, status]),
+          [["free", "imported_unverified"], ["inactive", "inactive"]]);
+        assert.deepEqual(resolveTariffRuleFactorAt({
+          rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+        }), { status: "none" });
+      });
+      assert.throws(() => target.database.transaction((tx) => target.store.importTables(tx, {
+        ...envelope,
+        rule_assertion: (envelope["rule_assertion"] as Record<string, unknown>[])
+          .slice(0, 1).map((row) => ({ ...row, value_json: '{"factorScaled":-1}' })),
+      })), /factorScaled/);
+    } finally {
+      source.database.close();
+      target.database.close();
+    }
+  });
+
+  test("stored dated multiplier rule applies during pricing; conflicts stay unknown", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "rules.db"), { create: true });
+    try {
+      seedRevision(opened);
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, pricedModelSnapshot("snap-1", FETCHED_AT, true));
+        opened.store.insertRuleAssertion(tx, rule("rule-free", 0));
+      });
+      const first = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: opened.database.transaction((tx) => opened.store.listSnapshots(tx)),
+      });
+      assert.equal(first.priced, 1);
+      const fact = opened.database.transaction((tx) => opened.store.listPricedFacts(tx))[0];
+      assert.equal(fact?.completeness, "full");
+      if (fact?.completeness === "full") assert.equal(fact.exactScaledUsd, 0n);
+      const linesJson = opened.database.transaction((tx) =>
+        tx.queryOne("SELECT lines_json FROM msg_cost WHERE revision_id = 'rev-1'", [], (r) => r),
+      );
+      const parsed = parseCostLinesJson(String(linesJson?.["lines_json"]));
+      assert.equal(parsed.lines[0]?.factorScaled, 0);
+      assert.equal(parsed.lines[0]?.ruleAssertionId, "rule-free");
+      // A conflicting applicable rule makes the reprice unknown and retracts
+      // the previous active fact instead of silently picking one.
+      opened.database.transaction((tx) => {
+        opened.store.insertRuleAssertion(tx, rule("rule-paid", 20_000));
+      });
+      const conflict = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: opened.database.transaction((tx) => opened.store.listSnapshots(tx)),
+        retroactive: true,
+        reprice: true,
+      });
+      assert.equal(conflict.unknown, 1);
+      assert.equal(conflict.superseded, 1);
+      assert.deepEqual(
+        opened.database.transaction((tx) => opened.store.listPricedFacts(tx)),
+        [],
+      );
+      // Resolving the conflict restores the price as a NEW fact that
+      // supersedes the retracted one, never a silent skipped re-insert.
+      opened.database.transaction((tx) => {
+        tx.execute("UPDATE rule_assertion SET status = 'inactive' WHERE id = 'rule-paid'");
+      });
+      const restored = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: opened.database.transaction((tx) => opened.store.listSnapshots(tx)),
+        reprice: true,
+      });
+      assert.equal(restored.priced, 1);
+      const restoredFacts = opened.database.transaction((tx) => opened.store.listPricedFacts(tx));
+      assert.equal(restoredFacts.length, 1);
+      assert.equal(restoredFacts[0]?.completeness, "full");
+      if (restoredFacts[0]?.completeness === "full") {
+        assert.equal(restoredFacts[0].exactScaledUsd, 0n);
+      }
+      const history = opened.database.transaction((tx) =>
+        tx.queryOne("SELECT COUNT(*) AS c FROM msg_cost WHERE revision_id = 'rev-1'", [], (r) => r),
+      );
+      assert.equal(Number(history?.["c"]), 2);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("reprice to unknown retracts the active fact idempotently", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "retract.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const snap1 = pricedModelSnapshot("snap-1", FETCHED_AT, true);
+      opened.database.transaction((tx) => {
+        // Price the message after the model-removal snapshot was fetched.
+        tx.execute(
+          "UPDATE src_message_revision SET time_created = ?, time_updated = ? WHERE revision_id = 'rev-1'",
+          [FETCHED_AT + 5000, FETCHED_AT + 5000],
+        );
+        opened.store.saveSnapshot(tx, snap1);
+      });
+      const first = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: [snap1],
+      });
+      assert.equal(first.priced, 1);
+      const snap2 = pricedModelSnapshot("snap-2", FETCHED_AT + 1000, false);
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, snap2);
+      });
+      const retracted = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: [snap1, snap2],
+        reprice: true,
+      });
+      assert.equal(retracted.unknown, 1);
+      assert.equal(retracted.superseded, 1);
+      const state = opened.database.transaction((tx) => ({
+        facts: opened.store.listPricedFacts(tx),
+        active: opened.store.activeFact(tx, "rev-1", "at_time"),
+        costRows: tx.queryOne("SELECT COUNT(*) AS c FROM msg_cost WHERE revision_id = 'rev-1'", [], (r) => r),
+        attempt: tx.queryOne(
+          "SELECT reason, supersedes_fact_id FROM pricing_attempt WHERE revision_id = 'rev-1'",
+          [],
+          (r) => r,
+        ),
+      }));
+      assert.deepEqual(state.facts, []);
+      assert.equal(state.active, undefined);
+      assert.equal(Number(state.costRows?.["c"]), 1);
+      assert.equal(String(state.attempt?.["reason"]), "unknown_model");
+      assert.match(String(state.attempt?.["supersedes_fact_id"]), /^[0-9a-f]{64}$/);
+      const again = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: [snap1, snap2],
+        reprice: true,
+      });
+      assert.equal(again.unknown, 0);
+      assert.ok(again.skippedAlreadyPriced >= 1);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("normal retry completes an existing partial by appending one correction", () => {
+    const opened = openSidecar(join(tmpRoot(), "partial-retry.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const snap = pricedModelSnapshot("snap-1", FETCHED_AT, true);
+      const complete: CatalogSnapshot = {
+        ...pricedModelSnapshot("snap-2", FETCHED_AT, true),
+        models: snap.models.map((model) => ({
+          ...model,
+          rates: [...model.rates, { ...model.rates[0]!, kind: "output" }],
+        })),
+      };
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, snap);
+        opened.store.saveSnapshot(tx, complete);
+        tx.execute(`INSERT INTO token_count(revision_id, norm_version, kind, unit, count)
+          VALUES ('rev-1', ?, 'output', 'tokens', 1000)`, [NORM_GENERATION]);
+      });
+      const run = (snapshot: CatalogSnapshot) => runPricing({
+        database: opened.database, store: opened.store, snapshots: [snapshot],
+      });
+      assert.equal(run(snap).partial, 1);
+      assert.equal(run(snap).partialAlreadyPresent, 1);
+      assert.equal(run(complete).superseded, 1);
+      opened.database.transaction((tx) => {
+        const history = opened.store.tariffReportInputs(tx, "rev-1").facts;
+        assert.equal(history.length, 2);
+        assert.equal(history[1]?.supersedesId, history[0]?.factId);
+        assert.equal(opened.store.listPricedFacts(tx)[0]?.completeness, "full");
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("fact links are scoped on write and imported graph rejects invalid edges", () => {
+    const opened = openSidecar(join(tmpRoot(), "fact-links.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const fact = {
+        revisionId: "rev-1" as never, normVersion: NORM_GENERATION, algoVersion: "pricegen-test",
+        exactScaledUsd: 0n, factId: "base", pricingBasis: "at_time",
+      };
+      opened.database.transaction((tx) => {
+        opened.store.insertCostRow(tx, fact);
+        assert.throws(() => opened.store.insertPricingAttempt(tx, {
+          ...fact, revisionId: "other" as never, reason: "unknown_model", supersedesFactId: "base",
+        }), /revision and basis/);
+        assert.throws(() => opened.store.insertCostRow(tx, {
+          ...fact, factId: "child", pricingBasis: "retroactive_estimate", supersedesFactId: "base",
+        }), /revision and basis/);
+      });
+      const envelope = opened.database.transaction((tx) => opened.store.exportTables(tx));
+      const [base] = envelope["msg_cost"] as Record<string, unknown>[];
+      const attempt = {
+        revision_id: "rev-1", norm_version: NORM_GENERATION, algo_version: "pricegen-test",
+        pricing_basis: "retroactive_estimate", attempted_at: FETCHED_AT, reason: "unknown_model",
+        attempt_id: "foreign-basis", supersedes_fact_id: "base",
+      };
+      const importWith = (replacement: Record<string, unknown[]>) => opened.database.transaction((tx) =>
+        opened.store.importTables(tx, { ...envelope, ...replacement }));
+      const child = (id: string, parent: string) => ({
+        ...base, fact_id: id, supersedes_fact_id: parent, idempotency_key: id,
+      });
+      assert.throws(() => importWith({ pricing_attempt: [attempt] }), /revision and basis/);
+      assert.throws(() => importWith({
+        msg_cost: [child("wrong-basis", "base")].map((row) => ({ ...row, pricing_basis: "retroactive_estimate" })),
+      }), /revision and basis/);
+      assert.throws(() => importWith({ msg_cost: [child("a", "b"), child("b", "a")] }), /cycle/);
+      assert.throws(() => importWith({ msg_cost: [child("a", "base"), child("b", "base")] }), /fork/);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("current fact import requires an explicit non-negative acceptance clock", () => {
+    const opened = openSidecar(join(tmpRoot(), "acceptance-import.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const envelope = opened.database.transaction((tx) => {
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-1" as never, normVersion: NORM_GENERATION, algoVersion: "pricegen-test",
+          exactScaledUsd: 0n, factId: "clock", recordedAtMs: 1000, acceptedAtMs: 0,
+        });
+        assert.equal(opened.store.tariffReportInputs(tx, "rev-1").facts[0]?.acceptedAtMs, 0);
+        return opened.store.exportTables(tx);
+      });
+      const [fact] = envelope["msg_cost"] as Record<string, unknown>[];
+      assert.ok(fact);
+      for (const acceptedAt of [undefined, -1]) {
+        assert.throws(() => opened.database.transaction((tx) => opened.store.importTables(tx, {
+          ...envelope, msg_cost: [{ ...fact, accepted_at: acceptedAt }],
+        })), /accepted_at/);
+      }
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("recordedAt and local acceptedAt persist separately and survive export/import", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "accepted.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const linesJson = serializeCostLines({
+        completeness: "full",
+        lines: [{
+          kind: "input", unit: "tokens", count: 1000n,
+          rateUsdMicrosPerMillionTokens: 0n, tierMinContextTokens: 0,
+          factorScaled: 10_000, exactScaledUsd: 0n,
+        }],
+        unknownLines: [],
+      });
+      opened.database.transaction((tx) => {
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-1" as never,
+          normVersion: NORM_GENERATION,
+          algoVersion: "pricegen-test",
+          exactScaledUsd: 0n,
+          linesJson,
+          pricingBasis: "at_time",
+          recordedAtMs: 1111,
+          acceptedAtMs: 5555,
+        });
+      });
+      const inputs = opened.database.transaction((tx) => opened.store.tariffReportInputs(tx, "rev-1"));
+      assert.equal(inputs.facts[0]?.recordedAtMs, 1111);
+      assert.equal(inputs.facts[0]?.acceptedAtMs, 5555);
+      const exported = opened.database.transaction((tx) => opened.store.exportTables(tx));
+      const imported = openSidecar(join(root, "accepted-import.db"), { create: true });
+      try {
+        imported.database.transaction((tx) => imported.store.importTables(tx, exported));
+        const fact = imported.database.transaction((tx) =>
+          tx.queryOne("SELECT priced_at, accepted_at FROM msg_cost WHERE revision_id = 'rev-1'", [], (r) => r),
+        );
+        assert.equal(Number(fact?.["priced_at"]), 1111);
+        assert.equal(Number(fact?.["accepted_at"]), 5555);
+      } finally {
+        imported.database.close();
+      }
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("normStatus error during reprice retracts the previous active fact", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "norm-error.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const snap = pricedModelSnapshot("snap-1", FETCHED_AT, true);
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, snap);
+      });
+      const first = runPricing({ database: opened.database, store: opened.store, snapshots: [snap] });
+      assert.equal(first.priced, 1);
+      opened.database.transaction((tx) => {
+        tx.execute("UPDATE revision_norm SET norm_status = 'error' WHERE revision_id = 'rev-1'");
+      });
+      const retracted = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: [snap],
+        reprice: true,
+      });
+      assert.equal(retracted.unknown, 1);
+      assert.equal(retracted.superseded, 1);
+      const state = opened.database.transaction((tx) => ({
+        facts: opened.store.listPricedFacts(tx),
+        active: opened.store.activeFact(tx, "rev-1", "at_time"),
+        attempt: tx.queryOne(
+          "SELECT reason, supersedes_fact_id FROM pricing_attempt WHERE revision_id = 'rev-1'",
+          [],
+          (r) => r,
+        ),
+      }));
+      assert.deepEqual(state.facts, []);
+      assert.equal(state.active, undefined);
+      assert.equal(String(state.attempt?.["reason"]), "unknown_token_semantics");
+      assert.match(String(state.attempt?.["supersedes_fact_id"]), /^[0-9a-f]{64}$/);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("tariff report keeps the full fact chain and applies retraction as-of", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "history.db"), { create: true });
+    try {
+      seedRevision(opened);
+      const linesJson = serializeCostLines({
+        completeness: "full",
+        lines: [{
+          kind: "input", unit: "tokens", count: 1000n,
+          rateUsdMicrosPerMillionTokens: 0n, tierMinContextTokens: 0,
+          factorScaled: 10_000, exactScaledUsd: 0n,
+        }],
+        unknownLines: [],
+      });
+      const ids = opened.database.transaction((tx) => {
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-1" as never, normVersion: NORM_GENERATION, algoVersion: "pricegen-test",
+          exactScaledUsd: 0n, linesJson, pricingBasis: "at_time",
+          recordedAtMs: 1000, acceptedAtMs: 1000,
+        });
+        const first = opened.store.tariffReportInputs(tx, "rev-1").facts[0];
+        assert.ok(first);
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-1" as never, normVersion: NORM_GENERATION, algoVersion: "pricegen-test",
+          exactScaledUsd: 0n, linesJson, pricingBasis: "at_time",
+          recordedAtMs: 2000, acceptedAtMs: 2000, supersedesFactId: first.factId,
+        });
+        const chain = opened.store.tariffReportInputs(tx, "rev-1").facts;
+        assert.equal(chain.length, 2);
+        return { first: chain[0]?.factId, second: chain[1]?.factId };
+      });
+      assert.ok(ids.second);
+      const boundary = {
+        modelUsedInInterval: false, hiddenChangesPossible: false, clockReliable: true,
+      };
+      const before = buildTariffReport({
+        revisionId: "rev-1", asOfMs: 1500, clock: "accepted",
+        facts: opened.database.transaction((tx) => opened.store.tariffReportInputs(tx, "rev-1").facts
+          .map((f) => ({ ...f, id: f.factId }))),
+        boundary, usage: "positive",
+      });
+      assert.equal(before.projection.status, "selected");
+      if (before.projection.status === "selected") {
+        assert.equal(before.projection.fact.id, ids.first);
+      }
+      opened.database.transaction((tx) => {
+        opened.store.insertPricingAttempt(tx, {
+          revisionId: "rev-1" as never,
+          normVersion: NORM_GENERATION,
+          algoVersion: "pricegen-test",
+          pricingBasis: "at_time",
+          reason: "unknown_model",
+          supersedesFactId: ids.second,
+        });
+      });
+      const after = buildTariffReport({
+        revisionId: "rev-1", asOfMs: Date.now() + 60_000, clock: "accepted",
+        facts: opened.database.transaction((tx) => opened.store.tariffReportInputs(tx, "rev-1").facts
+          .map((f) => ({ ...f, id: f.factId }))),
+        boundary, usage: "positive",
+      });
+      assert.equal(after.boundary.status, "unknown");
+      assert.deepEqual(after.projection, { status: "unknown", reason: "no_fact" });
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("observation provenance hashes validators before storage/export/import", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "prov.db"), { create: true });
+    try {
+      const exported = opened.database.transaction((tx) => {
+        opened.store.insertObservation(tx, {
+          id: "obs-prov", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid/models",
+          observedAtMs: FETCHED_AT, acceptedAtMs: FETCHED_AT,
+          httpStatus: 200, status: "success",
+          provenanceJson: JSON.stringify({ etag: '"super-secret-token"' }),
+        });
+        return opened.store.exportTables(tx);
+      });
+      const exportedText = JSON.stringify(exported["observation"]);
+      assert.equal(exportedText.includes("super-secret-token"), false);
+      assert.match(exportedText, /sha256:[0-9a-f]{64}/);
+      const imported = openSidecar(join(root, "prov-import.db"), { create: true });
+      try {
+        imported.database.transaction((tx) => imported.store.importTables(tx, exported));
+        const row = imported.database.transaction((tx) =>
+          tx.queryOne("SELECT provenance_json FROM observation WHERE id = 'obs-prov'", [], (r) => r),
+        );
+        assert.equal(String(row?.["provenance_json"]).includes("super-secret-token"), false);
+        assert.match(String(row?.["provenance_json"]), /sha256:[0-9a-f]{64}/);
+      } finally {
+        imported.database.close();
+      }
+    } finally {
+      opened.database.close();
+    }
   });
 });

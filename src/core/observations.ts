@@ -9,6 +9,59 @@ export const PAYLOAD_BLOB_MAX_BYTES = 4 * 1024 * 1024;
 export const PAYLOAD_BLOB_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 export const PAYLOAD_BLOB_BUDGET_BYTES = 512 * 1024 * 1024;
 
+/** Structural allowlist for observation provenance (no free-form/private text). */
+export const OBSERVATION_PROVENANCE_KEYS: ReadonlySet<string> = new Set([
+  "method", "httpDate", "etag", "lastModified", "redirects", "bytes",
+  "clockQuality", "completenessSource", "sourceVersion", "requestDurationMs",
+]);
+
+const IDENTIFIER_RE = /^[a-z][a-z0-9_.:-]{0,63}$/;
+const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+const HTTP_DATE_RE =
+  /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const SHA256_HASH_RE = /^sha256:[0-9a-f]{64}$/;
+const ETAG_RE = /^(W\/)?"[\x20\x21\x23-\x7E]{0,198}"$/;
+
+/**
+ * Field-specific bounds for provenance values. The key allowlist alone
+ * does not stop a collector from putting a token or private text into an
+ * allowed string field, so each key has a strict shape.
+ */
+export function validateObservationProvenanceValue(key: string, value: unknown): void {
+  if (!OBSERVATION_PROVENANCE_KEYS.has(key)) {
+    throw new Error(`provenance field ${key} is not allowed`);
+  }
+  const isSafeInt = (v: unknown): v is number =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  const isString = (v: unknown, re: RegExp): boolean => typeof v === "string" && re.test(v);
+  const ok = ((): boolean => {
+    switch (key) {
+      case "method":
+      case "clockQuality":
+      case "completenessSource":
+        return isString(value, IDENTIFIER_RE);
+      case "sourceVersion":
+        return isString(value, VERSION_RE);
+      case "etag":
+        return isString(value, ETAG_RE) || isString(value, SHA256_HASH_RE);
+      case "lastModified":
+        return isString(value, HTTP_DATE_RE) || isString(value, ISO_DATE_RE) ||
+          isString(value, SHA256_HASH_RE);
+      case "httpDate":
+        return isString(value, HTTP_DATE_RE);
+      case "redirects":
+        return isSafeInt(value) && value <= 10;
+      case "bytes":
+      case "requestDurationMs":
+        return isSafeInt(value);
+      default:
+        return false;
+    }
+  })();
+  if (!ok) throw new Error(`provenance field ${key} has invalid format`);
+}
+
 export interface PayloadBlobInput {
   /** SHA-256 hex of the exact bytes stored (post-sanitization). */
   readonly contentHash: string;
@@ -195,11 +248,11 @@ export function extractSessionEvidence(row: {
     kind: row.type,
     timeCreatedMs: row.timeCreatedMs,
     timeUpdatedMs: row.timeUpdatedMs,
-    ...(typeof completedRaw === "number" && Number.isSafeInteger(completedRaw)
+    ...(typeof completedRaw === "number" && Number.isSafeInteger(completedRaw) && completedRaw >= 0
       ? { completedAtMs: completedRaw }
       : {}),
     ...(shortString(error?.["type"]) !== undefined ? { errorType: shortString(error?.["type"]) } : {}),
-    ...(typeof statusRaw === "number" && Number.isSafeInteger(statusRaw)
+    ...(typeof statusRaw === "number" && Number.isInteger(statusRaw) && statusRaw >= 100 && statusRaw <= 599
       ? { errorStatus: statusRaw }
       : {}),
     ...(modelRef(data["model"]) !== undefined

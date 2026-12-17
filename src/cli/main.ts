@@ -748,19 +748,22 @@ async function main(): Promise<void> {
         fail("tariff report: --call-time must be an ISO timestamp");
       }
       const data = opened.database.transaction((tx) =>
-        opened.store.tariffReportInputs(tx, revisionId as string),
+        opened.store.tariffReportInputs(tx, revisionId as string, asOfMs),
       );
+      const visibleFacts = data.facts.filter((fact) =>
+        (clock === "accepted" ? fact.acceptedAtMs : fact.recordedAtMs) <= asOfMs);
       const usage =
-        data.facts.some((f) => f.basis !== "no_usage")
+        visibleFacts.some((f) => f.basis !== "no_usage")
           ? ("positive" as const)
-          : data.facts.length > 0
+          : visibleFacts.length > 0
             ? ("none" as const)
             : ("unknown" as const);
       const nums = <T,>(values: readonly (T | undefined)[]): T[] =>
         values.filter((v): v is T => v !== undefined);
       const before = nums(data.boundary.map((b) => b.observedBeforeMs));
       const after = nums(data.boundary.map((b) => b.observedAfterMs));
-      const official = nums(data.boundary.map((b) => b.claimedEffectiveAtMs));
+      const official = nums(data.boundary.filter((b) => b.method === "official")
+        .map((b) => b.claimedEffectiveAtMs));
       const report = buildTariffReport({
         revisionId: revisionId as string,
         asOfMs,
@@ -772,8 +775,12 @@ async function main(): Promise<void> {
           ...(official.length > 0 ? { officialExactMs: official } : {}),
           ...(data.launch !== undefined ? { launch: data.launch } : {}),
           modelUsedInInterval: usage === "positive",
-          hiddenChangesPossible: false,
+          // A confirmed client refresh supplies a scoped launch fallback.
+          // Without it or an official date, local brackets alone are insufficient.
+          hiddenChangesPossible: official.length === 0 &&
+            !(data.launch?.covered && data.launch.refreshConfirmed),
           clockReliable: true,
+          allowMidpoint: false,
         },
         usage,
         ...(callTimeMs !== undefined ? { callTimeMs } : {}),

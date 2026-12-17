@@ -24,6 +24,8 @@ export function selectCorrectionAsOf(input: {
   readonly facts: readonly CorrectionFact[];
   readonly asOfMs: number;
   readonly clock: "accepted" | "recorded";
+  /** Facts retracted as of this projection (still validated in the graph). */
+  readonly hiddenIds?: ReadonlySet<string>;
 }): CorrectionSelection {
   if (!Number.isSafeInteger(input.asOfMs) || input.facts.length > MAX_FACTS) {
     return { status: "unknown", reason: "invalid_graph" };
@@ -35,6 +37,7 @@ export function selectCorrectionAsOf(input: {
     if (
       fact.id.length === 0 || fact.revisionId.length === 0 || fact.basis.length === 0 ||
       !Number.isSafeInteger(fact.recordedAtMs) || !Number.isSafeInteger(fact.acceptedAtMs) ||
+      fact.recordedAtMs < 0 || fact.acceptedAtMs < 0 ||
       all.has(fact.id) ||
       (revisionId !== undefined && fact.revisionId !== revisionId) ||
       (basis !== undefined && fact.basis !== basis)
@@ -65,14 +68,18 @@ export function selectCorrectionAsOf(input: {
     }
     for (const id of path) complete.add(id);
   }
-  const visible = input.facts.filter((fact) =>
+  const timeVisible = input.facts.filter((fact) =>
     (input.clock === "accepted" ? fact.acceptedAtMs : fact.recordedAtMs) <= input.asOfMs,
   );
+  // Supersession is historical: a retracted head still supersedes its
+  // predecessor, so retracting it yields no active fact, not an older price.
+  const visible = timeVisible.filter((fact) => !(input.hiddenIds?.has(fact.id) ?? false));
   if (visible.length === 0) return { status: "unknown", reason: "no_fact" };
-  const superseded = new Set(visible.flatMap((fact) =>
+  const superseded = new Set(timeVisible.flatMap((fact) =>
     fact.supersedesId === undefined ? [] : [fact.supersedesId],
   ));
   const heads = visible.filter((fact) => !superseded.has(fact.id));
+  if (heads.length === 0) return { status: "unknown", reason: "no_fact" };
   if (heads.length !== 1) return { status: "unknown", reason: "conflict" };
   return { status: "selected", fact: heads[0] as CorrectionFact };
 }

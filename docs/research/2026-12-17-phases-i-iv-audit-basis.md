@@ -98,14 +98,17 @@ npm.cmd run verify   # typecheck + lint + tests + build + GUI + compiled plugin
 ## 5. Явно не закрыто / ограничения (для аудита)
 
 1. **Phase iv не подключён к реальному lifecycle хоста**: реализован core-контракт
-   и sidecar-примитивы, но плагинные хуки OpenCode (launch/setup/refresh/dispatch/
-   Cleanup) к нему пока не подключены; реальная запись не разрешена. Phase i
-   uncovered-пути (Desktop/TUI/shared/remote/reload/WS, offline, cleanup) не
-   измерены.
-2. **Нет отдельного `acceptedAt` у фактов**: `msg_cost` хранит одно локальное
-   время `priced_at`; as-of проекция использует его и для `recordedAt`, и для
-   `acceptedAt`. Source-time vs local-acceptance различаются только на уровне
-   rule_assertion (поле `accepted_at`).
+   и sidecar-примитивы (исправлены fence при повторном захвате и immutable
+   committed-attempt), но плагинные хуки OpenCode (launch/setup/refresh/dispatch/
+   Cleanup) к нему пока не подключены: в публичном API `@opencode/plugin` 2.5.1
+   `setup` — серверный lifecycle без клиентского launch/launcher hook, а плагину
+   запрещено импортировать write-адаптер sidecar. Нужен composition-root runtime
+   с узким портом и клиентский хук хоста; Phase i uncovered-пути
+   (Desktop/TUI/shared/remote/reload/WS, offline, cleanup) не измерены.
+2. **`acceptedAt` — отдельная колонка `msg_cost.accepted_at`** (`priced_at` —
+   recorded/priced time). Текущий импорт требует явные неотрицательные часы
+   принятия для фактов с ID; fallback на `priced_at` зарезервирован для старых
+   строк без `fact_id`. Новая DDL требует свежей copy-first конвертации.
 3. **Нон-токенные ставки сохраняются и экспортируются, но не ценообразуются**:
    их знаменатель (per million чего) не установлен payload'ом; это Phase iii
    descriptor-работа, сделан только token-путь.
@@ -115,14 +118,38 @@ npm.cmd run verify   # typecheck + lint + tests + build + GUI + compiled plugin
    пересчитываются.
 5. **Retention**: дефолты 4 MiB / 90 дней / 512 MiB зашиты константами core, не
    конфигом; удаление blob не доказывает исчезновение байтов из backup/WAL.
-6. **`provenance_json`/`result_json`**: allowlist реализован, но набор ключей
-   минимальный и расширяется только правкой контракта.
+6. **`provenance_json`/`result_json`**: allowlist и форматы значений проверяются.
+   304 требует совпадения переданных валидаторов с одной локальной записью
+   успешного 200; импортированные наблюдения не подтверждают локальную
+   привязку. Для `method`, `clockQuality`, `completenessSource` и `sourceVersion`
+   пока действуют форматы и ограничения длины: словари значений источников
+   не утверждены, строка подходящего формата не гарантирует отсутствие секрета.
 7. **Планы/окна/биллинг**: `/usage` residual и billing history в резолвер не
    подключены; evidence-источники реализованы частично (официальные точные
    даты, события сессий, launch; публичные каталоги/трекер и billing history
-   остаются на уровне дизайна).
-8. **Конвертация live dev DB** под новую DDL не выполнялась; выполнена только
-   на копии с отчётом инвариантов. Live-шаг требует отдельного одобрения.
+   остаются на уровне дизайна). Scope/quality evidence фильтруются, но полная
+   атрибуция к изменению остаётся ограниченной. Отчёт ограничивает evidence
+   и launch срезом и требует подтверждённый client launch того же устройства
+   для fallback; связь конкретной ревизии с `run_id` и отдельное время
+   подтверждения refresh пока не сохраняются.
+8. **Конвертация live dev DB** под новую DDL (`accepted_at`,
+   `pricing_attempt.supersedes_fact_id`) не выполнялась. Прежняя проверка
+   копии не покрывает новый `CHECK` часов принятия; требуется повторная
+   проверка копии, затем отдельное одобрение live-шага.
+9. **Датированные правила**: исполняется минимальный контракт множителей
+   `modeltally.tariff-rule.v1` (scope provider/model/source, effective_from/to,
+   примитивный `when`, factorScaled, конфликт → unknown, provenance в
+   `lines_json.ruleAssertionId`); полный DSL фаз iii (расписания, tier/rate
+   overrides, планы/окна/лимиты) не реализован. Активные утверждения из
+   внешнего архива сохраняются как `imported_unverified`; отдельный CLI
+   для локального одобрения не добавлен.
+10. **Reprice → unknown**: старый активный факт сохраняется в истории, но
+   отзывается append-only строкой `pricing_attempt.supersedes_fact_id`. До
+   отзыва голова доступна на срезе; начиная с отзыва она скрыта, и предыдущий
+   факт цепочки не возвращается. Часы самого отзыва пока одни (`attempted_at`).
+11. **Отсутствующий `unit` в каталоге** трактуется как `tokens` для исторических
+   Go/Zen/models.dev-профилей (явный неизвестный unit отбрасывается). Новый
+   профиль источника без `unit` потребует отдельного профиля/дескриптора.
 
 ## 6. Изменения настроек репозитория (прозрачно)
 

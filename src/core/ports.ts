@@ -9,6 +9,7 @@ import type { Plan } from "../domain/plans.js";
 import type { StorageTransaction } from "../storage/port.js";
 import type { UnknownPriceReason } from "../domain/money.js";
 import type { UnknownTokenLine } from "./pricing.js";
+import type { RuleAssertionInput } from "./observations.js";
 
 export interface SourceFingerprint {
   readonly schemaHash: string;
@@ -201,6 +202,10 @@ export interface CostRowInput {
   readonly idempotencyKey?: string;
   /** Prior fact this row supersedes (retroactive recalculation). */
   readonly supersedesFactId?: string;
+  /** Local acceptance time; recordedAt (priced_at) is stored separately. */
+  readonly acceptedAtMs?: number;
+  /** Local record time (priced_at); defaults to now. */
+  readonly recordedAtMs?: number;
   /** Correction operation that produced this fact, when any. */
   readonly correctionOpId?: string;
 }
@@ -214,6 +219,8 @@ export interface PricingAttemptInput {
   readonly reason: UnknownPriceReason;
   /** Collection/pricing attempt identity, independent of fact identity. */
   readonly attemptId?: string;
+  /** Active fact retracted by an attempt that established unknown. */
+  readonly supersedesFactId?: string;
 }
 
 export interface StoredRevision {
@@ -239,6 +246,8 @@ export interface PricingStorePort {
   ): StoredRevision[];
   insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean;
   insertPricingAttempt(tx: StorageTransaction, attempt: PricingAttemptInput): boolean;
+  /** Fact id last retracted by an unknown-result attempt for this revision/basis. */
+  retractedFactId(tx: StorageTransaction, revisionId: string, pricingBasis: string): string | undefined;
   /** "priced" = FULL current-generation rows; "partial" = partial
    * current-generation rows; "unknown" = pricing_attempt rows. */
   countCostRows(tx: StorageTransaction, status?: "priced" | "partial" | "unknown"): number;
@@ -421,6 +430,7 @@ export interface SidecarStorePort
       readonly basis: string;
       readonly recordedAtMs: number;
       readonly acceptedAtMs: number;
+      readonly retractedAtMs?: number;
       readonly supersedesId?: string;
       readonly completeness: "full" | "partial";
     }>;
@@ -463,6 +473,8 @@ export interface SidecarStorePort
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
   recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean;
   listOutcomes(tx: StorageTransaction, limit: number): StoredOutcome[];
+  /** Retained rule assertions for bounded dated-rule resolution in pricing. */
+  listRuleAssertions(tx: StorageTransaction): readonly RuleAssertionInput[];
   exportTables(tx: StorageTransaction): Record<string, unknown[]>;
   /** Idempotent import of an exported payload; returns inserted counts per table. */
   importTables(

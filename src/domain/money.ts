@@ -247,7 +247,8 @@ export function formatListPricePerMillionTokensRounded(
 export type UnknownPriceReason =
   | "before_first_snapshot"
   | "unknown_model"
-  | "unknown_token_semantics";
+  | "unknown_token_semantics"
+  | "unknown_tariff_rule";
 
 export type MaybePriced<T> =
   | { readonly status: "priced"; readonly amount: T }
