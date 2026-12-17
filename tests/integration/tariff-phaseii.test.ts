@@ -138,12 +138,21 @@ describe("phase ii payload blobs, observations and retention", () => {
           observedAtMs: FETCHED_AT + 4, acceptedAtMs: FETCHED_AT + 5,
           httpStatus: 304, status: "success",
         }),
+        obs304CrossScope: opened.store.insertObservation(tx, {
+          id: "obs-304-cross", kind: "catalog_fetch", sourceKind: "go",
+          sourceUrl: "https://example.invalid/other",
+          scope: "other-account",
+          observedAtMs: FETCHED_AT + 6, acceptedAtMs: FETCHED_AT + 7,
+          httpStatus: 304, contentHash: hash, status: "success",
+        }),
       }));
       assert.equal(results.first, true);
       assert.equal(results.dup, false);
       assert.deepEqual(results.obsOk, { inserted: true, bound: true });
       assert.deepEqual(results.obs304, { inserted: true, bound: true });
       assert.deepEqual(results.obs304NoBlob, { inserted: true, bound: false });
+      // Same hash but another source/URL/scope is not a revalidation.
+      assert.deepEqual(results.obs304CrossScope, { inserted: true, bound: false });
 
       opened.database.transaction((tx) => {
         const rows = tx.query(
@@ -314,10 +323,18 @@ describe("phase ii payload blobs, observations and retention", () => {
           bytes: new TextEncoder().encode("meta-bytes"), createdAtMs: FETCHED_AT,
         });
         assert.equal(filled, true);
+        // A 304 revalidates a prior same-source/URL/scope observation.
+        const prior = opened.store.insertObservation(tx, {
+          id: "obs-filled-200", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid/models",
+          observedAtMs: FETCHED_AT + 1, acceptedAtMs: FETCHED_AT + 1,
+          httpStatus: 200, contentHash: hash, status: "success",
+        });
+        assert.deepEqual(prior, { inserted: true, bound: true });
         const bound = opened.store.insertObservation(tx, {
           id: "obs-filled-304", kind: "catalog_fetch", sourceKind: "zen",
           sourceUrl: "https://example.invalid/models",
-          observedAtMs: FETCHED_AT + 1, acceptedAtMs: FETCHED_AT + 1,
+          observedAtMs: FETCHED_AT + 2, acceptedAtMs: FETCHED_AT + 2,
           httpStatus: 304, contentHash: hash, status: "success",
         });
         assert.deepEqual(bound, { inserted: true, bound: true });

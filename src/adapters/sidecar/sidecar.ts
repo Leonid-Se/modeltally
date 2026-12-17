@@ -1635,6 +1635,21 @@ export class SqliteSidecar implements SidecarStorePort {
     }
     const url = sanitizeRecordedUrl(input.sourceUrl);
     const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [input.id]);
+    // A 304 only revalidates the SAME source/URL/scope that previously
+    // stored this blob: a bare hash match across scopes is not evidence.
+    if (input.httpStatus === 304 && bound && blobId !== null) {
+      const prior = this.one(
+        tx,
+        `SELECT id FROM observation
+         WHERE payload_blob_id = ? AND source_kind = ? AND source_url = ? AND scope = ?
+         LIMIT 1`,
+        [blobId, input.sourceKind, url, input.scope ?? ""],
+      );
+      if (prior === undefined) {
+        bound = false;
+        blobId = null;
+      }
+    }
     let status = input.status;
     if (input.httpStatus === 304 && !bound) {
       // A 304 without a previously validated blob is not a successful
