@@ -117,17 +117,17 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     const pill = pills[0]!;
     const shown = pill.show({});
     assert.ok(shown);
-    assert.equal(shown.label, "5h ≤90% · weekly ≤4.0% · observe");
+    assert.equal(shown.label, "5h ≤90% · w ≤4% · observe");
     assert.equal(shown.tone, "warning"); // hypothetical block in observe never renders as applied danger
     assert.equal(shown.icon, "clock"); // tone colours the icon
     assert.equal(shown.rows?.length, 2);
     assert.equal(shown.rows?.[0]?.icon, "clock");
     assert.equal(shown.rows?.[0]?.tone, "success");
     assert.equal(shown.rows?.[1]?.tone, "warning"); // weekly beyond block threshold, capped in observe
-    assert.match(shown.rows?.[1]?.detail ?? "", /≤4\.0%/);
+    assert.match(shown.rows?.[1]?.detail ?? "", /≤4%/);
     emit(indicatorState("50000000"));
     const updated = pill.show({});
-    assert.equal(updated?.label, "5h ≤90% · weekly ≤50% · observe");
+    assert.equal(updated?.label, "5h ≤90% · w ≤50% · observe");
     assert.equal(updated?.tone, "warning");
   });
 
@@ -143,7 +143,7 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     assert.ok(shown);
     assert.equal(shown.tone, "warning"); // action warn, never applied block danger
     assert.equal(shown.rows?.[1]?.tone, "warning"); // weekly beyond block threshold, still warn
-    assert.match(shown.rows?.[1]?.detail ?? "", /≤4\.0%/);
+    assert.match(shown.rows?.[1]?.detail ?? "", /≤4%/);
   });
 
   test("host-limits fallback unwraps the {data} envelope and labels itself", async () => {
@@ -162,7 +162,7 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
       },
     );
     assert.equal(pills.length, 1);
-    assert.equal(pills[0]?.show({})?.label, "host weekly ≤4.0%");
+    assert.equal(pills[0]?.show({})?.label, "host w ≤4%");
   });
 
   test("a late host-limits answer never overwrites a gate event", async () => {
@@ -183,10 +183,10 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
     );
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
     emit(indicatorState("4000000"));
-    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · weekly ≤4.0% · observe");
+    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · w ≤4% · observe");
     resolveLimits({ data: { go: { weekly: { percent: 10, limited: false, resetsAt: Date.now() + 3_600_000 } } } });
     await new Promise<void>((resolve) => setTimeout(resolve, 20));
-    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · weekly ≤4.0% · observe");
+    assert.equal(pills[0]?.show({})?.label, "5h ≤90% · w ≤4% · observe");
   });
 
   test("window death re-renders on the reactive clock tick without a successful poll", async (t) => {
@@ -209,10 +209,10 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
       const { pills } = await loadGuiSetup({ indicatorPollSeconds: 10 }, "2.5.1", dying, {
         getIndicator: async () => dying,
       });
-      assert.equal(pills[0]?.show({})?.label, "5h ≤4.0% · weekly ≤50% · observe");
+      assert.equal(pills[0]?.show({})?.label, "5h ≤4% · w ≤50% · observe");
       t.mock.method(Date, "now", () => now + 2_000);
       for (const entry of intervals) if (entry.ms === 1000) entry.cb();
-      assert.equal(pills[0]?.show({})?.label, "weekly ≤50% · partial · observe");
+      assert.equal(pills[0]?.show({})?.label, "w ≤50% · partial · observe");
     } finally {
       globalThis.setInterval = realSetInterval;
     }
@@ -276,7 +276,7 @@ describe("GUI pill adapter (committed bundle, fake ctx)", () => {
         }),
       },
     );
-    assert.equal(pills[0]?.show({})?.label, "host weekly ≤4.0%");
+    assert.equal(pills[0]?.show({})?.label, "host w ≤4%");
   });
 
   test("style off and host drift contribute nothing", async () => {

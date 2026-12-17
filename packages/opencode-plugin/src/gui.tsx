@@ -14,6 +14,7 @@ import {
   indicatorFromLimits,
   indicatorView,
   isQuotaIndicatorState,
+  shortWindowLabel,
   type HostLimitsInfo,
   type QuotaIndicatorState,
 } from "../../../src/core/quota-indicator.js";
@@ -175,7 +176,7 @@ export default Plugin.define({
                   : "success";
           return {
             id: w.key,
-            label: w.key,
+            label: shortWindowLabel(w.key),
             icon: "clock" as const,
             ...(rowTone !== undefined ? { tone: rowTone } : {}),
             detail:
@@ -187,21 +188,24 @@ export default Plugin.define({
                   : w.state,
           };
         });
-        // Label shows the two headline windows (5h rolling +
-        // weekly) when present; tone still follows the tightest.
+        // Label shows the headline windows (5h rolling, weekly,
+        // monthly) when present; tone still follows the tightest.
         const headline = hardDead
           ? ""
           : (current?.windows ?? [])
           .filter(
             (w) =>
-              (w.key === "rolling" || w.key === "weekly") &&
+              (w.key === "rolling" || w.key === "weekly" || w.key === "monthly") &&
               w.remainingBoundScaled !== undefined &&
               (w.state === "usable" || w.state === "fresh_no_reset") &&
               (w.resetsAtMs === undefined || w.resetsAtMs > now) &&
               !(w.state === "fresh_no_reset" && ageMs !== undefined && current !== undefined && ageMs >= current.ttlMs),
           )
-          .sort((a, b) => (a.key === "rolling" ? -1 : b.key === "rolling" ? 1 : 0))
-          .map((w) => `${w.key === "rolling" ? "5h" : "weekly"} ≤${formatBoundPercent(BigInt(w.remainingBoundScaled!))}`)
+          .sort((a, b) => {
+            const order = (k: string) => (k === "rolling" ? 0 : k === "weekly" ? 1 : k === "monthly" ? 2 : 3);
+            return order(a.key) - order(b.key);
+          })
+          .map((w) => `${shortWindowLabel(w.key)} ≤${formatBoundPercent(BigInt(w.remainingBoundScaled!))}`)
           .join(" · ");
         const suffix =
           (view.kind === "partial" ? " · partial" : view.kind === "stale" ? " · stale" : "") +

@@ -231,7 +231,7 @@ export interface IndicatorView {
   readonly kind: "known" | "stale" | "unknown" | "partial";
   readonly tone: "ok" | "warn" | "block" | "unknown";
   readonly tightestKey?: string;
-  /** e.g. "≤42%" at ≥10% remaining, "≤4.0%" below 10% (owner format rule); never a bare exact remainder. */
+  /** e.g. "≤42%", "≤4.3%" only when sub-percent precision exists (owner format rule); never a bare exact remainder. */
   readonly boundPercentText?: string;
   readonly ringFraction: number | null;
   readonly textLabel: string;
@@ -243,17 +243,33 @@ const TEN_PERCENT_SCALED = 10_000_000n;
 const CLOCK_SKEW_MS = 60_000;
 
 /**
- * Display formatting for a remaining bound (owner rule): below
- * 10% remaining show tenths ("≤4.0%"), at or above 10% show
- * whole percents ("≤42%"). Rounding is UP in both cases so the
- * "≤" claim stays true for the scaled upper bound.
+ * Display formatting for a remaining bound (owner rule, revised):
+ * tenths are shown only below 10% AND only when the bound carries
+ * sub-percent precision. A whole-percent bound never renders a fake
+ * ".0" (the old rule showed tenths below 10% even when the source
+ * only reports whole percents, so the decimal digit never changed).
+ * Rounding is UP in both cases so the "≤" claim stays true for the
+ * scaled upper bound; a tenths value rounding up to 100 falls back
+ * to the whole-percent form ("10%").
  */
 export function formatBoundPercent(boundScaled: bigint): string {
-  if (boundScaled < TEN_PERCENT_SCALED) {
+  const wholePercent = boundScaled % SCALE === 0n;
+  if (!wholePercent && boundScaled < TEN_PERCENT_SCALED) {
     const tenths = (boundScaled + 99_999n) / 100_000n;
-    return `${tenths / 10n}.${tenths % 10n}%`;
+    if (tenths < 100n) return `${tenths / 10n}.${tenths % 10n}%`;
   }
   return `${(boundScaled + SCALE - 1n) / SCALE}%`;
+}
+
+/**
+ * Compact window names for every user-facing label: the rolling 5-hour
+ * window is "5h", weekly is "w" and monthly is "m" (owner's format).
+ */
+export function shortWindowLabel(key: string): string {
+  if (key === "rolling") return "5h";
+  if (key === "weekly") return "w";
+  if (key === "monthly") return "m";
+  return key;
 }
 
 function unknownView(textLabel: string): IndicatorView {
@@ -361,7 +377,7 @@ export function indicatorView(state: QuotaIndicatorState | undefined, nowMs: num
     tightestKey: tightest.key,
     boundPercentText,
     ringFraction,
-    textLabel: `${isHostLimits ? "host " : ""}${tightest.key} ${boundPercentText}${suffix}`,
+    textLabel: `${isHostLimits ? "host " : ""}${shortWindowLabel(tightest.key)} ${boundPercentText}${suffix}`,
     ...(stale ? { ageText: `${Math.round(ageMs / 1000)}s old` } : {}),
   };
 }

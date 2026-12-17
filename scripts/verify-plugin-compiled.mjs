@@ -1,12 +1,11 @@
-// Compiled-plugin smoke check: loads the compiled server entry and
-// the committed GUI bundle the way the desktop host loads it (as a
-// CommonJS module whose "@opencode/plugin/gui" and
-// "@opencode/plugin/rpc" imports resolve to the installed SDK
-// instances). Asserts the server plugin shape and that the GUI
+// Compiled-plugin smoke check: loads the compiled server entry, the
+// Psychoscript GUI manifest the desktop host (2.6.1+) reads, and the
+// legacy CommonJS bundle kept for the gui.tsx unit harness. Asserts
+// the server plugin shape, the manifest contract, and that the legacy
 // bundle's default export is a Plugin.define config with setup.
 // Run via `npm run verify:plugin-compiled` after `npm run build`.
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import Module, { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -21,11 +20,17 @@ assert.equal(server.id, "modeltally");
 assert.equal(typeof server.setup, "function");
 
 const bundlePath = join(packageDir, "dist", "gui-experimental.cjs");
-assert.ok(existsSync(bundlePath), "GUI bundle missing (run npm run build:gui)");
+assert.ok(existsSync(bundlePath), "legacy GUI bundle missing (run npm run build:gui)");
 
 const entries = Host.resolve({ directory: packageDir.replaceAll("\\", "/") });
-assert.ok(entries.gui?.endsWith("gui-experimental.cjs"), `unexpected gui entry: ${String(entries.gui)}`);
+// The host loads the Psychoscript manifest; the legacy .cjs is ignored.
+assert.ok(entries.gui?.endsWith("plugin.toml"), `unexpected gui entry: ${String(entries.gui)}`);
 assert.ok(entries.server?.endsWith("src/index.ts"), `unexpected server entry: ${String(entries.server)}`);
+const manifest = readFileSync(join(packageDir, "gui", "plugin.toml"), "utf8");
+assert.match(manifest, /^id = "modeltally"$/m);
+assert.match(manifest, /^contract = "\d+\.\d+"$/m);
+assert.match(manifest, /^capabilities = \[.*"server-write".*\]$/m);
+assert.ok(existsSync(join(packageDir, "gui", "init.js")), "GUI init.js missing");
 
 const provided = new Map([
   ["@opencode/plugin/gui", await import("@opencode/plugin/gui")],
@@ -46,4 +51,4 @@ try {
 }
 assert.equal(typeof guiMod?.default?.setup, "function", "GUI bundle default export has no setup()");
 
-console.log("verify:plugin-compiled ok (server entry + GUI bundle load)");
+console.log("verify:plugin-compiled ok (server entry + Psychoscript manifest + legacy GUI bundle load)");
