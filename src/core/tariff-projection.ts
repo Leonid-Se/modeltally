@@ -4,6 +4,8 @@ import { selectCorrectionAsOf, type CorrectionFact } from "./tariff-corrections.
 
 export interface ProjectionFact extends CorrectionFact {
   readonly completeness: "full" | "partial";
+  /** Local time a retraction attempt hid this fact (single timestamp today). */
+  readonly retractedAtMs?: number;
 }
 
 export type ProjectionResult =
@@ -55,7 +57,17 @@ export function selectProjectionAsOf(input: {
   for (const basis of order) {
     const facts = byBasis.get(basis);
     if (facts === undefined) continue;
-    const selection = selectCorrectionAsOf({ facts, asOfMs: input.asOfMs, clock: input.clock });
+    const hiddenIds = new Set(
+      facts
+        .filter((fact) => fact.retractedAtMs !== undefined && fact.retractedAtMs <= input.asOfMs)
+        .map((fact) => fact.id),
+    );
+    const selection = selectCorrectionAsOf({
+      facts,
+      asOfMs: input.asOfMs,
+      clock: input.clock,
+      ...(hiddenIds.size > 0 ? { hiddenIds } : {}),
+    });
     if (selection.status === "unknown") {
       if (selection.reason === "no_fact") continue;
       return selection;

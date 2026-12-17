@@ -17,6 +17,8 @@ export interface BoundaryInputs {
   readonly modelUsedInInterval: boolean;
   readonly hiddenChangesPossible: boolean;
   readonly clockReliable: boolean;
+  /** False when the caller cannot attribute the bracket to one change. */
+  readonly allowMidpoint?: boolean;
 }
 
 export function resolveTariffBoundary(input: BoundaryInputs): BoundaryResult {
@@ -53,7 +55,7 @@ export function resolveTariffBoundary(input: BoundaryInputs): BoundaryResult {
       (after === undefined || launch.atMs <= after)) {
     return { status: "resolved", atMs: launch.atMs, method: "launch" };
   }
-  if (before === undefined || after === undefined || !input.modelUsedInInterval) {
+  if (input.allowMidpoint === false || before === undefined || after === undefined || !input.modelUsedInInterval) {
     return { status: "unknown", reason: "insufficient_evidence" };
   }
   // BigInt avoids overflow when both endpoints are individually safe integers.

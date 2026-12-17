@@ -63,7 +63,8 @@ export function buildTariffReport(input: TariffReportInput): TariffReport {
       : undefined;
   let newTariffApplies: boolean | undefined;
   if (input.callTimeMs !== undefined && boundary.status === "resolved") {
-    const launchMs = input.boundary.launch?.atMs ?? 0;
+    const launch = input.boundary.launch;
+    const launchMs = launch?.covered && launch.refreshConfirmed ? launch.atMs : 0;
     newTariffApplies = isNewTariffEffective(input.callTimeMs, launchMs, boundary.atMs);
   }
   return {

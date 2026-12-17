@@ -6,6 +6,7 @@
 // action. §4.4 stays closed: this writes observations only.
 
 import type { StorageTransaction } from "../storage/port.js";
+import { validateObservationProvenanceValue } from "./observations.js";
 
 export type ObserverAttemptState =
   | "pending"
@@ -154,6 +155,20 @@ function validateSessionEvent(event: Record<string, unknown>): void {
       throw new Error(`observer: invalid ${key}`);
     }
   }
+  if (
+    event["completedAtMs"] !== undefined &&
+    (typeof event["completedAtMs"] !== "number" || !Number.isSafeInteger(event["completedAtMs"]) ||
+      event["completedAtMs"] < 0)
+  ) {
+    throw new Error("observer: invalid completedAtMs");
+  }
+  if (
+    event["errorStatus"] !== undefined &&
+    (typeof event["errorStatus"] !== "number" || !Number.isInteger(event["errorStatus"]) ||
+      event["errorStatus"] < 100 || event["errorStatus"] > 599)
+  ) {
+    throw new Error("observer: invalid errorStatus");
+  }
 }
 
 function validateObservation(observation: ObserverObservation): void {
@@ -173,9 +188,7 @@ function validateObservation(observation: ObserverObservation): void {
   }
   for (const [key, value] of Object.entries(observation.provenance ?? {})) {
     if (!PROVENANCE_KEYS.has(key)) throw new Error(`observer: provenance field ${key} not allowed`);
-    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") {
-      throw new Error("observer: provenance values must be primitives");
-    }
+    validateObservationProvenanceValue(key, value);
   }
 }
 

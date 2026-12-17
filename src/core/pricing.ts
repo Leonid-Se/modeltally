@@ -26,6 +26,8 @@ import {
   type TimeMultiplierRule,
 } from "./catalog.js";
 import { sourceKindForProvider, type PolicyStatus } from "./policy.js";
+import type { RuleAssertionInput } from "./observations.js";
+import { combineScaledFactors, resolveTariffRuleFactorAt } from "./tariff-rules.js";
 
 /**
  * Generation stamp, NOT a schema version. Price rows are immutable
@@ -61,6 +63,8 @@ export interface PricedLine {
   /** Policy status at pricing time; present only for reasoning priced
    * via the output fallback. */
   readonly reasoningStatus?: PolicyStatus;
+  /** Dated rule assertion(s) whose multiplier produced factorScaled. */
+  readonly ruleAssertionId?: string;
 }
 
 /** One token kind (positive count) that could not be priced. */
@@ -106,6 +110,7 @@ export type PriceResult =
       readonly status: "unknown";
       readonly reason: UnknownPriceReason;
       readonly snapshotId?: EntityId;
+      readonly pricingBasis?: PricingBasis;
     };
 
 export type PricingBasis =
@@ -139,6 +144,8 @@ export interface PriceOptions {
   readonly catalogProviderId?: string;
   /** Context-size definition for tier selection (per-provider policy). */
   readonly contextTierDefinition?: string;
+  /** Dated multiplier rule assertions retained in the sidecar. */
+  readonly ruleAssertions?: readonly RuleAssertionInput[];
 }
 
 const WEEKDAY = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
@@ -352,12 +359,39 @@ export function priceMessage(input: {
         ? "retroactive_estimate"
         : "at_time";
   const contextTokens = contextTokensOf(positive, input.options.contextTierDefinition);
-  const factorScaled =
+  const catalogFactorScaled =
     input.options.applyTimeMultipliers === false
       ? 10_000
       : timeFactorScaledAt(model, input.timestampMs);
-  if (factorScaled === undefined) {
-    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id };
+  if (catalogFactorScaled === undefined) {
+    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id, pricingBasis };
+  }
+  let factorScaled = catalogFactorScaled;
+  let ruleAssertionId: string | undefined;
+  if (input.options.ruleAssertions !== undefined && input.options.ruleAssertions.length > 0) {
+    const rule = resolveTariffRuleFactorAt({
+      rules: input.options.ruleAssertions,
+      atMs: input.timestampMs,
+      providerId: input.providerId,
+      modelId: input.modelId,
+      sourceKind: snapshot.sourceKind,
+      predicateInputs: {
+        ...(contextTokens <= BigInt(Number.MAX_SAFE_INTEGER)
+          ? { contextTokens: Number(contextTokens) }
+          : {}),
+      },
+    });
+    if (rule.status === "unknown") {
+      return { status: "unknown", reason: "unknown_tariff_rule", snapshotId: snapshot.id, pricingBasis };
+    }
+    if (rule.status === "resolved") {
+      const combined = combineScaledFactors(factorScaled, rule.factorScaled);
+      if (combined === undefined) {
+        return { status: "unknown", reason: "unknown_tariff_rule", snapshotId: snapshot.id, pricingBasis };
+      }
+      factorScaled = combined;
+      ruleAssertionId = rule.ruleId;
+    }
   }
   const lines: PricedLine[] = [];
   const unknownByKey = new Map<string, UnknownTokenLine>();
@@ -409,13 +443,14 @@ export function priceMessage(input: {
       ...(viaOutputFallback && input.options.reasoningStatus !== undefined
         ? { reasoningStatus: input.options.reasoningStatus }
         : {}),
+      ...(ruleAssertionId !== undefined ? { ruleAssertionId } : {}),
     });
     total += exact;
   }
   const unknownLines = [...unknownByKey.values()];
   if (unknownLines.length > 0 && lines.length === 0) {
     // All kinds unknown: a zero known sum must never read as a price.
-    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id };
+    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id, pricingBasis };
   }
   if (unknownLines.length > 0) {
     return {
@@ -522,12 +557,20 @@ function parsePricedLineRecord(value: unknown, index: number): PricedLine {
     `lines[${index}].tierMinContextTokens`,
     0,
   );
-  const factorScaled = parseIntField(value["factorScaled"], `lines[${index}].factorScaled`, 1);
+  const factorScaled = parseIntField(value["factorScaled"], `lines[${index}].factorScaled`, 0);
   if (rate * count * BigInt(factorScaled) !== exact) {
     throw linesJsonError(`lines[${index}] exactScaledUsd does not equal rate*count*factor`);
   }
   const rateKindRaw = value["rateKind"];
   const reasoningStatusRaw = value["reasoningStatus"];
+  const ruleAssertionIdRaw = value["ruleAssertionId"];
+  if (
+    ruleAssertionIdRaw !== undefined &&
+    (typeof ruleAssertionIdRaw !== "string" || ruleAssertionIdRaw.length === 0 ||
+      ruleAssertionIdRaw.length > 4096)
+  ) {
+    throw linesJsonError(`lines[${index}].ruleAssertionId must be a bounded non-empty string`);
+  }
   const parsedRateKind = rateKindRaw !== undefined
     ? parseKindField(rateKindRaw, `lines[${index}].rateKind`)
     : kind;
@@ -552,6 +595,7 @@ function parsePricedLineRecord(value: unknown, index: number): PricedLine {
     ...(reasoningStatusRaw !== undefined
       ? { reasoningStatus: parseReasoningStatusField(reasoningStatusRaw, `lines[${index}].reasoningStatus`) }
       : {}),
+    ...(ruleAssertionIdRaw !== undefined ? { ruleAssertionId: String(ruleAssertionIdRaw) } : {}),
   };
 }
 

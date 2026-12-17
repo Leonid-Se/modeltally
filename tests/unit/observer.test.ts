@@ -212,6 +212,14 @@ describe("observer core contract", () => {
     assert.equal(credentials.failed, 1);
     const badProvenance = cycle(lease, writer, [observationOp("o-4", { provenance: { workspace: "/home/me" } })]);
     assert.equal(badProvenance.failed, 1);
+    const secretValue = cycle(lease, writer, [observationOp("o-5", {
+      provenance: { httpDate: "Bearer secret" },
+    })]);
+    assert.equal(secretValue.failed, 1);
+    const longEtag = cycle(lease, writer, [observationOp("o-6", {
+      provenance: { etag: `"${"a".repeat(300)}"` },
+    })]);
+    assert.equal(longEtag.failed, 1);
     assert.equal(writer.observations.length, 0);
   });
 });
@@ -248,6 +256,28 @@ describe("observer lease in the sidecar", () => {
         assert.deepEqual(
           opened.store.observerInterruptedAttempts(tx, now + 61_001 + 60_000),
           ["b-1"],
+        );
+        // Re-acquiring an expired lease, even by the same owner, bumps
+        // the fence so pre-pause attempts cannot resume.
+        const aAgain = opened.store.observerLease(tx, {
+          owner: "owner-b", nowMs: now + 61_001 + 60_001, ttlMs: 60_000,
+        });
+        assert.deepEqual(aAgain, { fence: 3 });
+        assert.throws(
+          () => opened.store.observerCommitAttempt(tx, {
+            attemptId: "b-old", fence: 2, nowMs: now + 61_001 + 60_002, state: "in_progress",
+          }),
+          /stale fence/,
+        );
+        // A committed attempt is immutable; a repeated id is rejected.
+        opened.store.observerCommitAttempt(tx, {
+          attemptId: "b-new", fence: 3, nowMs: now + 61_001 + 60_002, state: "committed",
+        });
+        assert.throws(
+          () => opened.store.observerCommitAttempt(tx, {
+            attemptId: "b-new", fence: 3, nowMs: now + 61_001 + 60_003, state: "in_progress",
+          }),
+          /already committed/,
         );
       });
     } finally {

@@ -131,7 +131,7 @@ describe("tariff report from the sidecar and CLI", () => {
           method: "official", recordedAtMs: T0,
         });
         opened.store.insertLaunch(tx, {
-          id: "launch-1", runId: "run-1", anchor: "setup", source: "client",
+          id: "launch-1", deviceId: DEVICE, runId: "run-1", anchor: "setup", source: "client",
           launchedAtMs: BOUNDARY - 120_000, refreshStatus: "confirmed",
         });
         opened.store.insertCostRow(tx, {
@@ -159,6 +159,104 @@ describe("tariff report from the sidecar and CLI", () => {
       assert.deepEqual(report.label, { date: "2026-01-10", provenance: "official" });
       assert.equal(report.projection.status, "selected");
       assert.equal(report.newTariffApplies, true);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("CLI uses a confirmed device launch and excludes evidence recorded after the cutoff", () => {
+    const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
+    const path = join(root, "sidecar.db");
+    const opened = openSidecar(path, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-1', ?, 'msg-1', 1, 'sess-1', 'assistant', 0, ?, ?, '{}', 'h1', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        opened.store.insertLaunch(tx, {
+          id: "covered", deviceId: DEVICE, runId: "run-1", anchor: "setup", source: "client",
+          launchedAtMs: BOUNDARY, refreshStatus: "confirmed",
+        });
+        opened.store.insertLaunch(tx, {
+          id: "future", deviceId: DEVICE, runId: "run-2", anchor: "setup", source: "server",
+          launchedAtMs: BOUNDARY + 200, refreshStatus: "confirmed",
+        });
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "later-evidence", category: "price", method: "official",
+          claimedEffectiveAtMs: BOUNDARY - 500, recordedAtMs: BOUNDARY + 300,
+        });
+      });
+      const cli = join(process.cwd(), "dist", "src", "cli", "main.js");
+      const reportAt = (asOf: number) => JSON.parse(execFileSync(process.execPath, [
+        cli, "tariff", "report", "--revision", "rev-1", "--sidecar", path,
+        "--as-of", new Date(asOf).toISOString(),
+        "--call-time", new Date(BOUNDARY + 50).toISOString(),
+      ], { encoding: "utf8" })) as ReturnType<typeof buildTariffReport>;
+      assert.equal(reportAt(BOUNDARY - 1).boundary.status, "unknown");
+      const launch = reportAt(BOUNDARY + 100);
+      assert.deepEqual(launch.boundary, { status: "resolved", atMs: BOUNDARY, method: "launch" });
+      assert.equal(launch.label?.provenance, "launch");
+      assert.equal(launch.newTariffApplies, true);
+      const official = reportAt(BOUNDARY + 400);
+      assert.equal(official.label?.provenance, "official");
+      assert.equal(official.newTariffApplies, true);
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("report ignores other-scope evidence and unconfirmed/server launches", () => {
+    const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
+    const path = join(root, "sidecar.db");
+    const opened = openSidecar(path, { create: true });
+    try {
+      const data = opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-1', ?, 'msg-1', 1, 'sess-1', 'assistant', 0, ?, ?, '{}', 'h1', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        tx.execute(
+          "UPDATE src_message_revision SET provider_id = 'opencode', model_id = 'm1' WHERE revision_id = 'rev-1'",
+        );
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "ev-other-model", category: "price",
+          scopeJson: JSON.stringify({ model: "m2" }),
+          claimedEffectiveAtMs: BOUNDARY, observedBeforeMs: BOUNDARY - 60_000,
+          observedAfterMs: BOUNDARY + 60_000, method: "official", recordedAtMs: T0,
+        });
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "ev-unknown-scope-field", category: "price",
+          scopeJson: JSON.stringify({ providerId: "opencode", accountId: "other" }),
+          claimedEffectiveAtMs: BOUNDARY, observedBeforeMs: BOUNDARY - 60_000,
+          observedAfterMs: BOUNDARY + 60_000, method: "official", recordedAtMs: T0,
+        });
+        opened.store.insertLaunch(tx, {
+          id: "launch-1", deviceId: DEVICE, runId: "run-1", anchor: "setup",
+          source: "client", launchedAtMs: BOUNDARY - 120_000, refreshStatus: "started",
+        });
+        return opened.store.tariffReportInputs(tx, "rev-1");
+      });
+      assert.deepEqual(data.boundary, []);
+      assert.equal(data.launch?.refreshConfirmed, false);
+      const report = buildTariffReport({
+        revisionId: "rev-1",
+        asOfMs: T0 + 1000,
+        clock: "accepted",
+        facts: [fact("f1")],
+        boundary: {
+          ...(data.launch !== undefined ? { launch: data.launch } : {}),
+          modelUsedInInterval: true,
+          hiddenChangesPossible: false,
+          clockReliable: true,
+        },
+        usage: "positive",
+      });
+      assert.equal(report.boundary.status, "unknown");
     } finally {
       opened.database.close();
     }

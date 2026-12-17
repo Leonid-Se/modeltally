@@ -72,7 +72,7 @@ function parseDateMultipliers(cost: Record<string, unknown>): DateMultiplierRule
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
-    if (typeof factor !== "number" || !Number.isFinite(factor) || factor <= 0) continue;
+    if (typeof factor !== "number" || !Number.isFinite(factor) || factor < 0) continue;
     const when = entry["when"];
     if (!isRecord(when) || !isRecord(when["date"])) continue;
     const gte = when["date"]["gte"];
@@ -80,9 +80,10 @@ function parseDateMultipliers(cost: Record<string, unknown>): DateMultiplierRule
     const fromMs = Date.parse(gte);
     if (!Number.isFinite(fromMs)) continue;
     const factorScaled = Math.round(factor * 10_000);
-    // A positive factor below half a scaled unit must not become a
-    // published zero rule: scaled 0 is reserved for explicit zeros.
-    if (factorScaled <= 0) continue;
+    // An explicit 0 is a published free rule and must survive. A
+    // positive factor below half a scaled unit rounds to 0 and must
+    // not become a free rule either.
+    if (factor > 0 && factorScaled <= 0) continue;
     rules.push({ factorScaled, fromMs });
   }
   return rules;
@@ -96,7 +97,7 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
     // Object factors (e.g. { text: 0.5 } for batch) are not time rules.
-    if (typeof factor !== "number" || !Number.isFinite(factor) || factor <= 0) continue;
+    if (typeof factor !== "number" || !Number.isFinite(factor) || factor < 0) continue;
     const when = entry["when"];
     if (!isRecord(when)) continue;
     const daysRaw = isRecord(when["utc_days"]) ? when["utc_days"]["in"] : undefined;
@@ -135,7 +136,7 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
     collect(when["any"] ?? when["all"] ?? when);
     if (windows.length === 0) continue;
     const factorScaled = Math.round(factor * 10_000);
-    if (factorScaled <= 0) continue;
+    if (factor > 0 && factorScaled <= 0) continue;
     rules.push({ factorScaled, utcDays, utcWindows: windows });
   }
   return rules;
