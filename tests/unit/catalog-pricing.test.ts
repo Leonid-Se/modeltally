@@ -266,6 +266,22 @@ describe("Go catalog normalization (golden fixture)", () => {
     }
   });
 
+  test("non-scalar explicit tier prices cannot fall back to base rates", () => {
+    for (const price of [true, null, { usd: 2 }]) {
+      const snap = parseOpenAiCatalog({
+        payload: { data: [{ id: "invalid", cost: { text: {
+          input: { price: 1, overrides: [{ when: { context: { gt: 5 } }, price }] },
+          output: { price: 2 },
+        } } }] },
+        sourceKind: "zen", providerId: "opencode",
+        sourceUrl: "https://example.invalid", fetchedAtMs: FETCHED_AT,
+        contentHash: "h", snapshotId: SNAPSHOT_ID,
+      });
+      assert.equal(snap.models[0]?.rates.some((rate) => rate.kind === "input"), false);
+      assert.equal(snap.models[0]?.rates.some((rate) => rate.kind === "output"), true);
+    }
+  });
+
   test("scalar-invalid tier prices drop their direction/kind, never fall back", () => {
     const snap = parseOpenAiCatalog({
       payload: {

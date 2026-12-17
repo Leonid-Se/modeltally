@@ -49,15 +49,12 @@ function dollarsToScaledMicros(value: unknown): ListUsdMicrosPerMillionTokens | 
 }
 
 /**
- * A scalar price (JSON number/string) that exact parsing rejects —
- * negative, or more precision than per-million micros can hold.
- * Such a tier price must not silently fall back to the base rate.
- * Non-scalar prices (e.g. TTL-banded cache-write objects) are not
- * handled here: they simply yield no rate for their own kind.
+ * An explicit price that cannot be represented must not silently
+ * fall back to the base rate. An absent field can be an unrelated
+ * tier override and does not itself invalidate that kind.
  */
-function isInvalidScalarPrice(value: unknown): boolean {
-  return (typeof value === "string" || typeof value === "number") &&
-    dollarsToScaledMicros(value) === undefined;
+function isInvalidTierPrice(value: unknown): boolean {
+  return value !== undefined && dollarsToScaledMicros(value) === undefined;
 }
 
 const WEEKDAY_INDEX: Record<string, number> = {
@@ -160,7 +157,7 @@ function tiersOf(node: Record<string, unknown>, baseUnit: TokenUnit): TierSpec[]
     // A tier without an explicit unit inherits the direction's unit.
     const tierUnit = catalogUnitOf(entry);
     if (tierUnit === "unknown" || (tierUnit !== undefined && tierUnit !== baseUnit)) return undefined;
-    if (isInvalidScalarPrice(entry["price"])) return undefined;
+    if (isInvalidTierPrice(entry["price"])) return undefined;
     out.push({ minContext: gt + 1, price: entry["price"], cache: entry["cache"] });
   }
   return out;
@@ -254,8 +251,8 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
       invalidCacheKinds.add("cache_write");
       continue;
     }
-    if (isInvalidScalarPrice(cache["read"])) invalidCacheKinds.add("cache_read");
-    if (isInvalidScalarPrice(cache["write"])) invalidCacheKinds.add("cache_write");
+    if (isInvalidTierPrice(cache["read"])) invalidCacheKinds.add("cache_read");
+    if (isInvalidTierPrice(cache["write"])) invalidCacheKinds.add("cache_write");
   }
   if (invalidCacheKinds.size > 0) {
     rates.splice(0, rates.length, ...rates.filter((r) => !invalidCacheKinds.has(r.kind)));
@@ -397,7 +394,7 @@ export function parseModelsDevCatalog(input: {
           ["input_audio", "audio"],
         ];
         for (const [field, kind] of fields) {
-          if (isInvalidScalarPrice(c[field])) invalid.add(kind);
+          if (isInvalidTierPrice(c[field])) invalid.add(kind);
         }
         return invalid;
       };
