@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import { asDeviceId, createUlid } from "../../src/domain/identity.js";
+import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
+import { buildTariffReport } from "../../src/core/tariff-report.js";
+import type { ProjectionFact } from "../../src/core/tariff-projection.js";
+
+const T0 = Date.UTC(2026, 0, 1);
+const BOUNDARY = Date.UTC(2026, 0, 10, 12);
+const DEVICE = asDeviceId(createUlid(T0, new Uint8Array(10).fill(9)));
+
+function fact(id: string, overrides?: Partial<ProjectionFact>): ProjectionFact {
+  return {
+    id,
+    revisionId: "rev-1",
+    basis: "at_time",
+    recordedAtMs: T0,
+    acceptedAtMs: T0,
+    completeness: "full",
+    ...overrides,
+  };
+}
+
+describe("tariff report composition", () => {
+  test("official exact boundary gives one date + provenance, projection selected", () => {
+    const report = buildTariffReport({
+      revisionId: "rev-1",
+      asOfMs: T0 + 1000,
+      clock: "recorded",
+      facts: [fact("f1")],
+      boundary: {
+        observedBeforeMs: BOUNDARY - 60_000,
+        observedAfterMs: BOUNDARY + 60_000,
+        officialExactMs: [BOUNDARY],
+        modelUsedInInterval: true,
+        hiddenChangesPossible: false,
+        clockReliable: true,
+      },
+      usage: "positive",
+      callTimeMs: BOUNDARY,
+    });
+    assert.equal(report.boundary.status, "resolved");
+    assert.deepEqual(report.label, { date: "2026-01-10", provenance: "official" });
+    assert.equal(report.projection.status, "selected");
+    // T >= max(L, X) with no launch anchor.
+    assert.equal(report.newTariffApplies, true);
+  });
+
+  test("midpoint is last resort only for used models; label says estimate", () => {
+    const base = {
+      revisionId: "rev-1",
+      asOfMs: T0 + 1000,
+      clock: "recorded" as const,
+      facts: [fact("f1")],
+      usage: "positive" as const,
+    };
+    const used = buildTariffReport({
+      ...base,
+      boundary: {
+        observedBeforeMs: T0,
+        observedAfterMs: T0 + 100_000,
+        modelUsedInInterval: true,
+        hiddenChangesPossible: false,
+        clockReliable: true,
+      },
+    });
+    assert.equal(used.boundary.status, "resolved");
+    if (used.boundary.status === "resolved") assert.equal(used.boundary.method, "midpoint");
+    assert.deepEqual(used.label, { date: "2026-01-01", provenance: "estimate" });
+    const unused = buildTariffReport({
+      ...base,
+      usage: "none",
+      boundary: {
+        observedBeforeMs: T0,
+        observedAfterMs: T0 + 100_000,
+        modelUsedInInterval: false,
+        hiddenChangesPossible: false,
+        clockReliable: true,
+      },
+    });
+    assert.equal(unused.boundary.status, "unknown");
+    assert.equal(unused.label, undefined);
+  });
+
+  test("conflicting correction heads are a conflict, not last-write-wins", () => {
+    const report = buildTariffReport({
+      revisionId: "rev-1",
+      asOfMs: T0 + 10_000,
+      clock: "recorded",
+      facts: [
+        fact("f1"),
+        fact("f2"),
+        fact("f3", { supersedesId: "f1" }),
+        fact("f4", { supersedesId: "f1" }),
+      ],
+      boundary: {
+        modelUsedInInterval: true,
+        hiddenChangesPossible: false,
+        clockReliable: true,
+      },
+      usage: "positive",
+    });
+    assert.equal(report.projection.status, "unknown");
+    if (report.projection.status === "unknown") {
+      assert.equal(report.projection.reason, "conflict");
+    }
+  });
+});
+
+describe("tariff report from the sidecar and CLI", () => {
+  test("stored boundary, launch and fact chain feed the CLI report", () => {
+    const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
+    const path = join(root, "sidecar.db");
+    const opened = openSidecar(path, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-1', ?, 'msg-1', 1, 'sess-1', 'assistant', 0, ?, ?, '{}', 'h1', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "ev-official", category: "price", claimedEffectiveAtMs: BOUNDARY,
+          observedBeforeMs: BOUNDARY - 60_000, observedAfterMs: BOUNDARY + 60_000,
+          method: "official", recordedAtMs: T0,
+        });
+        opened.store.insertLaunch(tx, {
+          id: "launch-1", runId: "run-1", anchor: "setup", source: "client",
+          launchedAtMs: BOUNDARY - 120_000, refreshStatus: "confirmed",
+        });
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-1" as never, normVersion: "normgen-test",
+          algoVersion: "pricegen-test", exactScaledUsd: 0n,
+          pricingBasis: "at_time",
+          linesJson: JSON.stringify({ completeness: "full", lines: [], unknownLines: [] }),
+        });
+      });
+      const cli = join(process.cwd(), "dist", "src", "cli", "main.js");
+      const out = execFileSync(process.execPath, [
+        cli, "tariff", "report", "--revision", "rev-1", "--sidecar", path,
+        // Fact rows carry local priced_at (= now): project as-of after it.
+        "--as-of", new Date(Date.now() + 60_000).toISOString(),
+        "--call-time", new Date(BOUNDARY + 1).toISOString(),
+      ], { encoding: "utf8" });
+      const report = JSON.parse(out) as {
+        boundary: { status: string; method?: string };
+        label?: { date: string; provenance: string };
+        projection: { status: string };
+        newTariffApplies?: boolean;
+      };
+      assert.equal(report.boundary.status, "resolved");
+      assert.equal(report.boundary.method, "official");
+      assert.deepEqual(report.label, { date: "2026-01-10", provenance: "official" });
+      assert.equal(report.projection.status, "selected");
+      assert.equal(report.newTariffApplies, true);
+    } finally {
+      opened.database.close();
+    }
+  });
+});

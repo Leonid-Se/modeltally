@@ -408,6 +408,36 @@ export interface SidecarStorePort
     readonly partialRows: number;
     readonly partialRevisions: number;
   }>;
+  /**
+   * Inputs for the dated-tariff report of one revision: its immutable
+   * fact chain (as-of metadata), recorded boundary evidence and the
+   * latest launch. `acceptedAtMs` equals `pricedAtMs` today: the store
+   * keeps one local time per fact (documented limitation).
+   */
+  tariffReportInputs(tx: StorageTransaction, revisionId: string): {
+    readonly facts: ReadonlyArray<{
+      readonly factId: string;
+      readonly revisionId: string;
+      readonly basis: string;
+      readonly recordedAtMs: number;
+      readonly acceptedAtMs: number;
+      readonly supersedesId?: string;
+      readonly completeness: "full" | "partial";
+    }>;
+    readonly boundary: ReadonlyArray<{
+      readonly category: string;
+      readonly observedBeforeMs?: number;
+      readonly observedAfterMs?: number;
+      readonly claimedEffectiveAtMs?: number;
+      readonly estimatedEffectiveAtMs?: number;
+      readonly method: string;
+    }>;
+    readonly launch?: {
+      readonly atMs: number;
+      readonly covered: boolean;
+      readonly refreshConfirmed: boolean;
+    };
+  };
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
   recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean;

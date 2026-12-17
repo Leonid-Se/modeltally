@@ -2394,6 +2394,70 @@ export class SqliteSidecar implements SidecarStorePort {
     this.db.exec(`VACUUM INTO '${escaped}'`);
   }
 
+  tariffReportInputs(tx: StorageTransaction, revisionId: string) {
+    const factRows = this.all(
+      tx,
+      `SELECT fact_id, revision_id, pricing_basis, priced_at, supersedes_fact_id,
+              lines_json, exact_scaled_usd, algo_version
+       FROM msg_cost WHERE revision_id = ? ORDER BY rowid ASC`,
+      [revisionId],
+    );
+    const facts = factRows.map((r) => {
+      const parsed = this.classifyCostRow(
+        r["lines_json"],
+        String(r["algo_version"] ?? ""),
+        BigInt(String(r["exact_scaled_usd"] ?? "0")),
+      );
+      return {
+        factId: String(r["fact_id"]),
+        revisionId: String(r["revision_id"]),
+        basis: String(r["pricing_basis"] ?? "at_time"),
+        // One local time per fact is stored today; source time and
+        // local acceptance are not separately recorded.
+        recordedAtMs: Number(r["priced_at"] ?? 0),
+        acceptedAtMs: Number(r["priced_at"] ?? 0),
+        ...(r["supersedes_fact_id"] != null
+          ? { supersedesId: String(r["supersedes_fact_id"]) }
+          : {}),
+        completeness: parsed.completeness,
+      };
+    });
+    const boundary = this.all(
+      tx,
+      `SELECT category, observed_before, observed_after, claimed_effective_at,
+              estimated_effective_at, method
+       FROM boundary_evidence ORDER BY recorded_at ASC, id ASC`,
+    ).map((r) => ({
+      category: String(r["category"]),
+      ...(r["observed_before"] != null ? { observedBeforeMs: Number(r["observed_before"]) } : {}),
+      ...(r["observed_after"] != null ? { observedAfterMs: Number(r["observed_after"]) } : {}),
+      ...(r["claimed_effective_at"] != null
+        ? { claimedEffectiveAtMs: Number(r["claimed_effective_at"]) }
+        : {}),
+      ...(r["estimated_effective_at"] != null
+        ? { estimatedEffectiveAtMs: Number(r["estimated_effective_at"]) }
+        : {}),
+      method: String(r["method"]),
+    }));
+    const launchRow = this.one(
+      tx,
+      `SELECT launched_at, source, refresh_status FROM launch
+       ORDER BY launched_at DESC, id DESC LIMIT 1`,
+    );
+    const launch =
+      launchRow === undefined
+        ? undefined
+        : {
+            atMs: Number(launchRow["launched_at"]),
+            // Launch authority: only a client-part setup/launcher.
+            covered: String(launchRow["source"]) === "client",
+            refreshConfirmed: ["confirmed", "completed", "started"].includes(
+              String(launchRow["refresh_status"]),
+            ),
+          };
+    return { facts, boundary, ...(launch !== undefined ? { launch } : {}) };
+  }
+
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean {
     const res = tx.execute(
       `INSERT OR IGNORE INTO decision_journal(

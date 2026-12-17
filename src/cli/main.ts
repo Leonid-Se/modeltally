@@ -22,6 +22,7 @@ import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { summarizeUnknownLines } from "../core/pricing.js";
 import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
+import { buildTariffReport } from "../core/tariff-report.js";
 import {
   policyForProvider,
   CATALOG_PROVIDER_ALIASES,
@@ -561,6 +562,7 @@ Commands:
   ingest [--dry-run] [--full-audit] [--chunk N] [--tail N]
   catalog fetch --source go|zen|modelsdev | catalog list
   price [--retroactive] [--fallback] [--reprice]
+  tariff report --revision ID [--as-of ISO] [--clock accepted|recorded] [--call-time ISO]
   plan set --tier go --monthly-price-usd N --anchor <monthly resetsAt ISO>
              [--provider P] [--kind subscription|free_period]
              [--effective-from <ISO>] [--effective-to <ISO>]
@@ -730,6 +732,53 @@ async function main(): Promise<void> {
         fallback: hasFlag(args, "fallback"),
         reprice: hasFlag(args, "reprice"),
       }));
+      return;
+    }
+
+    if (command === "tariff" && sub === "report") {
+      const revisionId = flag(args, "revision");
+      if (revisionId === undefined) fail("tariff report: --revision is required");
+      const asOfRaw = flag(args, "as-of");
+      const asOfMs = asOfRaw !== undefined ? Date.parse(asOfRaw) : Date.now();
+      if (!Number.isFinite(asOfMs)) fail("tariff report: --as-of must be an ISO timestamp");
+      const clock = flag(args, "clock") === "recorded" ? "recorded" : "accepted";
+      const callTimeRaw = flag(args, "call-time");
+      const callTimeMs = callTimeRaw !== undefined ? Date.parse(callTimeRaw) : undefined;
+      if (callTimeRaw !== undefined && !Number.isFinite(callTimeMs)) {
+        fail("tariff report: --call-time must be an ISO timestamp");
+      }
+      const data = opened.database.transaction((tx) =>
+        opened.store.tariffReportInputs(tx, revisionId as string),
+      );
+      const usage =
+        data.facts.some((f) => f.basis !== "no_usage")
+          ? ("positive" as const)
+          : data.facts.length > 0
+            ? ("none" as const)
+            : ("unknown" as const);
+      const nums = <T,>(values: readonly (T | undefined)[]): T[] =>
+        values.filter((v): v is T => v !== undefined);
+      const before = nums(data.boundary.map((b) => b.observedBeforeMs));
+      const after = nums(data.boundary.map((b) => b.observedAfterMs));
+      const official = nums(data.boundary.map((b) => b.claimedEffectiveAtMs));
+      const report = buildTariffReport({
+        revisionId: revisionId as string,
+        asOfMs,
+        clock,
+        facts: data.facts.map((f) => ({ ...f, id: f.factId })),
+        boundary: {
+          ...(before.length > 0 ? { observedBeforeMs: Math.max(...before) } : {}),
+          ...(after.length > 0 ? { observedAfterMs: Math.min(...after) } : {}),
+          ...(official.length > 0 ? { officialExactMs: official } : {}),
+          ...(data.launch !== undefined ? { launch: data.launch } : {}),
+          modelUsedInInterval: usage === "positive",
+          hiddenChangesPossible: false,
+          clockReliable: true,
+        },
+        usage,
+        ...(callTimeMs !== undefined ? { callTimeMs } : {}),
+      });
+      print(report);
       return;
     }
 
