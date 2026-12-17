@@ -438,6 +438,27 @@ export interface SidecarStorePort
       readonly refreshConfirmed: boolean;
     };
   };
+  /**
+   * Observer lease/fencing primitives (Phase iv). The core owns the
+   * contract; the store only persists the lease in meta atomically.
+   */
+  observerLease(
+    tx: StorageTransaction,
+    input: { readonly owner: string; readonly nowMs: number; readonly ttlMs: number },
+  ): { readonly fence: number } | undefined;
+  observerCommitAttempt(
+    tx: StorageTransaction,
+    input: {
+      readonly attemptId: string;
+      readonly fence: number;
+      readonly nowMs: number;
+      readonly state: string;
+    },
+  ): void;
+  observerInterruptedAttempts(
+    tx: StorageTransaction,
+    olderThanMs: number,
+  ): readonly string[];
   insertDecisionEvent(tx: StorageTransaction, event: DecisionEventInput): boolean;
   listDecisionEvents(tx: StorageTransaction, limit: number): StoredDecisionEvent[];
   recordOutcome(tx: StorageTransaction, outcome: OutcomeInput): boolean;

@@ -54,6 +54,12 @@ import {
   type UnknownTokenLine,
 } from "../../core/pricing.js";
 import { NORM_GENERATION } from "../../core/token-shape-go.js";
+import type {
+  ObserverLaunch,
+  ObserverObservation,
+  ObserverSessionEvent,
+  ObserverWritePort,
+} from "../../core/observer.js";
 import {
   PAYLOAD_BLOB_MAX_BYTES,
   PAYLOAD_BLOB_TTL_MS,
@@ -425,7 +431,7 @@ export function computeFactIdentity(input: {
 
 type AnyRow = Record<string, SqlValue>;
 
-export class SqliteSidecar implements SidecarStorePort {
+export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   constructor(private readonly db: DatabaseSync) {}
 
   private all(tx: StorageTransaction, sql: string, params: readonly SqlValue[] = []): AnyRow[] {
@@ -2392,6 +2398,143 @@ export class SqliteSidecar implements SidecarStorePort {
   backupTo(path: string): void {
     const escaped = path.replaceAll("'", "''");
     this.db.exec(`VACUUM INTO '${escaped}'`);
+  }
+
+  // ---- Observer write port (Phase iv): typed, append-only ----
+
+  appendLaunch(tx: StorageTransaction, launch: ObserverLaunch): string {
+    this.insertLaunch(tx, {
+      id: launch.launchId,
+      runId: launch.runId,
+      anchor: "setup",
+      source: launch.source,
+      launchedAtMs: launch.atMs,
+      // Server setup is server lifecycle only: it never declares a
+      // client launch, so it stays uncovered rather than "started".
+      refreshStatus: launch.source === "client" ? "started" : "uncovered",
+    });
+    return launch.launchId;
+  }
+
+  heartbeat(tx: StorageTransaction, launchId: string, atMs: number): void {
+    const res = tx.execute(
+      "UPDATE launch SET heartbeat_at = ? WHERE id = ? AND (heartbeat_at IS NULL OR heartbeat_at < ?)",
+      [atMs, launchId, atMs],
+    );
+    if (Number(res.changes) === 0) {
+      const exists = this.one(tx, "SELECT id FROM launch WHERE id = ?", [launchId]);
+      if (exists !== undefined) throw new Error(`observer: heartbeat for ${launchId} is not newer`);
+    }
+  }
+
+  appendObservation(tx: StorageTransaction, observation: ObserverObservation): string {
+    const result = this.insertObservation(tx, {
+      id: observation.observationId,
+      kind: observation.kind,
+      sourceKind: observation.sourceKind,
+      sourceUrl: observation.sourceUrl,
+      observedAtMs: observation.observedAtMs,
+      acceptedAtMs: Date.now(),
+      ...(observation.httpStatus !== undefined ? { httpStatus: observation.httpStatus } : {}),
+      ...(observation.contentHash !== undefined ? { contentHash: observation.contentHash } : {}),
+      status: observation.status,
+      ...(observation.provenance !== undefined
+        ? { provenanceJson: JSON.stringify(observation.provenance) }
+        : {}),
+    });
+    return result.inserted ? observation.observationId : "";
+  }
+
+  appendSessionEvent(tx: StorageTransaction, event: ObserverSessionEvent): string {
+    // Structural allowlist evidence only, stored as a boundary-evidence
+    // record: never a claimed price or a boundary on its own.
+    const id = `event:${event.kind}:${event.timeCreatedMs}:${event.timeUpdatedMs}`;
+    this.insertBoundaryEvidence(tx, {
+      id,
+      category: "session-event",
+      observedBeforeMs: event.timeCreatedMs,
+      observedAfterMs: event.completedAtMs ?? event.timeUpdatedMs,
+      method: "event",
+      evidenceJson: JSON.stringify(event),
+      recordedAtMs: Date.now(),
+    });
+    return id;
+  }
+
+  closeLaunch(
+    tx: StorageTransaction,
+    launchId: string,
+    atMs: number,
+    state: "closed" | "interrupted",
+  ): void {
+    tx.execute(
+      "UPDATE launch SET closed_at = ?, refresh_status = ? WHERE id = ? AND closed_at IS NULL",
+      [atMs, state, launchId],
+    );
+  }
+
+  observerLease(
+    tx: StorageTransaction,
+    input: { readonly owner: string; readonly nowMs: number; readonly ttlMs: number },
+  ): { readonly fence: number } | undefined {
+    const currentOwner = this.getMetaValue(tx, "observer_lease_owner");
+    const untilMs = Number(this.getMetaValue(tx, "observer_lease_until") ?? 0);
+    // One owner per sidecar: a live different owner blocks us.
+    if (untilMs > input.nowMs && currentOwner !== undefined && currentOwner !== input.owner) {
+      return undefined;
+    }
+    let fence = Number(this.getMetaValue(tx, "observer_fence") ?? 0);
+    if (currentOwner !== input.owner) {
+      fence += 1; // new ownership -> strictly increasing fencing token
+      this.setMetaValue(tx, "observer_fence", String(fence));
+    }
+    this.setMetaValue(tx, "observer_lease_owner", input.owner);
+    this.setMetaValue(tx, "observer_lease_until", String(input.nowMs + input.ttlMs));
+    return { fence };
+  }
+
+  observerCommitAttempt(
+    tx: StorageTransaction,
+    input: {
+      readonly attemptId: string;
+      readonly fence: number;
+      readonly nowMs: number;
+      readonly state: string;
+    },
+  ): void {
+    const currentFence = Number(this.getMetaValue(tx, "observer_fence") ?? 0);
+    const untilMs = Number(this.getMetaValue(tx, "observer_lease_until") ?? 0);
+    // Re-checked at publish time: a stale owner never commits.
+    if (input.fence !== currentFence || untilMs < input.nowMs) {
+      throw new Error("observer: stale fence or expired lease");
+    }
+    this.setMetaValue(
+      tx,
+      `observer_attempt:${input.attemptId}`,
+      JSON.stringify({ state: input.state, atMs: input.nowMs, fence: input.fence }),
+    );
+  }
+
+  observerInterruptedAttempts(
+    tx: StorageTransaction,
+    olderThanMs: number,
+  ): readonly string[] {
+    const rows = this.all(
+      tx,
+      "SELECT key, value FROM meta WHERE key LIKE 'observer_attempt:%'",
+    );
+    const out: string[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(String(row["value"])) as { state?: string; atMs?: number };
+        if (parsed.state === "in_progress" && Number(parsed.atMs ?? 0) < olderThanMs) {
+          out.push(String(row["key"]).slice("observer_attempt:".length));
+        }
+      } catch {
+        // Corrupt attempt marker: not an attempt we can recover.
+      }
+    }
+    return out.sort();
   }
 
   tariffReportInputs(tx: StorageTransaction, revisionId: string) {
