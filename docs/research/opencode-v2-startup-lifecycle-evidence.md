@@ -113,6 +113,11 @@ cleanup; не переносить результат standalone на shared/rem
 стандартный urllib не удалял его стандартный User-Agent; причины 403 не
 установлены. Повторный срез:
 
+Параметры probe: Python `urllib.request`, GET с `Accept: application/json`,
+`opener.addheaders = []`, timeout 20 с; browser-вариант добавляет обычный
+Chrome User-Agent, follow-вариант использует стандартный redirect handler;
+остальные два не следуют redirect, credentials и cookies не задаются.
+
 | UTC 17.12 | Вариант | Путь | HTTP | Location | Content-Type | байт |
 |---|---|---|---:|---|---|---:|
 | 02:48:56 | no-UA | `/inference/go/v1/models` | 200 | нет | application/json | 51585 |
@@ -133,13 +138,13 @@ cleanup; не переносить результат standalone на shared/rem
 не доказывают идентичность байтов или постоянную эквивалентность.
 Никакие сырые тела не сохраняются в репозитории.
 
-Отдельное [дополнение владельца](https://github.com/denII-sudo/modeltally/issues/19#issuecomment-7793368371)
+Отдельный [supplement главного агента](https://github.com/denII-sudo/modeltally/issues/19#issuecomment-7793368371)
 за 2026-12-17 02:55 UTC: `/inference/go/v1/models` и `/zen/go/v1/models`
 вернули одинаковые байты, 51585, SHA-256
 `4cd19edd533e9ec2f0915acc1a823d78fd779ef3528e0b59896c919a89089225`;
 `/inference/v1/models` и `/zen/v1/models` — одинаковые байты, 167306, SHA-256
 `eb30d6f52c22ae27f32c34357ca39ed5199556a2e0d21d4ed1a03c258ec569d7`.
-Ни совпадение в срезе владельца, ни расхождение в раздельных GET Terra и Sol
+Ни совпадение в срезе главного агента, ни расхождение в раздельных GET Terra и Sol
 не устанавливают постоянную эквивалентность или различие маршрутов.
 Исторический 403 остаётся необъяснённым.
 
