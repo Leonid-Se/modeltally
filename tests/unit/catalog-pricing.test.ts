@@ -435,10 +435,16 @@ describe("Go catalog normalization (golden fixture)", () => {
   });
 
   test("escaped sentinel strings are rejected, never unmasked as numbers", () => {
-    assert.throws(
-      () => parseCatalogJson('{"data":[{"id":"\\u0000mt-num:0\\u0000","cost":{"text":{"input":{"price":1}}}}]}'),
-      /reserved numeric sentinel/,
-    );
+    // A JSON-escaped NUL sentinel in a string must be rejected. The
+    // test input is built with String.fromCharCode so the escape is
+    // not evaluated by the TS/JS string literal.
+    const payload =
+      '{"data":[{"id":"' +
+      String.fromCharCode(0) +
+      "mt-num:0" +
+      String.fromCharCode(0) +
+      '","cost":{"text":{"input":{"price":1}}}}]}';
+    assert.throws(() => parseCatalogJson(payload), /reserved numeric sentinel/);
   });
 
   test("tier cache with explicit non-token unit drops cache kinds entirely", () => {

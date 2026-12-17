@@ -1441,7 +1441,11 @@ export class SqliteSidecar implements SidecarStorePort {
       if (existing["data"] === null || existing["data"] === undefined) {
         // Metadata-only row (e.g. from import): filling the actual
         // bytes (hash-checked above) makes it validated payload.
-        tx.execute("UPDATE payload_blob SET data = ? WHERE id = ?", [input.bytes, input.contentHash]);
+        tx.execute(
+          "UPDATE payload_blob SET data = ?, retention_expires_at = ? WHERE id = ?",
+          [input.bytes, input.retentionExpiresAtMs ?? Date.now() + PAYLOAD_BLOB_TTL_MS, input.contentHash],
+        );
+        this.evictPayloadBlobs(tx, Date.now());
         return true;
       }
       return false;
@@ -1540,6 +1544,10 @@ export class SqliteSidecar implements SidecarStorePort {
     const url = sanitizeRecordedUrl(input.sourceUrl);
     const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [input.id]);
     if (existing !== undefined) {
+      // A locally evicted blob is not re-bound during re-import: the
+      // observation keeps its null blob ref, preserving idempotency.
+      const blobIdForCompare =
+        existing["payload_blob_id"] === null ? null : blobId;
       const same = this.rowMatches(existing, {
         kind: input.kind,
         source_kind: input.sourceKind,
@@ -1550,8 +1558,8 @@ export class SqliteSidecar implements SidecarStorePort {
         request_started_at: input.requestStartedAtMs ?? null,
         request_ended_at: input.requestEndedAtMs ?? null,
         http_status: input.httpStatus ?? null,
-        payload_blob_id: blobId,
-        content_hash: input.contentHash ?? blobId,
+        payload_blob_id: blobIdForCompare,
+        content_hash: input.contentHash ?? (blobId ?? null),
         status,
         completeness: input.completeness ?? "unknown",
         provenance_json: input.provenanceJson ?? "{}",
@@ -3220,6 +3228,7 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
       validateSidecarShape(db);
     }
     if (options.create) {
+      if (existingVersion !== undefined) validateSidecarShape(db);
       execWithBusyRetry(db, "PRAGMA journal_mode = WAL");
       db.exec("PRAGMA foreign_keys = OFF");
       execWithBusyRetry(db, "BEGIN IMMEDIATE");

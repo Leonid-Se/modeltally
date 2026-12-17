@@ -202,7 +202,11 @@ export function extractSessionEvidence(row: {
     ...(typeof statusRaw === "number" && Number.isSafeInteger(statusRaw)
       ? { errorStatus: statusRaw }
       : {}),
-    ...(modelRef(data["model"]) !== undefined ? { modelId: modelRef(data["model"]) } : {}),
+    ...(modelRef(data["model"]) !== undefined
+      ? { modelId: modelRef(data["model"]) }
+      : modelRef(data["modelID"]) !== undefined
+        ? { modelId: modelRef(data["modelID"]) }
+        : {}),
     ...(modelRef(data["previous"]) !== undefined
       ? { previousModelId: modelRef(data["previous"]) }
       : {}),

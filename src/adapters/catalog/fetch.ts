@@ -47,26 +47,36 @@ const PRICE_CONTEXT_KEYS = new Set([
  * as plain numbers elsewhere (factors, thresholds, sizes).
  */
 export function parseCatalogJson(text: string): unknown {
-  // Reject both a literal NUL sentinel and its JSON-escaped form
-  // ("\u0000mt-num:...") inside genuine strings: after unmasking,
-  // an escaped sentinel in a string value would otherwise collide
-  // with a real numeric literal sentinel.
-  if (text.includes(SENTINEL_PREFIX) || text.includes("\\u0000mt-num:")) {
+  // Reject a literal NUL sentinel only; the escaped form is handled
+  // by the post-decode sentinel scan below.
+  if (text.includes(SENTINEL_PREFIX)) {
     throw new Error("catalog: payload contains reserved numeric sentinel");
   }
   const literals: string[] = [];
   const literalIndex = new Map<string, number>();
   let masked = "";
   let inString = false;
+  let stringBuf = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i] as string;
     if (inString) {
+      stringBuf += ch;
       masked += ch;
       if (ch === "\\" && i + 1 < text.length) {
+        stringBuf += text[i + 1];
         masked += text[i + 1];
         i++;
       } else if (ch === '"') {
         inString = false;
+        try {
+          const decoded = JSON.parse(stringBuf);
+          if (typeof decoded === "string" && decoded.includes(SENTINEL_PREFIX)) {
+            throw new Error("catalog: payload contains reserved numeric sentinel");
+          }
+        } catch (e) {
+          if (e instanceof Error && e.message.includes("reserved numeric sentinel")) throw e;
+        }
+        stringBuf = "";
       }
       continue;
     }
@@ -76,11 +86,28 @@ export function parseCatalogJson(text: string): unknown {
       continue;
     }
     if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      // Only mask numeric literals that are actual JSON number tokens
+      // (not digits inside a string — those are handled by the
+      // in-string branch above and left untouched).
       let j = i;
       if (text[j] === "-") j++;
       while (j < text.length && /[0-9eE+\-.]/.test(text[j] as string)) j++;
       const literal = text.slice(i, j);
-      if (!NUMERIC_LITERAL_RE.test(literal)) throw new Error("catalog: malformed numeric literal");
+      // A number token must be followed by a JSON delimiter, not by
+      // more identifier characters (which would make it part of a
+      // string/identifier we should not touch).
+      const next = j < text.length ? (text[j] as string) : "";
+      if (!NUMERIC_LITERAL_RE.test(literal)) {
+        masked += ch;
+        continue;
+      }
+      // A numeric literal is a JSON token only if followed by a JSON
+      // delimiter. But the final character of the document is also a
+      // valid terminator for the last value.
+      if (j < text.length && !/[,\}\]\s]/.test(next)) {
+        masked += ch;
+        continue;
+      }
       let idx = literalIndex.get(literal);
       if (idx === undefined) {
         idx = literals.length;

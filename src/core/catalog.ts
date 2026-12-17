@@ -52,15 +52,22 @@ export interface CatalogCompleteness {
  */
 export function assessCatalogCompleteness(snapshot: CatalogSnapshot): CatalogCompleteness {
   const models = snapshot.models.length;
-  const modelsWithRates = snapshot.models.filter((m) => m.rates.length > 0).length;
-  const modelsWithPrivacy = snapshot.models.filter((m) => m.privacy !== undefined).length;
+  const modelsWithTextRates = snapshot.models.filter((m) =>
+    m.rates.some((r) => r.kind === "input" || r.kind === "output" || r.kind === "reasoning"),
+  ).length;
+  const modelsWithPrivacy = snapshot.models.filter((m) =>
+    m.privacy !== undefined &&
+    (m.privacy.training !== undefined ||
+      m.privacy.zdr !== undefined ||
+      m.privacy.limitedRegions !== undefined),
+  ).length;
   return {
     inventory: "unknown",
-    prices: models === 0 ? "unknown" : modelsWithRates === models ? "complete" : "partial",
+    prices: models === 0 ? "unknown" : modelsWithTextRates === models ? "complete" : "partial",
     attributes:
       models === 0 ? "unknown" : modelsWithPrivacy === models ? "complete" : "partial",
     models,
-    modelsWithRates,
+    modelsWithRates: modelsWithTextRates,
     modelsWithPrivacy,
   };
 }
