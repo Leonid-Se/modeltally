@@ -16,8 +16,10 @@ import {
 import { parseOpenAiCatalog, parseModelsDevCatalog } from "../../src/adapters/catalog/normalize.js";
 import {
   exactScaledToUsdMicrosRounded,
+  hasExplicitZeroFactorAt,
   priceMessage,
   quotaSharePercentScaled,
+  timeFactorScaledAt,
 } from "../../src/core/pricing.js";
 import { compareModelEras } from "../../src/core/reconcile.js";
 
@@ -183,6 +185,182 @@ describe("Go catalog normalization (golden fixture)", () => {
       }],
     });
     assert.equal(eras[0]?.era, "free");
+  });
+
+  test("modality overrides never leave a base rate to fall back to", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [
+          {
+            id: "audio-minute-override",
+            cost: {
+              text: { output: { price: 3 } },
+              audio: {
+                input: {
+                  unit: "tokens", price: 4,
+                  overrides: [{ when: { context: { gt: 5 } }, unit: "minute", price: 9 }],
+                },
+              },
+            },
+          },
+          {
+            id: "audio-token-override",
+            cost: {
+              text: { output: { price: 3 } },
+              audio: {
+                input: {
+                  unit: "tokens", price: 4,
+                  overrides: [{ when: { context: { gt: 5 } }, unit: "tokens", price: 9 }],
+                },
+              },
+            },
+          },
+        ],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash",
+      snapshotId: SNAPSHOT_ID,
+    });
+    for (const modelId of ["audio-minute-override", "audio-token-override"]) {
+      const model = resolveCatalogModel(snap, "opencode", modelId);
+      assert.equal(model?.rates.some((r) => r.kind === "audio"), false, modelId);
+      assert.equal(model?.rates.some((r) => r.kind === "output"), true, modelId);
+    }
+  });
+
+  test("scalar-invalid tier prices drop their direction/kind, never fall back", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [
+          {
+            id: "bad-tier-price",
+            cost: {
+              text: {
+                input: {
+                  price: 1,
+                  overrides: [{ when: { context: { gt: 5 } }, price: "0.0000001" }],
+                },
+                output: { price: 2 },
+              },
+            },
+          },
+          {
+            id: "bad-tier-cache",
+            cost: {
+              text: {
+                input: {
+                  price: 1,
+                  cache: { read: 0.1 },
+                  overrides: [{ when: { context: { gt: 5 } }, price: 2, cache: { read: "-1" } }],
+                },
+                output: { price: 2 },
+              },
+            },
+          },
+        ],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const badTier = resolveCatalogModel(snap, "opencode", "bad-tier-price");
+    assert.equal(badTier?.rates.some((r) => r.kind === "input"), false);
+    assert.equal(badTier?.rates.some((r) => r.kind === "output"), true);
+    const badCache = resolveCatalogModel(snap, "opencode", "bad-tier-cache");
+    assert.equal(badCache?.rates.some((r) => r.kind === "cache_read"), false);
+    assert.equal(badCache?.rates.filter((r) => r.kind === "input").length, 2);
+
+    const mdSnap = parseModelsDevCatalog({
+      payload: {
+        anthropic: {
+          models: {
+            "md-bad-tier": {
+              cost: {
+                input: 1,
+                output: 2,
+                tiers: [{ input: "0.0000001", output: 3, tier: { type: "context", size: 200_000 } }],
+              },
+            },
+          },
+        },
+      },
+      sourceUrl: "https://example.invalid/api.json",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "h3",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const mdModel = resolveCatalogModel(mdSnap, "anthropic", "md-bad-tier");
+    assert.equal(mdModel?.rates.some((r) => r.kind === "input"), false);
+    assert.equal(mdModel?.rates.filter((r) => r.kind === "output").length, 2);
+  });
+
+  test("tiny positive multipliers do not become explicit zero rules", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [{
+          id: "tiny-factor",
+          cost: {
+            text: { input: { price: 1 } },
+            multipliers: [
+              { when: { date: { gte: "2026-01-01T00:00:00Z" } }, factor: 0.00001 },
+            ],
+          },
+        }],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const model = resolveCatalogModel(snap, "opencode", "tiny-factor");
+    assert.equal(model?.dateMultipliers, undefined);
+
+    // Two positive scaled factors can multiply to a rounded 0 product;
+    // that is not an explicit zero rule and must not prove a free era.
+    const tinyModel = {
+      providerId: "opencode",
+      modelId: "tiny-product",
+      aliases: [],
+      rates: [{
+        kind: "input" as const,
+        unit: "tokens" as const,
+        usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(0),
+        tierMinContextTokens: 0,
+      }],
+      timeMultipliers: [{
+        factorScaled: 1,
+        utcDays: [4],
+        utcWindows: [{ start: "00:00", end: "23:59" }],
+      }],
+      dateMultipliers: [{ factorScaled: 1, fromMs: FETCHED_AT }],
+    };
+    assert.equal(timeFactorScaledAt(tinyModel, FETCHED_AT), 0);
+    assert.equal(hasExplicitZeroFactorAt(tinyModel, FETCHED_AT), false);
+    const snapshot: CatalogSnapshot = {
+      id: SNAPSHOT_ID,
+      sourceKind: "zen",
+      sourceUrl: "x",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "h",
+      models: [tinyModel],
+    };
+    const eras = compareModelEras({
+      snapshots: [snapshot],
+      facts: [{
+        providerId: "opencode", modelId: "tiny-product",
+        timestampMs: FETCHED_AT, exactScaledUsd: 0n, snapshotId: snapshot.id,
+        pricingBasis: "at_time", tokens: [{ kind: "input", unit: "tokens", count: 10n }],
+      }],
+    });
+    assert.equal(eras[0]?.era, "unknown");
   });
 
   test("parses models, denominators, privacy and peak rules", () => {

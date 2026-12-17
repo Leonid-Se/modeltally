@@ -75,7 +75,7 @@ import {
   quotaSharePercentScaled,
   exactScaledToUsdMicrosRounded,
   priceMessage,
-  timeFactorScaledAt,
+  hasExplicitZeroFactorAt,
   summarizeUnknownLines,
   type UnknownTokenLine,
   type UnknownTokenSummary,
@@ -755,7 +755,7 @@ function modelEraKindOf(
   if (model === undefined || model.rates.length === 0) return "unknown";
   // Explicit zero factor first: it is published evidence of a free
   // period even when every retained rate is also zero.
-  if (timeFactorScaledAt(model, fact.timestampMs) === 0) return "free";
+  if (hasExplicitZeroFactorAt(model, fact.timestampMs)) return "free";
   if (model.rates.every((r) => r.usdMicrosPerMillionTokens === 0n)) return "unknown";
   return "paid";
 }

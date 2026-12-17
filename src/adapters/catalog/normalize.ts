@@ -48,6 +48,18 @@ function dollarsToScaledMicros(value: unknown): ListUsdMicrosPerMillionTokens | 
   return undefined;
 }
 
+/**
+ * A scalar price (JSON number/string) that exact parsing rejects —
+ * negative, or more precision than per-million micros can hold.
+ * Such a tier price must not silently fall back to the base rate.
+ * Non-scalar prices (e.g. TTL-banded cache-write objects) are not
+ * handled here: they simply yield no rate for their own kind.
+ */
+function isInvalidScalarPrice(value: unknown): boolean {
+  return (typeof value === "string" || typeof value === "number") &&
+    dollarsToScaledMicros(value) === undefined;
+}
+
 const WEEKDAY_INDEX: Record<string, number> = {
   sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
 };
@@ -70,7 +82,11 @@ function parseDateMultipliers(cost: Record<string, unknown>): DateMultiplierRule
     if (typeof gte !== "string") continue;
     const fromMs = Date.parse(gte);
     if (!Number.isFinite(fromMs)) continue;
-    rules.push({ factorScaled: Math.round(factor * 10_000), fromMs });
+    const factorScaled = Math.round(factor * 10_000);
+    // A positive factor below half a scaled unit must not become a
+    // published zero rule: scaled 0 is reserved for explicit zeros.
+    if (factorScaled <= 0) continue;
+    rules.push({ factorScaled, fromMs });
   }
   return rules;
 }
@@ -121,7 +137,9 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
     };
     collect(when["any"] ?? when["all"] ?? when);
     if (windows.length === 0) continue;
-    rules.push({ factorScaled: Math.round(factor * 10_000), utcDays, utcWindows: windows });
+    const factorScaled = Math.round(factor * 10_000);
+    if (factorScaled <= 0) continue;
+    rules.push({ factorScaled, utcDays, utcWindows: windows });
   }
   return rules;
 }
@@ -140,6 +158,7 @@ function tiersOf(node: Record<string, unknown>): TierSpec[] | undefined {
     if (typeof gt !== "number" || !Number.isFinite(gt)) continue;
     // Dropping only this tier would silently fall back to a lower rate.
     if (!supportsTokenUnit(entry)) return undefined;
+    if (isInvalidScalarPrice(entry["price"])) return undefined;
     out.push({ minContext: gt + 1, price: entry["price"], cache: entry["cache"] });
   }
   return out;
@@ -192,6 +211,19 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
       pushRate(rates, "output", dollarsToScaledMicros(tier.price), tier.minContext);
     }
   }
+  // A scalar-invalid tier cache price must not fall back to the base
+  // cache rate above the threshold: drop that cache kind entirely
+  // (other kinds keep their rates; counts then price partial/unknown).
+  const invalidCacheKinds = new Set<TokenKind>();
+  for (const tier of [...(inputTiers ?? []), ...(outputTiers ?? [])]) {
+    const cache = isRecord(tier.cache) ? tier.cache : undefined;
+    if (cache === undefined) continue;
+    if (isInvalidScalarPrice(cache["read"])) invalidCacheKinds.add("cache_read");
+    if (isInvalidScalarPrice(cache["write"])) invalidCacheKinds.add("cache_write");
+  }
+  if (invalidCacheKinds.size > 0) {
+    rates.splice(0, rates.length, ...rates.filter((r) => !invalidCacheKinds.has(r.kind)));
+  }
   return rates;
 }
 
@@ -224,9 +256,17 @@ export function parseOpenAiCatalog(input: {
     if (cost !== undefined) {
       for (const [modality, kind] of Object.entries(MODALITY_KIND)) {
         const mod = cost[modality];
-        if (isRecord(mod) && isRecord(mod["input"]) && supportsTokenUnit(mod["input"])) {
-          pushRate(rates, kind, dollarsToScaledMicros(mod["input"]["price"]), 0);
-        }
+        if (!isRecord(mod) || !isRecord(mod["input"]) || !supportsTokenUnit(mod["input"])) continue;
+        const node = mod["input"];
+        // Modality tier pricing is not implemented. Any override on
+        // this direction — unsupported unit, scalar-invalid tier
+        // price (tiersOf -> undefined), or a valid tier we cannot
+        // price — must not leave the base rate to be applied above
+        // the override threshold. No rate: pricing reports unknown.
+        const overrides = node["overrides"];
+        if (tiersOf(node) === undefined) continue;
+        if (Array.isArray(overrides) && overrides.length > 0) continue;
+        pushRate(rates, kind, dollarsToScaledMicros(node["price"]), 0);
       }
     }
     const go = isRecord(entry["go"]) ? entry["go"] : undefined;
@@ -301,6 +341,27 @@ export function parseModelsDevCatalog(input: {
         pushRate(rates, "reasoning", dollarsToScaledMicros(c["reasoning"]), tierMin);
         pushRate(rates, "audio", dollarsToScaledMicros(c["input_audio"]), tierMin);
       };
+      // Kinds whose tier price is a scalar exact parsing rejects:
+      // their base rate must not fall back above the tier threshold.
+      const invalidTierKindsOf = (c: Record<string, unknown>): Set<TokenKind> => {
+        const invalid = new Set<TokenKind>();
+        const fields: ReadonlyArray<readonly [string, TokenKind]> = [
+          ["input", "input"],
+          ["output", "output"],
+          ["cache_read", "cache_read"],
+          ["cache_write", "cache_write"],
+          ["reasoning", "reasoning"],
+          ["input_audio", "audio"],
+        ];
+        for (const [field, kind] of fields) {
+          if (isInvalidScalarPrice(c[field])) invalid.add(kind);
+        }
+        return invalid;
+      };
+      const dropKinds = (kinds: ReadonlySet<TokenKind>): void => {
+        if (kinds.size === 0) return;
+        rates.splice(0, rates.length, ...rates.filter((r) => !kinds.has(r.kind)));
+      };
       if (cost !== undefined) {
         pushKinds(cost, 0);
         // Context tiers: [{..., tier:{type:"context", size:N}}] apply
@@ -309,6 +370,7 @@ export function parseModelsDevCatalog(input: {
         const tiersRaw = cost["tiers"];
         if (Array.isArray(tiersRaw)) {
           let unknownBound = false;
+          const invalidTierKinds = new Set<TokenKind>();
           for (const tier of tiersRaw) {
             if (!isRecord(tier) || !isRecord(tier["tier"])) { unknownBound = true; continue; }
             if (tier["tier"]["type"] !== "context") { unknownBound = true; continue; }
@@ -317,13 +379,16 @@ export function parseModelsDevCatalog(input: {
             // models.dev tier bound is inclusive: the tier starts
             // applying AT `size` tokens (SDK schema docs), unlike
             // Zen/Go `when.context.gt` overrides which are strict.
+            for (const kind of invalidTierKindsOf(tier)) invalidTierKinds.add(kind);
             pushKinds(tier, size);
           }
+          dropKinds(invalidTierKinds);
           // An uninterpretable tier bound cannot be safely ignored:
           // base rates would misprice every long-context call.
           if (unknownBound) rates.length = 0;
         } else if (isRecord(cost["context_over_200k"])) {
           pushKinds(cost["context_over_200k"], 200_001);
+          dropKinds(invalidTierKindsOf(cost["context_over_200k"]));
         }
       }
       const canonicalRaw = modelRaw["canonical_model_id"];

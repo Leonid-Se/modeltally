@@ -23,6 +23,7 @@ import {
   type CatalogModel,
   type CatalogSnapshot,
   type RateEntry,
+  type TimeMultiplierRule,
 } from "./catalog.js";
 import { sourceKindForProvider, type PolicyStatus } from "./policy.js";
 
@@ -153,6 +154,48 @@ function parseHhMm(value: string): number {
   return Number(match[1]) * 60 + Number(match[2]);
 }
 
+function timeRuleAppliesAt(rule: TimeMultiplierRule, atMs: number): boolean {
+  const dayIdx = new Date(atMs).getUTCDay();
+  const day = WEEKDAY[dayIdx] as string;
+  const prevDay = WEEKDAY[(dayIdx + 6) % 7] as string;
+  const minutes = minutesOfDayUtc(atMs);
+  const days = rule.utcDays.map((d) => WEEKDAY[d]);
+  return rule.utcWindows.some((w) => {
+    const start = parseHhMm(w.start);
+    const end = parseHhMm(w.end);
+    if (start <= end) {
+      return days.includes(day as (typeof WEEKDAY)[number]) && minutes >= start && minutes < end;
+    }
+    // Windows crossing midnight (e.g. Mon 23:00–01:00) belong to the
+    // START day: the post-midnight part applies on the NEXT day only
+    // when the previous day is listed, never on the listed day's own
+    // early morning (that spillover belongs to the previous day).
+    return (
+      (days.includes(day as (typeof WEEKDAY)[number]) && minutes >= start) ||
+      (days.includes(prevDay as (typeof WEEKDAY)[number]) && minutes < end)
+    );
+  });
+}
+
+/**
+ * True only when a published rule with factorScaled === 0 applies at
+ * `atMs` (latest applicable date rule, or any applicable time rule).
+ * A computed product of positive factors can round to 0 in scaled
+ * arithmetic; that rounding is not evidence of an explicit free rule.
+ */
+export function hasExplicitZeroFactorAt(model: CatalogModel, atMs: number): boolean {
+  let latestDateRule: { factorScaled: number; fromMs: number } | undefined;
+  for (const rule of model.dateMultipliers ?? []) {
+    if (atMs >= rule.fromMs && (latestDateRule === undefined || rule.fromMs > latestDateRule.fromMs)) {
+      latestDateRule = rule;
+    }
+  }
+  if (latestDateRule !== undefined && latestDateRule.factorScaled === 0) return true;
+  return model.timeMultipliers.some(
+    (rule) => rule.factorScaled === 0 && timeRuleAppliesAt(rule, atMs),
+  );
+}
+
 /** Product of all time multipliers plus the latest applicable date rule (x10,000 each). */
 export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
   let factor = 10_000;
@@ -167,28 +210,8 @@ export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
   if (latestDateRule !== undefined) {
     factor = Math.round((factor / 10_000) * latestDateRule.factorScaled);
   }
-  const dayIdx = new Date(atMs).getUTCDay();
-  const day = WEEKDAY[dayIdx] as string;
-  const prevDay = WEEKDAY[(dayIdx + 6) % 7] as string;
-  const minutes = minutesOfDayUtc(atMs);
   for (const rule of model.timeMultipliers) {
-    const days = rule.utcDays.map((d) => WEEKDAY[d]);
-    const inWindow = rule.utcWindows.some((w) => {
-      const start = parseHhMm(w.start);
-      const end = parseHhMm(w.end);
-      if (start <= end) {
-        return days.includes(day as (typeof WEEKDAY)[number]) && minutes >= start && minutes < end;
-      }
-      // Windows crossing midnight (e.g. Mon 23:00–01:00) belong to the
-      // START day: the post-midnight part applies on the NEXT day only
-      // when the previous day is listed, never on the listed day's own
-      // early morning (that spillover belongs to the previous day).
-      return (
-        (days.includes(day as (typeof WEEKDAY)[number]) && minutes >= start) ||
-        (days.includes(prevDay as (typeof WEEKDAY)[number]) && minutes < end)
-      );
-    });
-    if (inWindow) factor = Math.round((factor / 10_000) * rule.factorScaled);
+    if (timeRuleAppliesAt(rule, atMs)) factor = Math.round((factor / 10_000) * rule.factorScaled);
   }
   return factor;
 }
