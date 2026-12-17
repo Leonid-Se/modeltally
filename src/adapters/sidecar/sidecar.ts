@@ -1420,6 +1420,27 @@ export class SqliteSidecar implements SidecarStorePort {
     return true;
   }
 
+  /** Observation blob references are local availability, not durable
+   * provenance. A 304 retry can also move between success/unavailable
+   * as local bytes are evicted or restored. */
+  private observationMatches(
+    existing: AnyRow,
+    expected: Readonly<Record<string, string | number | null | undefined>>,
+  ): boolean {
+    const comparable: Record<string, string | number | null | undefined> = {
+      ...expected,
+    };
+    delete comparable["payload_blob_id"];
+    const existingStatus = String(existing["status"] ?? "");
+    const expectedStatus = String(expected["status"] ?? "");
+    const isBlobAvailabilityTransition =
+      String(expected["http_status"] ?? existing["http_status"] ?? "") === "304" &&
+      ((existingStatus === "success" && expectedStatus === "unavailable") ||
+        (existingStatus === "unavailable" && expectedStatus === "success"));
+    if (isBlobAvailabilityTransition) delete comparable["status"];
+    return this.rowMatches(existing, comparable);
+  }
+
   insertPayloadBlob(tx: StorageTransaction, input: PayloadBlobInput): boolean {
     if (input.bytes.length > PAYLOAD_BLOB_MAX_BYTES) {
       throw new Error(`sidecar: payload blob exceeds ${PAYLOAD_BLOB_MAX_BYTES} bytes`);
@@ -1441,12 +1462,19 @@ export class SqliteSidecar implements SidecarStorePort {
       if (existing["data"] === null || existing["data"] === undefined) {
         // Metadata-only row (e.g. from import): filling the actual
         // bytes (hash-checked above) makes it validated payload.
+        const restoredAt = Date.now();
+        const expiresAt = input.retentionExpiresAtMs ?? restoredAt + PAYLOAD_BLOB_TTL_MS;
+        if (expiresAt <= restoredAt) return false;
         tx.execute(
-          "UPDATE payload_blob SET data = ?, retention_expires_at = ? WHERE id = ?",
-          [input.bytes, input.retentionExpiresAtMs ?? Date.now() + PAYLOAD_BLOB_TTL_MS, input.contentHash],
+          "UPDATE payload_blob SET data = ?, created_at = ?, retention_expires_at = ? WHERE id = ?",
+          [input.bytes, restoredAt, expiresAt, input.contentHash],
         );
-        this.evictPayloadBlobs(tx, Date.now());
-        return true;
+        this.evictPayloadBlobs(tx, restoredAt);
+        return this.one(
+          tx,
+          "SELECT id FROM payload_blob WHERE id = ? AND data IS NOT NULL",
+          [input.contentHash],
+        ) !== undefined;
       }
       return false;
     }
@@ -1460,7 +1488,11 @@ export class SqliteSidecar implements SidecarStorePort {
       ],
     );
     this.evictPayloadBlobs(tx, input.createdAtMs);
-    return true;
+    return this.one(
+      tx,
+      "SELECT id FROM payload_blob WHERE id = ? AND data IS NOT NULL",
+      [input.contentHash],
+    ) !== undefined;
   }
 
   getPayloadBlob(
@@ -1492,7 +1524,9 @@ export class SqliteSidecar implements SidecarStorePort {
   evictPayloadBlobs(tx: StorageTransaction, nowMs: number): number {
     const rows = this.all(
       tx,
-      "SELECT id, byte_size, created_at, retention_expires_at FROM payload_blob",
+      `SELECT id, CASE WHEN data IS NULL THEN 0 ELSE byte_size END AS byte_size,
+              created_at, retention_expires_at
+       FROM payload_blob`,
     );
     const metas = rows.map((r) => ({
       id: String(r["id"]),
@@ -1515,6 +1549,7 @@ export class SqliteSidecar implements SidecarStorePort {
     input: ObservationInput,
   ): { readonly inserted: boolean; readonly bound: boolean } {
     let blobId: string | null = null;
+    let blobContentHash: string | null = null;
     let bound = false;
     const wantedHash = input.contentHash ?? input.payloadBlobId;
     if (wantedHash !== undefined) {
@@ -1530,25 +1565,23 @@ export class SqliteSidecar implements SidecarStorePort {
           throw new Error("sidecar: observation content hash does not match payload blob");
         }
         blobId = String(blob["id"]);
+        blobContentHash = String(blob["content_hash"]);
         bound = true;
       }
     }
+    const url = sanitizeRecordedUrl(input.sourceUrl);
+    const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [input.id]);
     let status = input.status;
     if (input.httpStatus === 304 && !bound) {
       // A 304 without a previously validated blob is not a successful
       // content observation and claims no boundary.
       status = "unavailable";
-    } else if (wantedHash !== undefined && !bound && status === "success") {
+    } else if (existing === undefined && wantedHash !== undefined && !bound && status === "success") {
       throw new Error(`sidecar: observation payload blob ${wantedHash} not found`);
     }
-    const url = sanitizeRecordedUrl(input.sourceUrl);
-    const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [input.id]);
+    const contentHash = input.contentHash ?? blobContentHash ?? wantedHash ?? null;
     if (existing !== undefined) {
-      // A locally evicted blob is not re-bound during re-import: the
-      // observation keeps its null blob ref, preserving idempotency.
-      const blobIdForCompare =
-        existing["payload_blob_id"] === null ? null : blobId;
-      const same = this.rowMatches(existing, {
+      const same = this.observationMatches(existing, {
         kind: input.kind,
         source_kind: input.sourceKind,
         source_url: url,
@@ -1558,14 +1591,13 @@ export class SqliteSidecar implements SidecarStorePort {
         request_started_at: input.requestStartedAtMs ?? null,
         request_ended_at: input.requestEndedAtMs ?? null,
         http_status: input.httpStatus ?? null,
-        payload_blob_id: blobIdForCompare,
-        content_hash: input.contentHash ?? (blobId ?? null),
+        content_hash: contentHash,
         status,
         completeness: input.completeness ?? "unknown",
         provenance_json: input.provenanceJson ?? "{}",
       });
       if (!same) throw new Error(`sidecar: observation ${input.id} already exists with different content`);
-      return { inserted: false, bound };
+      return { inserted: false, bound: existing["payload_blob_id"] != null };
     }
     tx.execute(
       `INSERT INTO observation(id, kind, source_kind, source_url, scope, observed_at, accepted_at,
@@ -1576,7 +1608,7 @@ export class SqliteSidecar implements SidecarStorePort {
         input.id, input.kind, input.sourceKind, url, input.scope ?? "",
         input.observedAtMs, input.acceptedAtMs,
         input.requestStartedAtMs ?? null, input.requestEndedAtMs ?? null,
-        input.httpStatus ?? null, blobId, input.contentHash ?? blobId,
+        input.httpStatus ?? null, blobId, contentHash,
         status, input.completeness ?? "unknown", input.provenanceJson ?? "{}",
       ],
     );
@@ -2915,18 +2947,56 @@ export class SqliteSidecar implements SidecarStorePort {
       delete rest["data_available"];
       return rest;
     }));
-    insertAll("observation", asRows("observation"), (row) => {
-      const blobId =
-        row["payload_blob_id"] === null || row["payload_blob_id"] === undefined ||
-        row["payload_blob_id"] === ""
-          ? null
-          : String(row["payload_blob_id"]);
-      if (blobId === null) return { ...row, payload_blob_id: null };
-      const blob = this.one(tx, "SELECT id FROM payload_blob WHERE id = ?", [blobId]);
-      return blob === undefined
-        ? { ...row, payload_blob_id: null }
-        : { ...row, payload_blob_id: blobId };
-    });
+    {
+      let inserted = 0;
+      for (const row of asRows("observation")) {
+        const incomingBlobId =
+          row["payload_blob_id"] === null || row["payload_blob_id"] === undefined ||
+          row["payload_blob_id"] === ""
+            ? null
+            : String(row["payload_blob_id"]);
+        const availableBlob =
+          incomingBlobId === null
+            ? undefined
+            : this.one(
+                tx,
+                "SELECT id FROM payload_blob WHERE id = ? AND data IS NOT NULL",
+                [incomingBlobId],
+              );
+        const imported: Record<string, unknown> = {
+          ...row,
+          ...(typeof row["source_url"] === "string"
+            ? { source_url: sanitizeRecordedUrl(row["source_url"]) }
+            : {}),
+          payload_blob_id:
+            availableBlob === undefined ? null : String(availableBlob["id"]),
+        };
+        const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [
+          String(row["id"]),
+        ]);
+        if (existing !== undefined) {
+          const expected: Record<string, string | number | null | undefined> = {};
+          for (const [col, value] of Object.entries(imported)) {
+            if (col === "payload_blob_id") continue;
+            const sqlValue = toSqlValue(value);
+            expected[col] =
+              sqlValue === null
+                ? null
+                : typeof sqlValue === "number"
+                  ? sqlValue
+                  : String(sqlValue);
+          }
+          if (!this.observationMatches(existing, expected)) {
+            throw new Error(
+              `sidecar: observation ${String(row["id"])} already exists with different content`,
+            );
+          }
+          continue;
+        }
+        inserted += insertRow("observation", imported);
+      }
+      counts["observation"] = inserted;
+    }
     insertAll("interpretation", asRows("interpretation"));
     insertAll("rule_assertion", asRows("rule_assertion"));
     insertAll("boundary_evidence", asRows("boundary_evidence"));

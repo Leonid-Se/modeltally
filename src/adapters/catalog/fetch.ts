@@ -47,8 +47,8 @@ const PRICE_CONTEXT_KEYS = new Set([
  * as plain numbers elsewhere (factors, thresholds, sizes).
  */
 export function parseCatalogJson(text: string): unknown {
-  // Reject a literal NUL sentinel only; the escaped form is handled
-  // by the post-decode sentinel scan below.
+  // Reject a literal NUL sentinel; escaped forms are checked when
+  // each original JSON string is decoded below.
   if (text.includes(SENTINEL_PREFIX)) {
     throw new Error("catalog: payload contains reserved numeric sentinel");
   }
@@ -82,6 +82,7 @@ export function parseCatalogJson(text: string): unknown {
     }
     if (ch === '"') {
       inString = true;
+      stringBuf = ch;
       masked += ch;
       continue;
     }

@@ -435,16 +435,41 @@ describe("Go catalog normalization (golden fixture)", () => {
   });
 
   test("escaped sentinel strings are rejected, never unmasked as numbers", () => {
-    // A JSON-escaped NUL sentinel in a string must be rejected. The
-    // test input is built with String.fromCharCode so the escape is
-    // not evaluated by the TS/JS string literal.
+    // The payload contains backslash-u escapes, not literal NUL bytes.
+    const escapedNul = "\\" + "u0000";
     const payload =
       '{"data":[{"id":"' +
-      String.fromCharCode(0) +
+      escapedNul +
       "mt-num:0" +
-      String.fromCharCode(0) +
+      escapedNul +
       '","cost":{"text":{"input":{"price":1}}}}]}';
     assert.throws(() => parseCatalogJson(payload), /reserved numeric sentinel/);
+    assert.deepEqual(parseCatalogJson('{"price":1.2300,"factor":2,"name":"x123"}'), {
+      price: "1.2300", factor: 2, name: "x123",
+    });
+  });
+
+  test("completeness requires both text directions and every privacy boolean", () => {
+    const make = (cost: object, go: object) => parseOpenAiCatalog({
+      payload: { data: [{ id: "m", cost: { text: cost }, go }] },
+      sourceKind: "go", providerId: "opencode",
+      sourceUrl: "https://example.invalid", fetchedAtMs: FETCHED_AT,
+      contentHash: "h", snapshotId: SNAPSHOT_ID,
+    });
+    const partial = assessCatalogCompleteness(make(
+      { input: { price: 1 } }, { training: false },
+    ));
+    assert.equal(partial.prices, "partial");
+    assert.equal(partial.attributes, "partial");
+    const complete = assessCatalogCompleteness(make(
+      { input: { price: 1 }, output: { price: 2 } },
+      { training: false, zdr: true, limited_regions: false },
+    ));
+    assert.equal(complete.prices, "complete");
+    assert.equal(complete.attributes, "complete");
+    const empty = assessCatalogCompleteness({ ...make({}, {}), models: [] });
+    assert.equal(empty.prices, "unknown");
+    assert.equal(empty.attributes, "unknown");
   });
 
   test("tier cache with explicit non-token unit drops cache kinds entirely", () => {

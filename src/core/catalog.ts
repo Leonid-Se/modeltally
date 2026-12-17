@@ -34,9 +34,9 @@ export interface CatalogCompleteness {
    * assessments.
    */
   readonly inventory: CompletenessStatus;
-  /** Every listed model carries at least one priced rate. */
+  /** Every listed model carries both input and output rates. */
   readonly prices: CompletenessStatus;
-  /** Privacy attributes published for every model (Go `go` object). */
+  /** All three privacy attributes are published for every model. */
   readonly attributes: CompletenessStatus;
   readonly models: number;
   readonly modelsWithRates: number;
@@ -48,18 +48,20 @@ export interface CatalogCompleteness {
  * snapshot from what the payload itself contains. A successful 200
  * with a model list proves none of the three by itself: inventory
  * stays "unknown", prices are "complete" only when every model has
- * a rate, attributes only when every model published privacy.
+ * both input and output rates, attributes only when every model
+ * published all three privacy values.
  */
 export function assessCatalogCompleteness(snapshot: CatalogSnapshot): CatalogCompleteness {
   const models = snapshot.models.length;
   const modelsWithTextRates = snapshot.models.filter((m) =>
-    m.rates.some((r) => r.kind === "input" || r.kind === "output" || r.kind === "reasoning"),
+    m.rates.some((r) => r.kind === "input") &&
+    m.rates.some((r) => r.kind === "output"),
   ).length;
   const modelsWithPrivacy = snapshot.models.filter((m) =>
     m.privacy !== undefined &&
-    (m.privacy.training !== undefined ||
-      m.privacy.zdr !== undefined ||
-      m.privacy.limitedRegions !== undefined),
+    m.privacy.training !== undefined &&
+    m.privacy.zdr !== undefined &&
+    m.privacy.limitedRegions !== undefined,
   ).length;
   return {
     inventory: "unknown",

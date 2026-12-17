@@ -34,6 +34,79 @@ function sha(text: string): string {
 }
 
 describe("phase ii payload blobs, observations and retention", () => {
+  test("metadata does not consume byte budget and expired restoration is refused", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "retention.db"), { create: true });
+    const now = Date.now();
+    const bytes = new TextEncoder().encode("restore");
+    const hash = sha("restore");
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO payload_blob(id, content_hash, byte_size, media_type, redacted, data, created_at, retention_expires_at)
+           VALUES (?, ?, ?, 'application/json', 0, NULL, ?, ?)`,
+          [hash, hash, bytes.length, now, now + 100_000],
+        );
+        tx.execute(
+          `INSERT INTO payload_blob(id, content_hash, byte_size, media_type, redacted, data, created_at, retention_expires_at)
+           VALUES ('metadata', 'metadata', 1000000000, 'application/json', 0, NULL, ?, ?)`,
+          [now, now + 100_000],
+        );
+        assert.equal(opened.store.insertPayloadBlob(tx, {
+          contentHash: hash, mediaType: "application/json", bytes,
+          createdAtMs: now, retentionExpiresAtMs: now - 1,
+        }), false);
+        assert.equal(opened.store.getPayloadBlob(tx, hash)?.bytes, undefined);
+        assert.equal(opened.store.insertPayloadBlob(tx, {
+          contentHash: hash, mediaType: "application/json", bytes, createdAtMs: now,
+        }), true);
+        assert.deepEqual(opened.store.getPayloadBlob(tx, hash)?.bytes, bytes);
+        assert.ok(opened.store.getPayloadBlob(tx, "metadata"));
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("observation retry and re-import preserve evicted local availability", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "retry.db"), { create: true });
+    const now = Date.now();
+    const bytes = new TextEncoder().encode("retry");
+    const hash = sha("retry");
+    const observation = {
+      id: "retry", kind: "catalog_fetch", sourceKind: "zen",
+      sourceUrl: "https://example.invalid/models", observedAtMs: now,
+      acceptedAtMs: now, httpStatus: 304, contentHash: hash, status: "success" as const,
+    };
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.insertPayloadBlob(tx, {
+          contentHash: hash, mediaType: "application/json", bytes,
+          createdAtMs: now, retentionExpiresAtMs: now + 1,
+        });
+        opened.store.insertObservation(tx, observation);
+        const exported = opened.store.exportTables(tx);
+        opened.store.evictPayloadBlobs(tx, now + 2);
+        assert.deepEqual(opened.store.insertObservation(tx, observation), {
+          inserted: false, bound: false,
+        });
+        opened.store.importTables(tx, exported);
+        const row = tx.queryOne(
+          "SELECT payload_blob_id, content_hash FROM observation WHERE id = ?", ["retry"], (r) => r,
+        );
+        assert.equal(row?.["payload_blob_id"], null);
+        assert.equal(row?.["content_hash"], hash);
+        assert.throws(
+          () => opened.store.insertObservation(tx, { ...observation, contentHash: "different" }),
+          /different content/,
+        );
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("blob dedupe/hash/oversize, 304 binding, eviction keeps provenance", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "sidecar.db"), { create: true });
