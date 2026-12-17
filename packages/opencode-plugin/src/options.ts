@@ -13,7 +13,7 @@ import {
 } from "../../../src/core/privacy.js";
 
 /** Single source for the pinned host version across all parts. */
-export const SUPPORTED_HOST_VERSION = "2.5.1";
+export const SUPPORTED_HOST_VERSION = "2.6.1";
 
 /** Ring styles are rejected until a ring renderer exists (D4: digits in v1). */
 export type IndicatorStyle = "digits" | "off";

@@ -75,7 +75,7 @@ interface FixtureState {
 
 async function setupFixture(
   options: unknown,
-  appVersion = "2.5.1",
+  appVersion = "2.6.1",
   preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean; readonly rpcNull?: boolean },
 ): Promise<FixtureState> {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
@@ -431,7 +431,7 @@ describe("plugin gate wiring (fake ctx)", () => {
   test("hook registration failures disarm the gate and log only the kind", async (t) => {
     const log = t.mock.method(console, "error", () => {});
     for (const failHook of ["context", "cleanup"] as const) {
-      const fx = await setupFixture({ mode: "block" }, "2.5.1", { failHook });
+      const fx = await setupFixture({ mode: "block" }, "2.6.1", { failHook });
       try {
         fx.percent = 99;
         const parsed = await status(fx);
@@ -837,7 +837,7 @@ describe("plugin gate wiring (fake ctx)", () => {
   });
 
   test("indicator RPC registration failure is swallowed, gate works, status shows it", async () => {
-    const fx = await setupFixture({ mode: "warn" }, "2.5.1", { failRpc: true });
+    const fx = await setupFixture({ mode: "warn" }, "2.6.1", { failRpc: true });
     try {
       const scoped = fx.hooks.find((h) => h.opts !== undefined);
       assert.ok(scoped);
@@ -859,7 +859,7 @@ describe("plugin gate wiring (fake ctx)", () => {
       [{ rpcUnresolved: true }, "unresolved"],
       [{ rpcNull: true }, "unresolved"],
     ] as const) {
-      const fx = await setupFixture({ mode: "observe" }, "2.5.1", preset);
+      const fx = await setupFixture({ mode: "observe" }, "2.6.1", preset);
       try {
         assert.equal(fx.rpcDef, undefined);
         const out = await fx.tools.get("modeltally_status")?.execute({}, {});
@@ -894,7 +894,7 @@ describe("plugin gate wiring (fake ctx)", () => {
   });
 
   test("indicator RPC reports registration_failed when hook registration failed", async () => {
-    const fx = await setupFixture({ mode: "observe" }, "2.5.1", { failHook: "context" });
+    const fx = await setupFixture({ mode: "observe" }, "2.6.1", { failHook: "context" });
     try {
       const handler = fx.rpcHandlers?.["getIndicator"];
       assert.ok(handler);
@@ -1056,7 +1056,7 @@ describe("plugin gate wiring (fake ctx)", () => {
       }
     });
     opened.database.close();
-    const fx = await setupFixture({ mode: "observe" }, "2.5.1", { dbPath: sidecarPath });
+    const fx = await setupFixture({ mode: "observe" }, "2.6.1", { dbPath: sidecarPath });
     try {
       fx.percent = 97;
       const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
@@ -1150,7 +1150,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     });
     opened.database.close();
     try {
-      const deniedFx = await setupFixture({ mode: "observe" }, "2.5.1", { dbPath: sidecarPath });
+      const deniedFx = await setupFixture({ mode: "observe" }, "2.6.1", { dbPath: sidecarPath });
       try {
         const out = await deniedFx.tools.get("modeltally_status")?.execute({}, {});
         const parsed = JSON.parse(out?.content ?? "{}") as {
@@ -1167,7 +1167,7 @@ describe("plugin gate wiring (fake ctx)", () => {
       }
       const shadowFx = await setupFixture(
         { mode: "observe", privacy: { groups: { TRN: "shadow" } } },
-        "2.5.1",
+        "2.6.1",
         { dbPath: sidecarPath },
       );
       try {
@@ -1193,7 +1193,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     const blockerDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-block-"));
     const blocker = join(blockerDir, "blocker-file");
     writeFileSync(blocker, "x", "utf8");
-    const fx = await setupFixture({ mode: "warn" }, "2.5.1", { stateDir: join(blocker, "state") });
+    const fx = await setupFixture({ mode: "warn" }, "2.6.1", { stateDir: join(blocker, "state") });
     try {
       fx.percent = 90;
       const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
@@ -1268,7 +1268,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     } finally {
       db.close();
     }
-    const fx = await setupFixture({ mode: "observe", dbPath }, "2.5.1", { storeKey: true });
+    const fx = await setupFixture({ mode: "observe", dbPath }, "2.6.1", { storeKey: true });
     try {
       const hook = fx.hooks.find((h) => h.opts !== undefined);
       assert.ok(hook);
@@ -1305,7 +1305,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
     t.mock.method(threads, "Worker", HungCredentialWorker);
     syncBuiltinESMExports();
-    const fx = await setupFixture({ mode: "observe", dbPath, hookBudgetMs: 100 }, "2.5.1", { storeKey: true });
+    const fx = await setupFixture({ mode: "observe", dbPath, hookBudgetMs: 100 }, "2.6.1", { storeKey: true });
     try {
       const hook = fx.hooks.find((h) => h.opts !== undefined);
       assert.ok(hook);
@@ -1472,7 +1472,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     const sidecarPath = join(sidecarDir, "sidecar.db");
     const opened = createSidecar(sidecarPath);
     opened.database.close();
-    const fx = await setupFixture({ mode: "warn" }, "2.5.1", { dbPath: sidecarPath });
+    const fx = await setupFixture({ mode: "warn" }, "2.6.1", { dbPath: sidecarPath });
     try {
       const hashBefore = createHash("sha256").update(readFileSync(sidecarPath)).digest("hex");
       const mtimeBefore = statSync(sidecarPath).mtimeMs;
