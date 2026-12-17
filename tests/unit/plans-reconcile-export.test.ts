@@ -564,7 +564,7 @@ describe("model launch eras: free model vs paid model", () => {
     }],
   };
 
-  test("free launch era vs paid era: tokens, actual spend, counterfactual at paid rates", () => {
+  test("all-zero rates without proven completeness stay unknown; paid era remains paid", () => {
     const rows = compareModelEras({
       facts: [
         {
@@ -590,23 +590,21 @@ describe("model launch eras: free model vs paid model", () => {
       snapshots: [freeSnap, paidSnap],
     });
     assert.equal(rows.length, 2);
-    const free = rows.find((r) => r.era === "free");
+    const unknown = rows.find((r) => r.era === "unknown");
     const paid = rows.find((r) => r.era === "paid");
-    assert.equal(free?.facts, 2);
-    assert.equal(free?.zeroUsageFacts, 1);
-    assert.equal(free?.actualListUsdMicrosRounded, 0n);
-    // 1M input @ $1/M + 0.5M output @ $2/M = $2 would-be spend.
-    assert.equal(free?.counterfactualUsdMicrosRounded, 2_000_000n);
-    assert.equal(free?.counterfactualExcludedFacts, 0);
+    assert.equal(unknown?.facts, 2);
+    assert.equal(unknown?.zeroUsageFacts, 1);
+    assert.equal(unknown?.actualListUsdMicrosRounded, 0n);
+    assert.equal(unknown?.counterfactualUsdMicrosRounded, undefined);
     assert.deepEqual(
-      free?.tokens.map((t) => [t.kind, t.count]),
+      unknown?.tokens.map((t) => [t.kind, t.count]),
       [["input", 1_000_000n], ["output", 500_000n]],
     );
     assert.equal(paid?.facts, 1);
     assert.equal(paid?.actualListUsdMicrosRounded, 500_000n);
     assert.equal(paid?.counterfactualUsdMicrosRounded, undefined);
     assert.deepEqual(paid?.tokens.map((t) => t.count), [500_000n]);
-    assert.deepEqual(free?.snapshotFetchedAtMs, [0]);
+    assert.deepEqual(unknown?.snapshotFetchedAtMs, [0]);
     assert.deepEqual(paid?.snapshotFetchedAtMs, [100_000]);
   });
 
@@ -643,14 +641,12 @@ describe("model launch eras: free model vs paid model", () => {
       ],
       snapshots: [freeSnap, paidSnap],
     });
-    const free = rows.find((r) => r.era === "free");
     const unknown = rows.find((r) => r.era === "unknown");
-    assert.equal(free?.facts, 1);
-    // Retroactive $1 is an estimate, never actual spend of the free era.
-    assert.equal(free?.actualListUsdMicrosRounded, undefined);
-    assert.equal(free?.estimatedListUsdMicrosRounded, 1_000_000n);
-    assert.equal(free?.counterfactualUsdMicrosRounded, 1_000_000n);
-    assert.equal(unknown?.facts, 1);
+    assert.equal(unknown?.facts, 2);
+    // Retroactive $1 is an estimate, never actual spend of an unproven era.
+    assert.equal(unknown?.actualListUsdMicrosRounded, undefined);
+    assert.equal(unknown?.estimatedListUsdMicrosRounded, 1_000_000n);
+    assert.equal(unknown?.counterfactualUsdMicrosRounded, undefined);
     assert.equal(rows.find((r) => r.era === "paid"), undefined);
   });
 });

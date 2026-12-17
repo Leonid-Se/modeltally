@@ -195,6 +195,14 @@ export interface CostRowInput {
   readonly linesJson?: string;
   /** at_time | retroactive_estimate | fallback_assumption. */
   readonly pricingBasis?: string;
+  /** Immutable fact identity; derived by the store when omitted. */
+  readonly factId?: string;
+  /** Calculation idempotency key; derived with the fact when omitted. */
+  readonly idempotencyKey?: string;
+  /** Prior fact this row supersedes (retroactive recalculation). */
+  readonly supersedesFactId?: string;
+  /** Correction operation that produced this fact, when any. */
+  readonly correctionOpId?: string;
 }
 
 export interface PricingAttemptInput {
@@ -204,6 +212,8 @@ export interface PricingAttemptInput {
   readonly snapshotId?: EntityId;
   readonly pricingBasis?: string;
   readonly reason: UnknownPriceReason;
+  /** Collection/pricing attempt identity, independent of fact identity. */
+  readonly attemptId?: string;
 }
 
 export interface StoredRevision {

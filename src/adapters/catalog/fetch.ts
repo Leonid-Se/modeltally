@@ -16,8 +16,12 @@ import {
 } from "./normalize.js";
 
 export const DEFAULT_CATALOG_URLS: Record<CatalogSourceKind, string> = {
-  go: "https://opencode.ai/zen/go/v1/models",
-  zen: "https://opencode.ai/zen/v1/models",
+  // Documented V2 model-list endpoints (Phase i dated probe:
+  // /inference/* and /zen/* returned identical slices that day, but
+  // equivalence is not assumed permanent; the recorded sourceUrl
+  // always carries the URL actually fetched).
+  go: "https://opencode.ai/inference/go/v1/models",
+  zen: "https://opencode.ai/inference/v1/models",
   modelsdev: "https://models.dev/api.json",
 };
 
@@ -26,6 +30,118 @@ export const PROVIDER_IDS: Record<CatalogSourceKind, string> = {
   zen: "opencode",
   modelsdev: "models.dev",
 };
+
+const NUMERIC_LITERAL_RE = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/;
+const SENTINEL_PREFIX = "\u0000mt-num:";
+const PRICE_CONTEXT_KEYS = new Set([
+  "price", "read", "write", "input", "output",
+  "cache_read", "cache_write", "reasoning", "input_audio",
+  "monthly_usage",
+]);
+
+/**
+ * Parses catalog JSON without losing the lexical form of price
+ * numbers: numeric literals are masked to sentinels before
+ * JSON.parse, then restored — as the exact literal string at price
+ * positions (parsed exactly by the money parser downstream), and
+ * as plain numbers elsewhere (factors, thresholds, sizes).
+ */
+export function parseCatalogJson(text: string): unknown {
+  // Reject a literal NUL sentinel; escaped forms are checked when
+  // each original JSON string is decoded below.
+  if (text.includes(SENTINEL_PREFIX)) {
+    throw new Error("catalog: payload contains reserved numeric sentinel");
+  }
+  const literals: string[] = [];
+  const literalIndex = new Map<string, number>();
+  let masked = "";
+  let inString = false;
+  let stringBuf = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] as string;
+    if (inString) {
+      stringBuf += ch;
+      masked += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        stringBuf += text[i + 1];
+        masked += text[i + 1];
+        i++;
+      } else if (ch === '"') {
+        inString = false;
+        try {
+          const decoded = JSON.parse(stringBuf);
+          if (typeof decoded === "string" && decoded.includes(SENTINEL_PREFIX)) {
+            throw new Error("catalog: payload contains reserved numeric sentinel");
+          }
+        } catch (e) {
+          if (e instanceof Error && e.message.includes("reserved numeric sentinel")) throw e;
+        }
+        stringBuf = "";
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      stringBuf = ch;
+      masked += ch;
+      continue;
+    }
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      // Only mask numeric literals that are actual JSON number tokens
+      // (not digits inside a string — those are handled by the
+      // in-string branch above and left untouched).
+      let j = i;
+      if (text[j] === "-") j++;
+      while (j < text.length && /[0-9eE+\-.]/.test(text[j] as string)) j++;
+      const literal = text.slice(i, j);
+      // A number token must be followed by a JSON delimiter, not by
+      // more identifier characters (which would make it part of a
+      // string/identifier we should not touch).
+      const next = j < text.length ? (text[j] as string) : "";
+      if (!NUMERIC_LITERAL_RE.test(literal)) {
+        masked += ch;
+        continue;
+      }
+      // A numeric literal is a JSON token only if followed by a JSON
+      // delimiter. But the final character of the document is also a
+      // valid terminator for the last value.
+      if (j < text.length && !/[,\}\]\s]/.test(next)) {
+        masked += ch;
+        continue;
+      }
+      let idx = literalIndex.get(literal);
+      if (idx === undefined) {
+        idx = literals.length;
+        literals.push(literal);
+        literalIndex.set(literal, idx);
+      }
+      masked += JSON.stringify(`${SENTINEL_PREFIX}${idx}\u0000`);
+      i = j - 1;
+      continue;
+    }
+    masked += ch;
+  }
+  const parsed: unknown = JSON.parse(masked);
+  const unmask = (node: unknown, priceContext: boolean): unknown => {
+    if (typeof node === "string") {
+      const match = /^\u0000mt-num:(\d+)\u0000$/.exec(node);
+      if (match === null) return node;
+      const literal = literals[Number(match[1])] as string;
+      return priceContext ? literal : Number(literal);
+    }
+    if (Array.isArray(node)) return node.map((v) => unmask(v, false));
+    if (node !== null && typeof node === "object") {
+      return Object.fromEntries(
+        Object.entries(node as Record<string, unknown>).map(([k, v]) => [
+          k,
+          unmask(v, PRICE_CONTEXT_KEYS.has(k) || priceContext),
+        ]),
+      );
+    }
+    return node;
+  };
+  return unmask(parsed, false);
+}
 
 export type FetchFunction = (
   url: string,
@@ -50,7 +166,7 @@ export async function fetchCatalogSnapshot(input: {
   const contentHash = createHash("sha256").update(text).digest("hex");
   let payload: unknown;
   try {
-    payload = JSON.parse(text);
+    payload = parseCatalogJson(text);
   } catch {
     throw new Error(`catalog: ${recordedUrl} returned non-JSON payload`);
   }

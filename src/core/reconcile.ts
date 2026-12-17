@@ -75,7 +75,7 @@ import {
   quotaSharePercentScaled,
   exactScaledToUsdMicrosRounded,
   priceMessage,
-  timeFactorScaledAt,
+  hasExplicitZeroFactorAt,
   summarizeUnknownLines,
   type UnknownTokenLine,
   type UnknownTokenSummary,
@@ -675,9 +675,9 @@ export interface ModelEraRow {
   readonly modelId: string;
   /**
    * Catalog pricing era of the model's snapshot at fact time:
-   * "free" when every published rate is zero (launch-free model) or
-   * the time factor is zero; "paid" when any rate is positive;
-   * "unknown" when the fact's snapshot/model cannot be resolved.
+   * "free" when a supported zero time factor applies; "paid" when
+   * a rate is positive; "unknown" when rates are missing or all zero.
+   * Zero rates alone do not prove that the entire catalog is complete.
    */
   readonly era: ModelEraKind;
   readonly snapshotIds: readonly string[];
@@ -715,8 +715,10 @@ export interface ModelEraRow {
 
 /**
  * Era of one fact resolved against its own pricing snapshot:
- * all-zero rates (or a zero time factor at fact time) = free launch
- * era; any positive rate = paid era. Snapshot selection in pricing
+ * An explicit zero time factor establishes a free era. All-zero
+ * retained rates alone cannot: an unsupported dimension may have
+ * been discarded before or after snapshot storage. Otherwise a
+ * positive rate indicates paid. Snapshot selection in pricing
  * already pinned the fact to its era's snapshot, so grouping by
  * resolved era does not borrow terms across eras.
  */
@@ -751,8 +753,10 @@ function modelEraKindOf(
     fact.modelId,
   );
   if (model === undefined || model.rates.length === 0) return "unknown";
-  if (model.rates.every((r) => r.usdMicrosPerMillionTokens === 0n)) return "free";
-  if (timeFactorScaledAt(model, fact.timestampMs) === 0) return "free";
+  // Explicit zero factor first: it is published evidence of a free
+  // period even when every retained rate is also zero.
+  if (hasExplicitZeroFactorAt(model, fact.timestampMs)) return "free";
+  if (model.rates.every((r) => r.usdMicrosPerMillionTokens === 0n)) return "unknown";
   return "paid";
 }
 
