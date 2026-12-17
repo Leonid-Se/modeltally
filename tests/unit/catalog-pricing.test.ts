@@ -19,6 +19,7 @@ import {
   priceMessage,
   quotaSharePercentScaled,
 } from "../../src/core/pricing.js";
+import { compareModelEras } from "../../src/core/reconcile.js";
 
 const SNAPSHOT_ID = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
 const FETCHED_AT = Date.UTC(2026, 0, 1); // 2026-01-01T00:00:00Z (Thursday)
@@ -55,6 +56,51 @@ describe("Go catalog normalization (golden fixture)", () => {
       options: { reasoningUsesOutputRate: false },
     });
     assert.equal(result.status, "unknown");
+  });
+
+  test("a retained zero output rate does not prove a model is free", () => {
+    const path = join(process.cwd(), "tests", "fixtures", "catalog-unsupported-units.json");
+    const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const snapshot = parseOpenAiCatalog({
+      payload, sourceKind: "zen", providerId: "opencode",
+      sourceUrl: "https://example.invalid/models", fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash", snapshotId: SNAPSHOT_ID,
+    });
+    const result = priceMessage({
+      counts: [tokenCount("output", "tokens", 10)], timestampMs: FETCHED_AT,
+      providerId: "opencode", modelId: "paid-character-zero-output", snapshots: [snapshot],
+      options: { reasoningUsesOutputRate: false },
+    });
+    assert.equal(result.status, "priced");
+    const eras = compareModelEras({
+      snapshots: [snapshot],
+      facts: [{
+        providerId: "opencode", modelId: "paid-character-zero-output",
+        timestampMs: FETCHED_AT, exactScaledUsd: 0n, snapshotId: snapshot.id,
+        pricingBasis: "at_time", tokens: [{ kind: "output", unit: "tokens", count: 10n }],
+      }],
+    });
+    assert.equal(eras[0]?.era, "unknown");
+  });
+
+  test("an unsupported tier unit cannot fall back to a lower token rate", () => {
+    const path = join(process.cwd(), "tests", "fixtures", "catalog-unsupported-units.json");
+    const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const snapshot = parseOpenAiCatalog({
+      payload, sourceKind: "zen", providerId: "opencode",
+      sourceUrl: "https://example.invalid/models", fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash", snapshotId: SNAPSHOT_ID,
+    });
+    const model = snapshot.models.find((m) => m.modelId === "unsupported-tier-unit");
+    assert.deepEqual(model?.rates.map((rate) => rate.kind), ["output"]);
+    for (const count of [2, 10]) {
+      const result = priceMessage({
+        counts: [tokenCount("input", "tokens", count)], timestampMs: FETCHED_AT,
+        providerId: "opencode", modelId: "unsupported-tier-unit", snapshots: [snapshot],
+        options: { reasoningUsesOutputRate: false },
+      });
+      assert.equal(result.status, "unknown");
+    }
   });
 
   test("parses models, denominators, privacy and peak rules", () => {

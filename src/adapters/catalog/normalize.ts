@@ -112,7 +112,7 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
 
 interface TierSpec { readonly minContext: number; readonly price: unknown; readonly cache?: unknown }
 
-function tiersOf(node: Record<string, unknown>): TierSpec[] {
+function tiersOf(node: Record<string, unknown>): TierSpec[] | undefined {
   const raw = node["overrides"];
   if (!Array.isArray(raw)) return [];
   const out: TierSpec[] = [];
@@ -122,6 +122,8 @@ function tiersOf(node: Record<string, unknown>): TierSpec[] {
     const context = isRecord(when) && isRecord(when["context"]) ? when["context"] : undefined;
     const gt = context?.["gt"];
     if (typeof gt !== "number" || !Number.isFinite(gt)) continue;
+    // Dropping only this tier would silently fall back to a lower rate.
+    if (!supportsTokenUnit(entry)) return undefined;
     out.push({ minContext: gt + 1, price: entry["price"], cache: entry["cache"] });
   }
   return out;
@@ -148,7 +150,9 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
   const rates: RateEntry[] = [];
   const input = isRecord(textCost["input"]) ? textCost["input"] : undefined;
   const output = isRecord(textCost["output"]) ? textCost["output"] : undefined;
-  if (input !== undefined && supportsTokenUnit(input)) {
+  const inputTiers = input !== undefined ? tiersOf(input) : undefined;
+  const outputTiers = output !== undefined ? tiersOf(output) : undefined;
+  if (input !== undefined && supportsTokenUnit(input) && inputTiers !== undefined) {
     pushRate(rates, "input", dollarsToScaledMicros(input["price"]), 0);
     const cache = isRecord(input["cache"]) ? input["cache"] : undefined;
     if (cache !== undefined) {
@@ -157,7 +161,7 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
       // from aggregated counts: no rate -> pricing reports unknown.
       pushRate(rates, "cache_write", dollarsToScaledMicros(cache["write"]), 0);
     }
-    for (const tier of tiersOf(input)) {
+    for (const tier of inputTiers) {
       pushRate(rates, "input", dollarsToScaledMicros(tier.price), tier.minContext);
       const cache = isRecord(tier.cache) ? tier.cache : undefined;
       if (cache !== undefined) {
@@ -166,9 +170,9 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
       }
     }
   }
-  if (output !== undefined && supportsTokenUnit(output)) {
+  if (output !== undefined && supportsTokenUnit(output) && outputTiers !== undefined) {
     pushRate(rates, "output", dollarsToScaledMicros(output["price"]), 0);
-    for (const tier of tiersOf(output)) {
+    for (const tier of outputTiers) {
       pushRate(rates, "output", dollarsToScaledMicros(tier.price), tier.minContext);
     }
   }

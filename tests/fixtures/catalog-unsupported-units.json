@@ -14,6 +14,17 @@
     {
       "id": "unknown-output-unit",
       "cost": {"text": {"input": {"unit": "tokens", "price": 1}, "output": {"unit": "future-unit", "price": 2}}}
+    },
+    {
+      "id": "paid-character-zero-output",
+      "cost": {"text": {"input": {"unit": "character", "price": 1}, "output": {"unit": "tokens", "price": 0}}}
+    },
+    {
+      "id": "unsupported-tier-unit",
+      "cost": {"text": {
+        "input": {"unit": "tokens", "price": 1, "cache": {"read": 0.1}, "overrides": [{"when": {"context": {"gt": 5}}, "unit": "character", "price": 2}]},
+        "output": {"unit": "tokens", "price": 3}
+      }}
     }
   ]
 }
