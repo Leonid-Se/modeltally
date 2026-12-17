@@ -7,8 +7,12 @@
   "license": "MIT",
   "exports": {
     ".": "./src/index.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
+  "files": [
+    "src",
+    "gui"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit -p ../../tsconfig.json"
   },

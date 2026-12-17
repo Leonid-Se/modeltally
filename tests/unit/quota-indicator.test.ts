@@ -10,6 +10,7 @@ import {
   indicatorFromLimits,
   indicatorView,
   isQuotaIndicatorState,
+  shortWindowLabel,
   type GateThresholds,
   type QuotaIndicatorState,
 } from "../../src/index.js";
@@ -117,16 +118,25 @@ describe("hasShowableIndicatorWindow (recovery trigger)", () => {
   });
 });
 
-describe("formatBoundPercent (owner rule: tenths below 10%, whole at/above, always ceil)", () => {
+describe("formatBoundPercent (owner rule: tenths only with sub-percent precision, always ceil)", () => {
   test("pins", () => {
-    assert.equal(formatBoundPercent(0n), "0.0%");
-    assert.equal(formatBoundPercent(3_970_000n), "4.0%");
-    assert.equal(formatBoundPercent(4_000_000n), "4.0%");
-    assert.equal(formatBoundPercent(3_100_000n), "3.1%");
-    assert.equal(formatBoundPercent(9_990_000n), "10.0%");
+    // Whole-percent bounds never show a fake decimal.
+    assert.equal(formatBoundPercent(0n), "0%");
+    assert.equal(formatBoundPercent(4_000_000n), "4%");
     assert.equal(formatBoundPercent(10_000_000n), "10%");
+    // Fractional bounds below 10% show tenths (rounded up).
+    assert.equal(formatBoundPercent(3_970_000n), "4.0%");
+    assert.equal(formatBoundPercent(3_100_000n), "3.1%");
+    // Tenths rounding to 100 falls back to the whole form.
+    assert.equal(formatBoundPercent(9_990_000n), "10%");
     assert.equal(formatBoundPercent(42_300_000n), "43%");
     assert.equal(formatBoundPercent(100_000_000n), "100%");
+  });
+  test("short window labels are 5h/w/m", () => {
+    assert.equal(shortWindowLabel("rolling"), "5h");
+    assert.equal(shortWindowLabel("weekly"), "w");
+    assert.equal(shortWindowLabel("monthly"), "m");
+    assert.equal(shortWindowLabel("other"), "other");
   });
 });
 
@@ -157,7 +167,7 @@ describe("indicatorView death rules", () => {
     ]);
     const view = indicatorView(s, NOW + 20_000);
     assert.equal(view.tightestKey, "weekly");
-    assert.match(view.textLabel, /^weekly ≤40%/);
+    assert.match(view.textLabel, /^w ≤40%/);
   });
 
   test("observation slightly ahead of the render clock (within skew) still renders", () => {
@@ -232,7 +242,7 @@ describe("indicatorFromLimits (source C)", () => {
     assert.equal(isQuotaIndicatorState(s), true);
     const view = indicatorView(s, NOW);
     assert.equal(view.tone, "unknown"); // host-limits never tone-judges
-    assert.match(view.textLabel, /^host weekly ≤0\.0%/);
+    assert.match(view.textLabel, /^host w ≤0%/);
   });
 
   test("rounding is down on used percent (bound is an upper estimate)", () => {

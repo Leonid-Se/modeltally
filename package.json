@@ -22,12 +22,11 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint src tests packages/opencode-plugin/src",
     "test": "tsc -p tsconfig.json && node --test dist/tests/",
-    "verify": "npm run typecheck && npm run lint && npm run test && npm run build && npm run build:gui && git diff --exit-code -- packages/opencode-plugin/dist/gui-experimental.cjs && npm run verify:plugin-compiled",
-    "build:gui": "vite build --config packages/opencode-plugin/vite.gui.config.ts",
+    "verify": "npm run typecheck && npm run lint && npm run test && npm run build && npm run verify:plugin-compiled",
     "verify:plugin-compiled": "node scripts/verify-plugin-compiled.mjs"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.5.1",
+    "@opencode/plugin": "^2.6.1",
     "@types/node": "^26.0.0",
     "eslint": "^9.0.0",
     "solid-js": "^1.9.21",

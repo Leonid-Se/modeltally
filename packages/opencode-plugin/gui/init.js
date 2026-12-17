@@ -1,0 +1,185 @@
+// ModelTally GUI part (Psychoscript window half, OpenCode Desktop
+// 2.6.1+). A composer pill showing the gate's remaining quota bounds.
+// Data comes only from the server part's indicator RPC; this half
+// never fetches /usage, never reads keys or files, and never changes a
+// gate decision or action. CommonJS only.
+
+const plugin = require("@opencode/plugin");
+
+const SCALE = 1_000_000;
+const TEN_PERCENT = 10_000_000;
+const CLOCK_TICK_SECONDS = 1;
+const HEADLINE_KEYS = ["rolling", "weekly", "monthly"];
+
+function shortLabel(key) {
+  if (key === "rolling") return "5h";
+  if (key === "weekly") return "w";
+  if (key === "monthly") return "m";
+  return key;
+}
+
+// Upper-bound display: whole percents unless the bound carries
+// sub-percent precision below 10% (owner's format rule). Rounding is
+// always up so the "≤" claim stays true.
+function formatBound(boundScaled) {
+  const b = Number(boundScaled);
+  if (!Number.isFinite(b) || b < 0) return "?";
+  const whole = b % SCALE === 0;
+  if (!whole && b < TEN_PERCENT) {
+    const tenths = Math.ceil(b / 100_000);
+    if (tenths < 100) return `${Math.floor(tenths / 10)}.${tenths % 10}%`;
+  }
+  return `${Math.ceil(b / SCALE)}%`;
+}
+
+function isState(value) {
+  return (
+    value !== null && typeof value === "object" && !Array.isArray(value) &&
+    value.v === 1 && Array.isArray(value.windows)
+  );
+}
+
+module.exports = plugin.defineWindow((ctx) => {
+  const raw = ctx.options || {};
+  if (raw.indicatorStyle === "off") return;
+  const pollRaw = typeof raw.indicatorPollSeconds === "number" ? raw.indicatorPollSeconds : 30;
+  const pollSeconds = pollRaw >= 10 && pollRaw <= 600 ? pollRaw : 30;
+
+  const Server = ctx.GetService("Server");
+  const changed = ctx.CreateSignal();
+  const clock = ctx.CreateSignal();
+
+  let state = null;
+  let answered = false;
+  let inFlight = false;
+  let stopped = false;
+
+  const apply = (next) => {
+    if (stopped || !isState(next)) return;
+    // An older RPC answer never overwrites a newer one.
+    if (answered && state !== null && next.publishedAtMs < state.publishedAtMs) return;
+    state = next;
+    answered = true;
+    changed.Fire();
+  };
+
+  const refresh = async () => {
+    if (inFlight || stopped) return;
+    inFlight = true;
+    try {
+      const res = await Server.RpcAsync("modeltally-indicator", "getIndicator", {});
+      if (res && res.ok && res.json) apply(res.json);
+    } catch (err) {
+      // Collection errors never change the gate; the pill just keeps
+      // the last answer (or stays hidden when nothing ever answered).
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const schedulePoll = () => {
+    if (stopped) return;
+    task.delay(pollSeconds, () => {
+      refresh();
+      schedulePoll();
+    });
+  };
+  const scheduleClock = () => {
+    if (stopped) return;
+    task.delay(CLOCK_TICK_SECONDS, () => {
+      clock.Fire();
+      scheduleClock();
+    });
+  };
+  refresh();
+  schedulePoll();
+  scheduleClock();
+
+  ctx.Disposing.Connect(() => {
+    stopped = true;
+  });
+
+  const toneFor = (windows, tightest) => {
+    if (state === null || state.source === "host-limits") return undefined;
+    const bound = Number(tightest.remainingBoundScaled);
+    const thresholds = state.thresholds || {};
+    const warn = Number(thresholds.warnRemainingPercent);
+    const block = Number(thresholds.blockRemainingPercent);
+    if (state.action === "block") return "danger";
+    if (state.action === "warn") return "warning";
+    if (state.action === "observe") {
+      return state.decision === "allow" ? "success" : "warning";
+    }
+    if (Number.isFinite(block) && bound <= block * SCALE) return "danger";
+    if (Number.isFinite(warn) && bound <= warn * SCALE) return "warning";
+    return "success";
+  };
+
+  const viewNow = () => {
+    void changed.Version();
+    void clock.Version();
+    if (!answered || state === null) return null; // never answered: hidden
+    const now = Date.now();
+    const observed = state.observedAtMs;
+    const ageMs = observed === undefined ? undefined : now - observed;
+    const hardDead =
+      ageMs !== undefined && Number.isFinite(state.hardStaleMs) && ageMs > state.hardStaleMs;
+    if (hardDead) return { label: "quota ?", icon: "clock" };
+
+    const live = (state.windows || []).filter(
+      (w) =>
+        w && (w.state === "usable" || w.state === "fresh_no_reset") &&
+        w.remainingBoundScaled !== undefined &&
+        (w.resetsAtMs === undefined || w.resetsAtMs > now) &&
+        !(w.state === "fresh_no_reset" && ageMs !== undefined && ageMs >= state.ttlMs),
+    );
+    if (live.length === 0) return { label: "quota ?", icon: "clock" };
+
+    const rows = live.map((w) => ({
+      id: w.key,
+      label: shortLabel(w.key),
+      icon: "clock",
+      detail:
+        `≤${formatBound(w.remainingBoundScaled)}` +
+        (w.resetsAtMs !== undefined
+          ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}`
+          : ""),
+    }));
+
+    const tightest = live.reduce((a, b) =>
+      Number(b.remainingBoundScaled) < Number(a.remainingBoundScaled) ? b : a,
+    );
+    const order = (k) => {
+      const i = HEADLINE_KEYS.indexOf(k);
+      return i < 0 ? HEADLINE_KEYS.length : i;
+    };
+    const headline = live
+      .filter((w) => HEADLINE_KEYS.indexOf(w.key) >= 0)
+      .sort((a, b) => order(a.key) - order(b.key))
+      .map((w) => `${shortLabel(w.key)} ≤${formatBound(w.remainingBoundScaled)}`)
+      .join(" · ");
+    const partial = state.partialBlind === true;
+    const stale = ageMs !== undefined && Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs;
+    const suffix =
+      (partial ? " · partial" : stale ? " · stale" : "") +
+      (state.source === "gate" && state.action === "observe" ? " · observe" : "");
+    const label =
+      headline !== ""
+        ? `${state.source === "host-limits" ? "host " : ""}${headline}${suffix}`
+        : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`;
+    const tone = toneFor(live, tightest);
+    return {
+      label,
+      title: label,
+      icon: "clock",
+      ...(tone !== undefined ? { tone } : {}),
+      ...(rows.length > 0 ? { rows } : {}),
+    };
+  };
+
+  ctx.AddComposerPill({
+    id: "quota",
+    order: 10,
+    show: viewNow,
+  });
+});
