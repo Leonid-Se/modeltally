@@ -7,7 +7,7 @@
 // 64-bit in JS bigint arithmetic.
 
 import { DatabaseSync } from "node:sqlite";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createUlid, asDeviceId, type DeviceId, type EntityId } from "../../domain/identity.js";
@@ -54,6 +54,18 @@ import {
   type UnknownTokenLine,
 } from "../../core/pricing.js";
 import { NORM_GENERATION } from "../../core/token-shape-go.js";
+import {
+  PAYLOAD_BLOB_MAX_BYTES,
+  PAYLOAD_BLOB_TTL_MS,
+  planPayloadBlobEvictions,
+  type BoundaryEvidenceInput,
+  type InterpretationInput,
+  type LaunchInput,
+  type ObservationInput,
+  type PayloadBlobInput,
+  type PayloadBlobRecord,
+  type RuleAssertionInput,
+} from "../../core/observations.js";
 
 /** The one and only supported storage schema: current. There are no
  * schema versions to migrate between — incompatible sidecars are
@@ -130,7 +142,7 @@ CREATE TABLE IF NOT EXISTS go_monthly_usage (
 CREATE TABLE IF NOT EXISTS peak_multiplier (
   snapshot_id TEXT NOT NULL REFERENCES price_snapshot(id),
   provider_id TEXT NOT NULL, model_id TEXT NOT NULL,
-  factor_scaled INTEGER NOT NULL CHECK (factor_scaled > 0),
+  factor_scaled INTEGER NOT NULL CHECK (factor_scaled >= 0),
   utc_days TEXT NOT NULL, utc_windows TEXT NOT NULL,
   rule_kind TEXT NOT NULL CHECK (rule_kind IN ('time', 'date')),
   date_from INTEGER NOT NULL DEFAULT 0,
@@ -163,15 +175,23 @@ CREATE TABLE IF NOT EXISTS msg_cost (
   exact_scaled_usd TEXT NOT NULL, lines_json TEXT,
   pricing_basis TEXT NOT NULL DEFAULT 'at_time',
   priced_at INTEGER NOT NULL,
+  fact_id TEXT NOT NULL DEFAULT '', idempotency_key TEXT NOT NULL DEFAULT '',
+  supersedes_fact_id TEXT, correction_op_id TEXT,
   PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS msg_cost_fact_id_key
+  ON msg_cost(fact_id) WHERE fact_id <> '';
+CREATE INDEX IF NOT EXISTS msg_cost_supersedes_idx ON msg_cost(supersedes_fact_id);
 CREATE TABLE IF NOT EXISTS pricing_attempt (
   revision_id TEXT NOT NULL REFERENCES src_message_revision(revision_id),
   norm_version TEXT NOT NULL, algo_version TEXT NOT NULL,
   snapshot_id TEXT NOT NULL DEFAULT '', pricing_basis TEXT NOT NULL DEFAULT 'at_time',
   reason TEXT NOT NULL, attempted_at INTEGER NOT NULL,
+  attempt_id TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS pricing_attempt_id_key
+  ON pricing_attempt(attempt_id) WHERE attempt_id <> '';
 CREATE TABLE IF NOT EXISTS residual_observation (
   id TEXT PRIMARY KEY, account_scope TEXT NOT NULL, kind TEXT NOT NULL,
   observed_at INTEGER NOT NULL, payload_json TEXT NOT NULL
@@ -215,7 +235,127 @@ CREATE TABLE IF NOT EXISTS src_user_message (
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY (device_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS payload_blob (
+  id TEXT PRIMARY KEY, content_hash TEXT NOT NULL UNIQUE,
+  byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+  media_type TEXT NOT NULL,
+  redacted INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1)),
+  data BLOB,
+  created_at INTEGER NOT NULL, retention_expires_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS observation (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, source_kind TEXT NOT NULL,
+  source_url TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
+  observed_at INTEGER NOT NULL, accepted_at INTEGER NOT NULL,
+  request_started_at INTEGER, request_ended_at INTEGER, http_status INTEGER,
+  payload_blob_id TEXT REFERENCES payload_blob(id), content_hash TEXT,
+  status TEXT NOT NULL CHECK (status IN ('success', 'failed', 'partial', 'unavailable')),
+  completeness TEXT NOT NULL DEFAULT 'unknown',
+  provenance_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS observation_time_idx ON observation (observed_at);
+CREATE TABLE IF NOT EXISTS interpretation (
+  id TEXT PRIMARY KEY,
+  observation_id TEXT NOT NULL REFERENCES observation(id),
+  interpreter TEXT NOT NULL, interpreted_at INTEGER NOT NULL,
+  inventory_status TEXT NOT NULL DEFAULT 'unknown',
+  prices_status TEXT NOT NULL DEFAULT 'unknown',
+  attributes_status TEXT NOT NULL DEFAULT 'unknown',
+  result_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS interpretation_observation_idx
+  ON interpretation (observation_id);
+CREATE TABLE IF NOT EXISTS rule_assertion (
+  id TEXT PRIMARY KEY, category TEXT NOT NULL,
+  scope_json TEXT NOT NULL DEFAULT '{}', value_json TEXT NOT NULL DEFAULT '{}',
+  effective_from INTEGER, effective_to INTEGER,
+  recorded_at INTEGER NOT NULL, accepted_at INTEGER NOT NULL,
+  corrects TEXT, supersedes TEXT,
+  rule_format TEXT NOT NULL, interpreter_stamp TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  CHECK (effective_to IS NULL OR effective_from IS NULL OR effective_to > effective_from)
+);
+CREATE INDEX IF NOT EXISTS rule_assertion_scope_idx
+  ON rule_assertion (category, recorded_at);
+CREATE TABLE IF NOT EXISTS boundary_evidence (
+  id TEXT PRIMARY KEY, category TEXT NOT NULL,
+  scope_json TEXT NOT NULL DEFAULT '{}',
+  observed_before INTEGER, observed_after INTEGER,
+  claimed_effective_at INTEGER, estimated_effective_at INTEGER,
+  method TEXT NOT NULL, evidence_json TEXT NOT NULL DEFAULT '[]',
+  recorded_at INTEGER NOT NULL,
+  CHECK (observed_before IS NULL OR observed_after IS NULL OR observed_after >= observed_before)
+);
+CREATE INDEX IF NOT EXISTS boundary_evidence_time_idx
+  ON boundary_evidence (category, recorded_at);
+CREATE TABLE IF NOT EXISTS launch (
+  id TEXT PRIMARY KEY, device_id TEXT, run_id TEXT NOT NULL,
+  anchor TEXT NOT NULL, source TEXT NOT NULL, launched_at INTEGER NOT NULL,
+  refresh_status TEXT NOT NULL DEFAULT 'unknown',
+  heartbeat_at INTEGER, closed_at INTEGER,
+  provenance_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE (device_id, run_id)
+);
 `;
+
+function canonicalJsonText(text: string): string | undefined {
+  try {
+    const sortDeep = (x: unknown): unknown => {
+      if (Array.isArray(x)) return x.map(sortDeep);
+      if (x !== null && typeof x === "object") {
+        const entries = Object.entries(x as Record<string, unknown>).sort(
+          ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+        );
+        return Object.fromEntries(entries.map(([k, val]) => [k, sortDeep(val)]));
+      }
+      return x;
+    };
+    return JSON.stringify(sortDeep(JSON.parse(text) as unknown));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Immutable fact identity from the full resolved inputs and the
+ * correction operation. The calculation idempotency key is derived
+ * from the same inputs under a distinct domain prefix; neither is
+ * ever a collection attempt identity (pricing_attempt.attempt_id).
+ */
+export function computeFactIdentity(input: {
+  readonly revisionId: string;
+  readonly normVersion: string;
+  readonly algoVersion: string;
+  readonly snapshotId?: string;
+  readonly planVersionId?: string | null;
+  readonly pricingBasis?: string;
+  readonly exactScaledUsd: bigint;
+  readonly linesJson?: string | null;
+  readonly supersedesFactId?: string | null;
+  readonly correctionOpId?: string | null;
+}): { readonly factId: string; readonly idempotencyKey: string } {
+  const canonicalLines =
+    input.linesJson != null && input.linesJson !== ""
+      ? (canonicalJsonText(input.linesJson) ?? input.linesJson)
+      : "";
+  const base = JSON.stringify([
+    input.revisionId,
+    input.normVersion,
+    input.algoVersion,
+    input.snapshotId ?? "",
+    input.planVersionId ?? "",
+    input.pricingBasis ?? "at_time",
+    input.exactScaledUsd.toString(),
+    canonicalLines,
+    input.supersedesFactId ?? "",
+    input.correctionOpId ?? "",
+  ]);
+  return {
+    factId: createHash("sha256").update(`fact:${base}`).digest("hex"),
+    idempotencyKey: createHash("sha256").update(`idem:${base}`).digest("hex"),
+  };
+}
 
 type AnyRow = Record<string, SqlValue>;
 
@@ -619,30 +759,83 @@ export class SqliteSidecar implements SidecarStorePort {
   }
 
   insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean {
+    const identity = computeFactIdentity(row);
+    const factId = row.factId ?? identity.factId;
+    const idempotencyKey = row.idempotencyKey ?? identity.idempotencyKey;
+    if (row.supersedesFactId !== undefined) {
+      const prior = this.one(tx, "SELECT fact_id FROM msg_cost WHERE fact_id = ?", [
+        row.supersedesFactId,
+      ]);
+      if (prior === undefined) {
+        throw new Error(`sidecar: supersedes_fact_id ${row.supersedesFactId} not found`);
+      }
+    }
     const res = tx.execute(
       `INSERT OR IGNORE INTO msg_cost(
          revision_id, norm_version, algo_version, snapshot_id, plan_version_id,
-         exact_scaled_usd, lines_json, pricing_basis, priced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         exact_scaled_usd, lines_json, pricing_basis, priced_at,
+         fact_id, idempotency_key, supersedes_fact_id, correction_op_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.revisionId, row.normVersion, row.algoVersion, row.snapshotId ?? "",
         row.planVersionId ?? null,
         row.exactScaledUsd.toString(),
         row.linesJson ?? null, row.pricingBasis ?? "at_time", Date.now(),
+        factId, idempotencyKey, row.supersedesFactId ?? null, row.correctionOpId ?? null,
       ],
     );
-    return Number(res.changes) > 0;
+    if (Number(res.changes) > 0) return true;
+    // Same primary key or fact id already stored: identical content
+    // is an idempotent no-op; different content is a conflict error,
+    // never a silent skip (generation rows are immutable history).
+    const existing =
+      this.one(
+        tx,
+        `SELECT exact_scaled_usd, lines_json, plan_version_id, fact_id, supersedes_fact_id, correction_op_id
+         FROM msg_cost WHERE revision_id = ? AND norm_version = ? AND algo_version = ?
+           AND snapshot_id = ? AND pricing_basis = ?`,
+        [row.revisionId, row.normVersion, row.algoVersion, row.snapshotId ?? "", row.pricingBasis ?? "at_time"],
+      ) ??
+      this.one(
+        tx,
+        `SELECT exact_scaled_usd, lines_json, plan_version_id, fact_id, supersedes_fact_id, correction_op_id
+         FROM msg_cost WHERE fact_id = ?`,
+        [factId],
+      );
+    if (existing === undefined) return false;
+    const linesDiffer = ((): boolean => {
+      const a = String(existing["lines_json"] ?? "");
+      const b = row.linesJson ?? "";
+      if (a === b) return false;
+      const ca = canonicalJsonText(a);
+      const cb = canonicalJsonText(b);
+      return ca === undefined || cb === undefined || ca !== cb;
+    })();
+    const differs =
+      String(existing["exact_scaled_usd"]) !== row.exactScaledUsd.toString() ||
+      String(existing["plan_version_id"] ?? "") !== String(row.planVersionId ?? "") ||
+      String(existing["fact_id"] ?? "") !== factId ||
+      String(existing["supersedes_fact_id"] ?? "") !== String(row.supersedesFactId ?? "") ||
+      String(existing["correction_op_id"] ?? "") !== String(row.correctionOpId ?? "") ||
+      linesDiffer;
+    if (differs) {
+      throw new Error(
+        `sidecar: msg_cost conflict for revision ${row.revisionId} (same key, different content)`,
+      );
+    }
+    return false;
   }
 
   insertPricingAttempt(tx: StorageTransaction, attempt: PricingAttemptInput): boolean {
     const res = tx.execute(
       `INSERT OR IGNORE INTO pricing_attempt(
-         revision_id, norm_version, algo_version, snapshot_id, pricing_basis, reason, attempted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+         revision_id, norm_version, algo_version, snapshot_id, pricing_basis, reason, attempted_at, attempt_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         attempt.revisionId, attempt.normVersion, attempt.algoVersion,
         attempt.snapshotId ?? "", attempt.pricingBasis ?? "at_time",
         attempt.reason, Date.now(),
+        attempt.attemptId ?? createUlid(Date.now(), randomBytes(10)),
       ],
     );
     return Number(res.changes) > 0;
@@ -1200,6 +1393,334 @@ export class SqliteSidecar implements SidecarStorePort {
     return Number(res.changes) > 0;
   }
 
+  // ---- Phase ii observations (payload_blob/observation/…) ----
+
+  /** True when every expected field matches the stored row;
+   * *_json fields compare canonically (key order insignificant). */
+  private rowMatches(
+    existing: AnyRow,
+    expected: Readonly<Record<string, string | number | null | undefined>>,
+  ): boolean {
+    for (const [col, want] of Object.entries(expected)) {
+      const got = existing[col];
+      const wantText = want === null || want === undefined ? "" : String(want);
+      const gotText = got === null || got === undefined ? "" : String(got);
+      if (wantText === gotText) continue;
+      if (col.endsWith("_json")) {
+        const a = canonicalJsonText(gotText);
+        const b = canonicalJsonText(wantText);
+        if (a !== undefined && b !== undefined && a === b) continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  insertPayloadBlob(tx: StorageTransaction, input: PayloadBlobInput): boolean {
+    if (input.bytes.length > PAYLOAD_BLOB_MAX_BYTES) {
+      throw new Error(`sidecar: payload blob exceeds ${PAYLOAD_BLOB_MAX_BYTES} bytes`);
+    }
+    const digest = createHash("sha256").update(input.bytes).digest("hex");
+    if (digest !== input.contentHash) {
+      throw new Error("sidecar: payload blob content hash does not match stored bytes");
+    }
+    const existing = this.one(tx, "SELECT * FROM payload_blob WHERE id = ?", [input.contentHash]);
+    if (existing !== undefined) {
+      const same =
+        String(existing["content_hash"]) === input.contentHash &&
+        Number(existing["byte_size"]) === input.bytes.length &&
+        String(existing["media_type"]) === input.mediaType &&
+        Number(existing["redacted"] ?? 0) === (input.redacted === true ? 1 : 0);
+      if (!same) {
+        throw new Error(`sidecar: payload_blob ${input.contentHash} already exists with different content`);
+      }
+      if (existing["data"] === null || existing["data"] === undefined) {
+        // Metadata-only row (e.g. from import): filling the actual
+        // bytes (hash-checked above) makes it validated payload.
+        tx.execute("UPDATE payload_blob SET data = ? WHERE id = ?", [input.bytes, input.contentHash]);
+        return true;
+      }
+      return false;
+    }
+    const expiresAt = input.retentionExpiresAtMs ?? input.createdAtMs + PAYLOAD_BLOB_TTL_MS;
+    tx.execute(
+      `INSERT INTO payload_blob(id, content_hash, byte_size, media_type, redacted, data, created_at, retention_expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.contentHash, input.contentHash, input.bytes.length, input.mediaType,
+        input.redacted === true ? 1 : 0, input.bytes, input.createdAtMs, expiresAt,
+      ],
+    );
+    this.evictPayloadBlobs(tx, input.createdAtMs);
+    return true;
+  }
+
+  getPayloadBlob(
+    tx: StorageTransaction,
+    contentHash: string,
+  ): { readonly record: PayloadBlobRecord; readonly bytes?: Uint8Array } | undefined {
+    const row = this.one(tx, "SELECT * FROM payload_blob WHERE id = ?", [contentHash]);
+    if (row === undefined) return undefined;
+    const record: PayloadBlobRecord = {
+      id: String(row["id"]),
+      contentHash: String(row["content_hash"]),
+      byteSize: Number(row["byte_size"]),
+      mediaType: String(row["media_type"]),
+      redacted: Number(row["redacted"] ?? 0) === 1,
+      createdAtMs: Number(row["created_at"]),
+      ...(row["retention_expires_at"] != null
+        ? { retentionExpiresAtMs: Number(row["retention_expires_at"]) }
+        : {}),
+    };
+    const data = row["data"];
+    return {
+      record,
+      ...(data instanceof Uint8Array ? { bytes: data } : {}),
+    };
+  }
+
+  /** Evicts expired/oldest payload blobs; observation provenance
+   * (hash, status) survives with the blob reference nulled. */
+  evictPayloadBlobs(tx: StorageTransaction, nowMs: number): number {
+    const rows = this.all(
+      tx,
+      "SELECT id, byte_size, created_at, retention_expires_at FROM payload_blob",
+    );
+    const metas = rows.map((r) => ({
+      id: String(r["id"]),
+      byteSize: Number(r["byte_size"]),
+      createdAtMs: Number(r["created_at"]),
+      ...(r["retention_expires_at"] != null
+        ? { retentionExpiresAtMs: Number(r["retention_expires_at"]) }
+        : {}),
+    }));
+    const evict = planPayloadBlobEvictions(metas, nowMs);
+    for (const id of evict) {
+      tx.execute("UPDATE observation SET payload_blob_id = NULL WHERE payload_blob_id = ?", [id]);
+      tx.execute("DELETE FROM payload_blob WHERE id = ?", [id]);
+    }
+    return evict.length;
+  }
+
+  insertObservation(
+    tx: StorageTransaction,
+    input: ObservationInput,
+  ): { readonly inserted: boolean; readonly bound: boolean } {
+    let blobId: string | null = null;
+    let bound = false;
+    const wantedHash = input.contentHash ?? input.payloadBlobId;
+    if (wantedHash !== undefined) {
+      // Only blobs with locally stored bytes count as validated;
+      // metadata-only rows (imported provenance) never bind.
+      const blob = this.one(
+        tx,
+        "SELECT id, content_hash FROM payload_blob WHERE (id = ? OR content_hash = ?) AND data IS NOT NULL",
+        [wantedHash, wantedHash],
+      );
+      if (blob !== undefined) {
+        if (input.contentHash !== undefined && String(blob["content_hash"]) !== input.contentHash) {
+          throw new Error("sidecar: observation content hash does not match payload blob");
+        }
+        blobId = String(blob["id"]);
+        bound = true;
+      }
+    }
+    let status = input.status;
+    if (input.httpStatus === 304 && !bound) {
+      // A 304 without a previously validated blob is not a successful
+      // content observation and claims no boundary.
+      status = "unavailable";
+    } else if (wantedHash !== undefined && !bound && status === "success") {
+      throw new Error(`sidecar: observation payload blob ${wantedHash} not found`);
+    }
+    const url = sanitizeRecordedUrl(input.sourceUrl);
+    const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [input.id]);
+    if (existing !== undefined) {
+      const same = this.rowMatches(existing, {
+        kind: input.kind,
+        source_kind: input.sourceKind,
+        source_url: url,
+        scope: input.scope ?? "",
+        observed_at: input.observedAtMs,
+        accepted_at: input.acceptedAtMs,
+        request_started_at: input.requestStartedAtMs ?? null,
+        request_ended_at: input.requestEndedAtMs ?? null,
+        http_status: input.httpStatus ?? null,
+        payload_blob_id: blobId,
+        content_hash: input.contentHash ?? blobId,
+        status,
+        completeness: input.completeness ?? "unknown",
+        provenance_json: input.provenanceJson ?? "{}",
+      });
+      if (!same) throw new Error(`sidecar: observation ${input.id} already exists with different content`);
+      return { inserted: false, bound };
+    }
+    tx.execute(
+      `INSERT INTO observation(id, kind, source_kind, source_url, scope, observed_at, accepted_at,
+         request_started_at, request_ended_at, http_status, payload_blob_id, content_hash,
+         status, completeness, provenance_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.id, input.kind, input.sourceKind, url, input.scope ?? "",
+        input.observedAtMs, input.acceptedAtMs,
+        input.requestStartedAtMs ?? null, input.requestEndedAtMs ?? null,
+        input.httpStatus ?? null, blobId, input.contentHash ?? blobId,
+        status, input.completeness ?? "unknown", input.provenanceJson ?? "{}",
+      ],
+    );
+    return { inserted: true, bound };
+  }
+
+  insertInterpretation(tx: StorageTransaction, input: InterpretationInput): boolean {
+    const obs = this.one(tx, "SELECT id FROM observation WHERE id = ?", [input.observationId]);
+    if (obs === undefined) throw new Error(`sidecar: observation ${input.observationId} not found`);
+    const existing = this.one(tx, "SELECT * FROM interpretation WHERE id = ?", [input.id]);
+    if (existing !== undefined) {
+      const same = this.rowMatches(existing, {
+        observation_id: input.observationId,
+        interpreter: input.interpreter,
+        interpreted_at: input.interpretedAtMs,
+        inventory_status: input.inventoryStatus ?? "unknown",
+        prices_status: input.pricesStatus ?? "unknown",
+        attributes_status: input.attributesStatus ?? "unknown",
+        result_json: input.resultJson ?? "{}",
+      });
+      if (!same) throw new Error(`sidecar: interpretation ${input.id} already exists with different content`);
+      return false;
+    }
+    tx.execute(
+      `INSERT INTO interpretation(id, observation_id, interpreter, interpreted_at,
+         inventory_status, prices_status, attributes_status, result_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.id, input.observationId, input.interpreter, input.interpretedAtMs,
+        input.inventoryStatus ?? "unknown", input.pricesStatus ?? "unknown",
+        input.attributesStatus ?? "unknown", input.resultJson ?? "{}",
+      ],
+    );
+    return true;
+  }
+
+  insertRuleAssertion(tx: StorageTransaction, input: RuleAssertionInput): boolean {
+    if (
+      input.effectiveFromMs !== undefined &&
+      input.effectiveToMs !== undefined &&
+      input.effectiveToMs <= input.effectiveFromMs
+    ) {
+      throw new Error("sidecar: rule_assertion effective_to must be after effective_from");
+    }
+    const existing = this.one(tx, "SELECT * FROM rule_assertion WHERE id = ?", [input.id]);
+    if (existing !== undefined) {
+      const same = this.rowMatches(existing, {
+        category: input.category,
+        scope_json: input.scopeJson ?? "{}",
+        value_json: input.valueJson ?? "{}",
+        effective_from: input.effectiveFromMs ?? null,
+        effective_to: input.effectiveToMs ?? null,
+        recorded_at: input.recordedAtMs,
+        accepted_at: input.acceptedAtMs,
+        corrects: input.corrects ?? null,
+        supersedes: input.supersedes ?? null,
+        rule_format: input.ruleFormat,
+        interpreter_stamp: input.interpreterStamp,
+        evidence_json: input.evidenceJson ?? "[]",
+        status: input.status ?? "active",
+      });
+      if (!same) throw new Error(`sidecar: rule_assertion ${input.id} already exists with different content`);
+      return false;
+    }
+    tx.execute(
+      `INSERT INTO rule_assertion(id, category, scope_json, value_json, effective_from, effective_to,
+         recorded_at, accepted_at, corrects, supersedes, rule_format, interpreter_stamp,
+         evidence_json, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.id, input.category, input.scopeJson ?? "{}", input.valueJson ?? "{}",
+        input.effectiveFromMs ?? null, input.effectiveToMs ?? null,
+        input.recordedAtMs, input.acceptedAtMs, input.corrects ?? null,
+        input.supersedes ?? null, input.ruleFormat, input.interpreterStamp,
+        input.evidenceJson ?? "[]", input.status ?? "active",
+      ],
+    );
+    return true;
+  }
+
+  insertBoundaryEvidence(tx: StorageTransaction, input: BoundaryEvidenceInput): boolean {
+    if (
+      input.observedBeforeMs !== undefined &&
+      input.observedAfterMs !== undefined &&
+      input.observedAfterMs < input.observedBeforeMs
+    ) {
+      throw new Error("sidecar: boundary_evidence observed_after must be >= observed_before");
+    }
+    const existing = this.one(tx, "SELECT * FROM boundary_evidence WHERE id = ?", [input.id]);
+    if (existing !== undefined) {
+      const same = this.rowMatches(existing, {
+        category: input.category,
+        scope_json: input.scopeJson ?? "{}",
+        observed_before: input.observedBeforeMs ?? null,
+        observed_after: input.observedAfterMs ?? null,
+        claimed_effective_at: input.claimedEffectiveAtMs ?? null,
+        estimated_effective_at: input.estimatedEffectiveAtMs ?? null,
+        method: input.method,
+        evidence_json: input.evidenceJson ?? "[]",
+        recorded_at: input.recordedAtMs,
+      });
+      if (!same) throw new Error(`sidecar: boundary_evidence ${input.id} already exists with different content`);
+      return false;
+    }
+    tx.execute(
+      `INSERT INTO boundary_evidence(id, category, scope_json, observed_before, observed_after,
+         claimed_effective_at, estimated_effective_at, method, evidence_json, recorded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.id, input.category, input.scopeJson ?? "{}",
+        input.observedBeforeMs ?? null, input.observedAfterMs ?? null,
+        input.claimedEffectiveAtMs ?? null, input.estimatedEffectiveAtMs ?? null,
+        input.method, input.evidenceJson ?? "[]", input.recordedAtMs,
+      ],
+    );
+    return true;
+  }
+
+  insertLaunch(tx: StorageTransaction, input: LaunchInput): boolean {
+    const existing = this.one(tx, "SELECT * FROM launch WHERE id = ?", [input.id]);
+    if (existing !== undefined) {
+      const same = this.rowMatches(existing, {
+        device_id: input.deviceId ?? null,
+        run_id: input.runId,
+        anchor: input.anchor,
+        source: input.source,
+        launched_at: input.launchedAtMs,
+        refresh_status: input.refreshStatus ?? "unknown",
+        heartbeat_at: input.heartbeatAtMs ?? null,
+        closed_at: input.closedAtMs ?? null,
+        provenance_json: input.provenanceJson ?? "{}",
+      });
+      if (!same) throw new Error(`sidecar: launch ${input.id} already exists with different content`);
+      return false;
+    }
+    const byRun = this.one(
+      tx,
+      "SELECT id FROM launch WHERE device_id IS ? AND run_id = ?",
+      [input.deviceId ?? null, input.runId],
+    );
+    if (byRun !== undefined) {
+      throw new Error(`sidecar: launch run ${input.runId} already exists as ${String(byRun["id"])}`);
+    }
+    tx.execute(
+      `INSERT INTO launch(id, device_id, run_id, anchor, source, launched_at, refresh_status,
+         heartbeat_at, closed_at, provenance_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.id, input.deviceId ?? null, input.runId, input.anchor, input.source,
+        input.launchedAtMs, input.refreshStatus ?? "unknown",
+        input.heartbeatAtMs ?? null, input.closedAtMs ?? null, input.provenanceJson ?? "{}",
+      ],
+    );
+    return true;
+  }
+
   listPricedFacts(
     tx: StorageTransaction,
     generation?: { algoVersion?: string; normVersion?: string },
@@ -1647,6 +2168,8 @@ export class SqliteSidecar implements SidecarStorePort {
 
   deleteAllData(tx: StorageTransaction): Record<string, number> {
     const order = [
+      "interpretation", "boundary_evidence", "rule_assertion", "launch",
+      "observation", "payload_blob",
       "src_user_message", "token_count", "revision_norm", "pricing_attempt", "msg_cost",
       "residual_window", "residual_observation", "decision_journal",
       "plan_version", "peak_multiplier", "model_privacy", "go_monthly_usage",
@@ -1789,6 +2312,8 @@ export class SqliteSidecar implements SidecarStorePort {
       "peak_multiplier", "model_privacy", "plan", "plan_version", "revision_norm",
       "token_count", "msg_cost", "pricing_attempt",
       "residual_observation", "residual_window", "decision_journal", "model_outcome",
+      "payload_blob", "observation", "interpretation", "rule_assertion",
+      "boundary_evidence", "launch",
     ];
     for (const table of tables) {
       out[table] = this.all(tx, `SELECT * FROM ${table}`);
@@ -1802,6 +2327,23 @@ export class SqliteSidecar implements SidecarStorePort {
           ...("reason" in row ? { reason: "" } : {}),
         }));
       }
+    }
+    // Payload bytes never export by default: blob metadata and
+    // provenance travel, the stored bytes stay local (§4.1).
+    if (Array.isArray(out["payload_blob"])) {
+      out["payload_blob"] = (out["payload_blob"] as Array<Record<string, unknown>>).map((row) => {
+        const rest = { ...row };
+        delete rest["data"];
+        return { ...rest, data_available: false };
+      });
+    }
+    if (Array.isArray(out["observation"])) {
+      out["observation"] = (out["observation"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        ...(typeof row["source_url"] === "string"
+          ? { source_url: sanitizeRecordedUrl(row["source_url"]) }
+          : {}),
+      }));
     }
     // Rows stored before URL sanitization may carry query secrets:
     // strip them at the export boundary regardless.
@@ -1850,7 +2392,11 @@ export class SqliteSidecar implements SidecarStorePort {
           String(r["name"]),
         ),
       );
-    const GENERATION_TABLES = new Set(["revision_norm", "token_count", "msg_cost", "pricing_attempt"]);
+    const GENERATION_TABLES = new Set([
+      "revision_norm", "token_count", "msg_cost", "pricing_attempt",
+      "payload_blob", "observation", "interpretation", "rule_assertion",
+      "boundary_evidence", "launch",
+    ]);
     const insertRow = (
       table: string,
       row: Record<string, unknown>,
@@ -1876,11 +2422,19 @@ export class SqliteSidecar implements SidecarStorePort {
         "count", "factor_scaled", "percent_scaled", "usd_micros",
         "usd_micros_per_million", "exact_scaled_usd", "tier_min_context",
         "seq", "src_rowid", "date_from", "effective_to", "effective_from",
+        "byte_size", "created_at", "retention_expires_at", "observed_at",
+        "accepted_at", "request_started_at", "request_ended_at", "http_status",
+        "interpreted_at", "recorded_at", "claimed_effective_at",
+        "estimated_effective_at", "observed_before", "observed_after",
+        "launched_at", "heartbeat_at", "closed_at",
       ]);
       for (const col of cols) {
         const v = row[col];
         if (col === "raw_data" && typeof v === "string" && v !== "") {
           throw new Error("import: raw_data must be empty in sanitized envelopes");
+        }
+        if (table === "payload_blob" && col === "data" && v !== null && v !== undefined && String(v) !== "") {
+          throw new Error("import: payload_blob bytes are never imported (raw is not exported)");
         }
         if (table === "plan_version" && col === "kind" && v !== null && v !== undefined) {
           if (v !== "subscription" && v !== "free_period") {
@@ -1977,6 +2531,9 @@ export class SqliteSidecar implements SidecarStorePort {
           }
           const n = BigInt(s);
           if (col === "count" && n < 0n) throw new Error(`import: ${table}.count must not be negative`);
+          if ((col === "byte_size" || col === "http_status") && n < 0n) {
+            throw new Error(`import: ${table}.${col} must not be negative`);
+          }
           if (
             (col === "usd_micros" ||
               col === "usd_micros_per_million" ||
@@ -1985,7 +2542,8 @@ export class SqliteSidecar implements SidecarStorePort {
           ) {
             throw new Error(`import: ${table}.${col} must not be negative`);
           }
-          if (col === "factor_scaled" && n <= 0n) throw new Error(`import: ${table}.factor_scaled must be positive`);
+          // Zero is an explicit published free factor for peak_multiplier.
+          if (col === "factor_scaled" && n < 0n) throw new Error(`import: ${table}.factor_scaled must not be negative`);
           if (col === "percent_scaled" && (n < 0n || n > 100_000_000n)) {
             throw new Error(`import: ${table}.percent_scaled out of range`);
           }
@@ -2334,6 +2892,33 @@ export class SqliteSidecar implements SidecarStorePort {
       revision_id: revId(row["revision_id"]),
       snapshot_id: snapId(row["snapshot_id"]),
     }));
+    // 7b) Phase ii observations: blob metadata (never bytes), then
+    // observations/interpretations and immutable assertions/evidence.
+    // Observation rows whose blob is absent locally keep their
+    // content_hash provenance with a null blob reference.
+    insertAll("payload_blob", asRows("payload_blob").map((row) => {
+      // `data` is deliberately NOT stripped here: insertRow rejects
+      // any non-empty payload bytes in an import envelope.
+      const rest = { ...row };
+      delete rest["data_available"];
+      return rest;
+    }));
+    insertAll("observation", asRows("observation"), (row) => {
+      const blobId =
+        row["payload_blob_id"] === null || row["payload_blob_id"] === undefined ||
+        row["payload_blob_id"] === ""
+          ? null
+          : String(row["payload_blob_id"]);
+      if (blobId === null) return { ...row, payload_blob_id: null };
+      const blob = this.one(tx, "SELECT id FROM payload_blob WHERE id = ?", [blobId]);
+      return blob === undefined
+        ? { ...row, payload_blob_id: null }
+        : { ...row, payload_blob_id: blobId };
+    });
+    insertAll("interpretation", asRows("interpretation"));
+    insertAll("rule_assertion", asRows("rule_assertion"));
+    insertAll("boundary_evidence", asRows("boundary_evidence"));
+    insertAll("launch", asRows("launch"));
     // 8) Residual + journal.
     insertAll("residual_observation", asRows("residual_observation"));
     insertAll("residual_window", asRows("residual_window"));
@@ -2530,6 +3115,72 @@ function execWithBusyRetry(db: DatabaseSync, sql: string): void {
   }
 }
 
+const REQUIRED_SHAPE: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["meta", ["key", "value"]],
+  ["ingest_state", ["device_id", "cursor_rowid", "updated_watermark_ms", "identity_json", "change_json", "last_full_resync_at", "updated_at"]],
+  ["src_session", ["device_id", "id", "project_id", "parent_id", "fork_session_id", "fork_boundary", "title", "directory", "agent", "model_json", "time_created", "time_updated"]],
+  ["src_message_revision", ["revision_id", "device_id", "message_id", "src_rowid", "session_id", "source_type", "seq", "time_created", "time_updated", "provider_id", "model_id", "variant", "stored_cost_text", "raw_data", "raw_hash", "created_at", "revoked_at"]],
+  ["revision_norm", ["revision_id", "norm_version", "norm_status", "created_at"]],
+  ["token_count", ["revision_id", "norm_version", "kind", "unit", "count"]],
+  ["price_snapshot", ["id", "source_kind", "source_url", "fetched_at", "last_seen_at", "content_hash"]],
+  ["price_rate", ["snapshot_id", "provider_id", "model_id", "kind", "unit", "usd_micros_per_million", "tier_min_context"]],
+  ["model_alias", ["snapshot_id", "provider_id", "owner_model_id", "alias", "canonical_model_id"]],
+  ["go_monthly_usage", ["snapshot_id", "provider_id", "model_id", "plan_tier", "usd_micros"]],
+  ["peak_multiplier", ["snapshot_id", "provider_id", "model_id", "factor_scaled", "utc_days", "utc_windows", "rule_kind", "date_from"]],
+  ["model_privacy", ["snapshot_id", "provider_id", "model_id", "training", "zdr", "limited_regions"]],
+  ["plan", ["id", "provider_id", "tier_key"]],
+  ["plan_version", ["plan_id", "id", "version", "monthly_price_usd_micros", "effective_from", "tier_key", "windows_json", "kind", "effective_to", "denominators_json"]],
+  ["msg_cost", ["revision_id", "norm_version", "algo_version", "snapshot_id", "plan_version_id", "exact_scaled_usd", "lines_json", "pricing_basis", "priced_at", "fact_id", "idempotency_key", "supersedes_fact_id", "correction_op_id"]],
+  ["pricing_attempt", ["revision_id", "norm_version", "algo_version", "snapshot_id", "pricing_basis", "reason", "attempted_at", "attempt_id"]],
+  ["residual_observation", ["id", "account_scope", "kind", "observed_at", "payload_json"]],
+  ["residual_window", ["observation_id", "window_key", "percent_scaled", "resets_at", "status"]],
+  ["decision_journal", ["id", "shown_at", "provider_id", "model_id", "variant", "task_class", "recommendation_json", "reaction", "source", "reason", "device_id", "message_id", "session_id"]],
+  ["model_outcome", ["id", "recorded_at", "device_id", "message_id", "session_id", "decision_id", "provider_id", "model_id", "variant", "task_class", "verdict", "source", "signal", "reason"]],
+  ["src_user_message", ["device_id", "message_id", "session_id", "seq", "time_created", "time_updated", "text_hash", "word_count", "char_len", "rework_marker", "stop_continuation", "created_at", "updated_at"]],
+  ["payload_blob", ["id", "content_hash", "byte_size", "media_type", "redacted", "data", "created_at", "retention_expires_at"]],
+  ["observation", ["id", "kind", "source_kind", "source_url", "scope", "observed_at", "accepted_at", "request_started_at", "request_ended_at", "http_status", "payload_blob_id", "content_hash", "status", "completeness", "provenance_json"]],
+  ["interpretation", ["id", "observation_id", "interpreter", "interpreted_at", "inventory_status", "prices_status", "attributes_status", "result_json"]],
+  ["rule_assertion", ["id", "category", "scope_json", "value_json", "effective_from", "effective_to", "recorded_at", "accepted_at", "corrects", "supersedes", "rule_format", "interpreter_stamp", "evidence_json", "status"]],
+  ["boundary_evidence", ["id", "category", "scope_json", "observed_before", "observed_after", "claimed_effective_at", "estimated_effective_at", "method", "evidence_json", "recorded_at"]],
+  ["launch", ["id", "device_id", "run_id", "anchor", "source", "launched_at", "refresh_status", "heartbeat_at", "closed_at", "provenance_json"]],
+];
+
+const REQUIRED_ID_PKS = ["payload_blob", "observation", "interpretation", "rule_assertion", "boundary_evidence", "launch", "price_snapshot"];
+
+/**
+ * Validates the actual table shape (tables, columns, Phase ii id
+ * primary keys) — the `layout=current` stamp alone does not prove
+ * compatibility. Incompatible sidecars are refused here and must
+ * be rebuilt or converted by the one-time converter, never
+ * silently adopted.
+ */
+function validateSidecarShape(db: DatabaseSync): void {
+  const missing: string[] = [];
+  for (const [table, columns] of REQUIRED_SHAPE) {
+    const rows = db.prepare(`PRAGMA table_info(${JSON.stringify(table)})`).all() as Array<{
+      name: string;
+      pk?: number;
+    }>;
+    if (rows.length === 0) {
+      missing.push(table);
+      continue;
+    }
+    const present = new Set(rows.map((r) => r.name));
+    for (const col of columns) {
+      if (!present.has(col)) missing.push(`${table}.${col}`);
+    }
+    if (REQUIRED_ID_PKS.includes(table)) {
+      const idRow = rows.find((r) => r.name === "id");
+      if (idRow === undefined || Number(idRow.pk ?? 0) < 1) missing.push(`${table}.id(PK)`);
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `sidecar: incompatible shape (missing ${missing.join(", ")}); export data first, then rebuild or convert the sidecar`,
+    );
+  }
+}
+
 export function openSidecar(path: string, options: SidecarStorageOptions): OpenedSidecar {
   if (options.create) {
     mkdirSync(dirname(path), { recursive: true });
@@ -2558,6 +3209,11 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
     }
     if (!options.create && existingVersion === undefined) {
       throw new Error("sidecar: schema not initialized (open with create first)");
+    }
+    if (existingVersion !== undefined) {
+      // Refuse an incompatible existing shape BEFORE any schema
+      // writes: the gate must not mutate a drifted database.
+      validateSidecarShape(db);
     }
     if (options.create) {
       execWithBusyRetry(db, "PRAGMA journal_mode = WAL");
@@ -2589,6 +3245,7 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
         throw err;
       }
     }
+    validateSidecarShape(db);
     db.exec("PRAGMA foreign_keys = ON");
     const fkRow = db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
     if (fkRow.foreign_keys !== 1) {

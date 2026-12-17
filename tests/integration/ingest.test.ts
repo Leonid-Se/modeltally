@@ -1131,9 +1131,9 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     raw.prepare("INSERT INTO token_count VALUES (?, 'old-norm', 'input', 'tokens', 7)").run(revisionId);
     raw.prepare("INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id, exact_scaled_usd, pricing_basis, priced_at) VALUES (?, 'old-norm', 'old-algo', 'snap', '200', 'at_time', ?)")
       .run(revisionId, FETCHED_AT);
-    raw.prepare("INSERT INTO pricing_attempt VALUES (?, 'old-norm', 'old-algo', 'snap', 'at_time', 'unknown_model', ?)")
+    raw.prepare("INSERT INTO pricing_attempt(revision_id, norm_version, algo_version, snapshot_id, pricing_basis, reason, attempted_at) VALUES (?, 'old-norm', 'old-algo', 'snap', 'at_time', 'unknown_model', ?)")
       .run(revisionId, FETCHED_AT);
-    raw.prepare("INSERT INTO pricing_attempt VALUES (?, ?, ?, 'snap', 'at_time', 'unknown_model', ?)")
+    raw.prepare("INSERT INTO pricing_attempt(revision_id, norm_version, algo_version, snapshot_id, pricing_basis, reason, attempted_at) VALUES (?, ?, ?, 'snap', 'at_time', 'unknown_model', ?)")
       .run(revisionId, NORM_GENERATION, PRICE_GENERATION, FETCHED_AT);
     raw.close();
     const reopened = openSidecar(path, { create: true });

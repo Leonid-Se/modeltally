@@ -13,12 +13,31 @@ export const TOKEN_KINDS = [
   "image",
   "audio",
   "pdf",
+  "audio_output",
+  "image_output",
+  "video_output",
+  "pdf_output",
   "tool_output",
 ] as const;
 
 export type TokenKind = (typeof TOKEN_KINDS)[number];
 
-export const TOKEN_UNITS = ["tokens", "seconds", "items"] as const;
+/**
+ * Canonical units. `character`/`minute`/`second`/`image` are the
+ * catalog units observed in the public V2 payloads (Phase i); the
+ * legacy plural `seconds`/`items` remain valid count units already
+ * present in stored/derived data and are never merged with the
+ * singular forms by the pricing matcher (exact unit match only).
+ */
+export const TOKEN_UNITS = [
+  "tokens",
+  "seconds",
+  "items",
+  "character",
+  "minute",
+  "second",
+  "image",
+] as const;
 
 export type TokenUnit = (typeof TOKEN_UNITS)[number];
 

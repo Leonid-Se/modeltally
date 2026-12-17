@@ -7,12 +7,18 @@ import { asUlid } from "../../src/domain/identity.js";
 import { listPriceUsdMicrosPerMillionTokens } from "../../src/domain/money.js";
 import { tokenCount, type TokenCount } from "../../src/domain/tokens.js";
 import {
+  assessCatalogCompleteness,
   diffSnapshots,
   isSnapshotStale,
   resolveCatalogModel,
   snapshotInEffectAt,
   type CatalogSnapshot,
 } from "../../src/core/catalog.js";
+import {
+  DEFAULT_CATALOG_URLS,
+  fetchCatalogSnapshot,
+  parseCatalogJson,
+} from "../../src/adapters/catalog/fetch.js";
 import { parseOpenAiCatalog, parseModelsDevCatalog } from "../../src/adapters/catalog/normalize.js";
 import {
   exactScaledToUsdMicrosRounded,
@@ -41,7 +47,7 @@ function loadGoFixture(): CatalogSnapshot {
 }
 
 describe("Go catalog normalization (golden fixture)", () => {
-  test("does not relabel explicitly non-token or unknown units as token prices", () => {
+  test("preserves explicit dimensions; unknown units never become token prices", () => {
     const path = join(process.cwd(), "tests", "fixtures", "catalog-unsupported-units.json");
     const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
     const snapshot = parseOpenAiCatalog({
@@ -49,8 +55,22 @@ describe("Go catalog normalization (golden fixture)", () => {
       sourceUrl: "https://example.invalid/models", fetchedAtMs: FETCHED_AT,
       contentHash: "fixture-hash", snapshotId: SNAPSHOT_ID,
     });
-    assert.deepEqual(snapshot.models[0]?.rates.map((rate) => rate.kind), ["output"]);
+    // Dimension-safe: character/minute/image units are preserved with
+    // their rates; cache stays token-denominated; the future-unit
+    // output of models[1] is dropped (no relabelled token rate).
+    assert.deepEqual(
+      snapshot.models[0]?.rates.map((rate) => [rate.kind, rate.unit]),
+      [
+        ["input", "character"],
+        ["cache_read", "tokens"],
+        ["input", "character"],
+        ["output", "tokens"],
+        ["audio", "minute"],
+        ["image", "image"],
+      ],
+    );
     assert.deepEqual(snapshot.models[1]?.rates.map((rate) => rate.kind), ["input"]);
+    // Token counts cannot consume a character rate: unknown, not zero.
     const result = priceMessage({
       counts: [tokenCount("input", "tokens", 10)],
       timestampMs: FETCHED_AT, providerId: "opencode",
@@ -58,6 +78,19 @@ describe("Go catalog normalization (golden fixture)", () => {
       options: { reasoningUsesOutputRate: false },
     });
     assert.equal(result.status, "unknown");
+    // Non-token denominators are not established by the payload
+    // alone: character counts stay unknown (partial via output),
+    // never priced with an assumed per-million formula.
+    const dimensioned = priceMessage({
+      counts: [tokenCount("input", "character", 10), tokenCount("output", "tokens", 10)],
+      timestampMs: FETCHED_AT, providerId: "opencode",
+      modelId: "character-audio-image", snapshots: [snapshot],
+      options: { reasoningUsesOutputRate: false },
+    });
+    assert.equal(dimensioned.status, "partial");
+    if (dimensioned.status === "partial") {
+      assert.deepEqual(dimensioned.unknownLines.map((u) => [u.kind, u.unit]), [["input", "character"]]);
+    }
   });
 
   test("a retained zero output rate does not prove a model is free", () => {
@@ -82,7 +115,9 @@ describe("Go catalog normalization (golden fixture)", () => {
         pricingBasis: "at_time", tokens: [{ kind: "output", unit: "tokens", count: 10n }],
       }],
     });
-    assert.equal(eras[0]?.era, "unknown");
+    // The preserved positive character rate proves a paid era; the
+    // zero token output alone must not manufacture a free era.
+    assert.equal(eras[0]?.era, "paid");
   });
 
   test("an unsupported tier unit cannot fall back to a lower token rate", () => {
@@ -361,6 +396,80 @@ describe("Go catalog normalization (golden fixture)", () => {
       }],
     });
     assert.equal(eras[0]?.era, "unknown");
+  });
+
+  test("fetch preserves lexical price literals and uses documented V2 defaults", async () => {
+    assert.equal(DEFAULT_CATALOG_URLS.go, "https://opencode.ai/inference/go/v1/models");
+    assert.equal(DEFAULT_CATALOG_URLS.zen, "https://opencode.ai/inference/v1/models");
+    const payloadText =
+      `{"data":[{"id":"lexical","cost":{"text":{"input":{"price":123456789012345678,"overrides":[{"when":{"context":{"gt":5}},"price":1.2300}]},"output":{"price":"2.5"}},"multipliers":[{"when":{"date":{"gte":"2026-01-01T00:00:00Z"}},"factor":2}]}}]}`;
+    const snap = await fetchCatalogSnapshot({
+      sourceKind: "zen",
+      fetchedAtMs: FETCHED_AT,
+      fetchFn: async () => ({ ok: true, status: 200, text: async () => payloadText }),
+    });
+    const model = resolveCatalogModel(snap, "opencode", "lexical");
+    assert.ok(model);
+    // Exact beyond float precision: JSON.parse would round the
+    // integer literal to ...568000; lexical parsing keeps ...5678.
+    assert.equal(
+      model.rates.find((r) => r.kind === "input" && r.tierMinContextTokens === 0)
+        ?.usdMicrosPerMillionTokens,
+      123456789012345678n * 1_000_000n,
+    );
+    assert.equal(
+      model.rates.find((r) => r.kind === "input" && r.tierMinContextTokens === 6)
+        ?.usdMicrosPerMillionTokens,
+      1_230_000n,
+    );
+    assert.equal(
+      model.rates.find((r) => r.kind === "output")?.usdMicrosPerMillionTokens,
+      2_500_000n,
+    );
+    // Non-price numbers stay plain numbers (factor rule parsed).
+    assert.equal(model.dateMultipliers?.[0]?.factorScaled, 20_000);
+    const completeness = assessCatalogCompleteness(snap);
+    assert.equal(completeness.inventory, "unknown");
+    assert.equal(completeness.models, 1);
+    assert.equal(completeness.prices, "complete");
+  });
+
+  test("escaped sentinel strings are rejected, never unmasked as numbers", () => {
+    assert.throws(
+      () => parseCatalogJson('{"data":[{"id":"\\u0000mt-num:0\\u0000","cost":{"text":{"input":{"price":1}}}}]}'),
+      /reserved numeric sentinel/,
+    );
+  });
+
+  test("tier cache with explicit non-token unit drops cache kinds entirely", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [{
+          id: "bad-tier-cache-unit",
+          cost: {
+            text: {
+              input: {
+                price: 1,
+                cache: { read: 0.1 },
+                overrides: [
+                  { when: { context: { gt: 5 } }, price: 2, cache: { read: 0.2, unit: "character" } },
+                ],
+              },
+              output: { price: 2 },
+            },
+          },
+        }],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const model = resolveCatalogModel(snap, "opencode", "bad-tier-cache-unit");
+    assert.equal(model?.rates.some((r) => r.kind === "cache_read"), false);
+    assert.equal(model?.rates.filter((r) => r.kind === "input").length, 2);
   });
 
   test("parses models, denominators, privacy and peak rules", () => {

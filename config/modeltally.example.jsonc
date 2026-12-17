@@ -12,8 +12,8 @@
     "sidecarDb": null
   },
   "catalogs": {
-    "go": "https://opencode.ai/zen/go/v1/models",
-    "zen": "https://opencode.ai/zen/v1/models",
+    "go": "https://opencode.ai/inference/go/v1/models",
+    "zen": "https://opencode.ai/inference/v1/models",
     "modelsdev": "https://models.dev/api.json",
     // Snapshot is stale after this many hours (default 24).
     "maxAgeHours": 24

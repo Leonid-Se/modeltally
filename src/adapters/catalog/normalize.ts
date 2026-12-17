@@ -10,7 +10,7 @@ import {
   parseListPriceUsdPerMillionTokens,
   type ListUsdMicrosPerMillionTokens,
 } from "../../domain/money.js";
-import type { TokenKind } from "../../domain/tokens.js";
+import { TOKEN_UNITS, type TokenKind, type TokenUnit } from "../../domain/tokens.js";
 import type {
   CatalogModel,
   CatalogSnapshot,
@@ -146,7 +146,7 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
 
 interface TierSpec { readonly minContext: number; readonly price: unknown; readonly cache?: unknown }
 
-function tiersOf(node: Record<string, unknown>): TierSpec[] | undefined {
+function tiersOf(node: Record<string, unknown>, baseUnit: TokenUnit): TierSpec[] | undefined {
   const raw = node["overrides"];
   if (!Array.isArray(raw)) return [];
   const out: TierSpec[] = [];
@@ -157,7 +157,9 @@ function tiersOf(node: Record<string, unknown>): TierSpec[] | undefined {
     const gt = context?.["gt"];
     if (typeof gt !== "number" || !Number.isFinite(gt)) continue;
     // Dropping only this tier would silently fall back to a lower rate.
-    if (!supportsTokenUnit(entry)) return undefined;
+    // A tier without an explicit unit inherits the direction's unit.
+    const tierUnit = catalogUnitOf(entry);
+    if (tierUnit === "unknown" || (tierUnit !== undefined && tierUnit !== baseUnit)) return undefined;
     if (isInvalidScalarPrice(entry["price"])) return undefined;
     out.push({ minContext: gt + 1, price: entry["price"], cache: entry["cache"] });
   }
@@ -167,48 +169,74 @@ function tiersOf(node: Record<string, unknown>): TierSpec[] | undefined {
 function pushRate(
   rates: RateEntry[],
   kind: TokenKind,
+  unit: TokenUnit,
   priceMicros: ListUsdMicrosPerMillionTokens | undefined,
   tierMinContextTokens: number,
 ): void {
   if (priceMicros === undefined) return;
-  rates.push({ kind, unit: "tokens", usdMicrosPerMillionTokens: priceMicros, tierMinContextTokens });
+  rates.push({ kind, unit, usdMicrosPerMillionTokens: priceMicros, tierMinContextTokens });
 }
 
-// Until the current token-only storage and pricing contract supports other
-// dimensions, never reinterpret an explicitly different unit as tokens.
-// An omitted unit retains the existing catalog default.
-function supportsTokenUnit(cost: Record<string, unknown>): boolean {
-  return cost["unit"] === undefined || cost["unit"] === "tokens";
+type CatalogUnit = TokenUnit | "unknown";
+
+/**
+ * Explicit catalog unit of a direction node: a known canonical unit,
+ * "unknown" for any other explicit value (never reinterpreted), or
+ * undefined when the payload omits `unit` (legacy catalog default:
+ * tokens — the historical Go/Zen payloads without units are token
+ * priced; callers map undefined to "tokens").
+ */
+function catalogUnitOf(cost: Record<string, unknown>): CatalogUnit | undefined {
+  const unit = cost["unit"];
+  if (unit === undefined) return undefined;
+  if (typeof unit === "string" && (TOKEN_UNITS as readonly string[]).includes(unit)) {
+    return unit as TokenUnit;
+  }
+  return "unknown";
 }
 
 function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
   const rates: RateEntry[] = [];
   const input = isRecord(textCost["input"]) ? textCost["input"] : undefined;
   const output = isRecord(textCost["output"]) ? textCost["output"] : undefined;
-  const inputTiers = input !== undefined ? tiersOf(input) : undefined;
-  const outputTiers = output !== undefined ? tiersOf(output) : undefined;
-  if (input !== undefined && supportsTokenUnit(input) && inputTiers !== undefined) {
-    pushRate(rates, "input", dollarsToScaledMicros(input["price"]), 0);
+  const inputUnit: CatalogUnit | undefined = input !== undefined ? catalogUnitOf(input) : undefined;
+  const outputUnit: CatalogUnit | undefined = output !== undefined ? catalogUnitOf(output) : undefined;
+  const inputTiers =
+    input !== undefined && inputUnit !== "unknown"
+      ? tiersOf(input, inputUnit ?? "tokens")
+      : undefined;
+  const outputTiers =
+    output !== undefined && outputUnit !== "unknown"
+      ? tiersOf(output, outputUnit ?? "tokens")
+      : undefined;
+  if (input !== undefined && inputUnit !== "unknown" && inputTiers !== undefined) {
+    const unit = inputUnit ?? "tokens";
+    pushRate(rates, "input", unit, dollarsToScaledMicros(input["price"]), 0);
+    // Cache counts are token-denominated regardless of the text
+    // direction unit; a cache node explicitly declaring another
+    // unit yields no cache rates (unknown, never relabelled tokens).
     const cache = isRecord(input["cache"]) ? input["cache"] : undefined;
-    if (cache !== undefined) {
-      pushRate(rates, "cache_read", dollarsToScaledMicros(cache["read"]), 0);
+    const cacheUnit = cache !== undefined ? catalogUnitOf(cache) : undefined;
+    if (cache !== undefined && (cacheUnit === undefined || cacheUnit === "tokens")) {
+      pushRate(rates, "cache_read", "tokens", dollarsToScaledMicros(cache["read"]), 0);
       // TTL-banded write prices (object) cannot be represented exactly
       // from aggregated counts: no rate -> pricing reports unknown.
-      pushRate(rates, "cache_write", dollarsToScaledMicros(cache["write"]), 0);
+      pushRate(rates, "cache_write", "tokens", dollarsToScaledMicros(cache["write"]), 0);
     }
     for (const tier of inputTiers) {
-      pushRate(rates, "input", dollarsToScaledMicros(tier.price), tier.minContext);
-      const cache = isRecord(tier.cache) ? tier.cache : undefined;
-      if (cache !== undefined) {
-        pushRate(rates, "cache_read", dollarsToScaledMicros(cache["read"]), tier.minContext);
-        pushRate(rates, "cache_write", dollarsToScaledMicros(cache["write"]), tier.minContext);
+      pushRate(rates, "input", unit, dollarsToScaledMicros(tier.price), tier.minContext);
+      const tierCache = isRecord(tier.cache) ? tier.cache : undefined;
+      const tierCacheUnit = tierCache !== undefined ? catalogUnitOf(tierCache) : undefined;
+      if (tierCache !== undefined && (tierCacheUnit === undefined || tierCacheUnit === "tokens")) {
+        pushRate(rates, "cache_read", "tokens", dollarsToScaledMicros(tierCache["read"]), tier.minContext);
+        pushRate(rates, "cache_write", "tokens", dollarsToScaledMicros(tierCache["write"]), tier.minContext);
       }
     }
   }
-  if (output !== undefined && supportsTokenUnit(output) && outputTiers !== undefined) {
-    pushRate(rates, "output", dollarsToScaledMicros(output["price"]), 0);
+  if (output !== undefined && outputUnit !== "unknown" && outputTiers !== undefined) {
+    pushRate(rates, "output", outputUnit ?? "tokens", dollarsToScaledMicros(output["price"]), 0);
     for (const tier of outputTiers) {
-      pushRate(rates, "output", dollarsToScaledMicros(tier.price), tier.minContext);
+      pushRate(rates, "output", outputUnit ?? "tokens", dollarsToScaledMicros(tier.price), tier.minContext);
     }
   }
   // A scalar-invalid tier cache price must not fall back to the base
@@ -218,6 +246,14 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
   for (const tier of [...(inputTiers ?? []), ...(outputTiers ?? [])]) {
     const cache = isRecord(tier.cache) ? tier.cache : undefined;
     if (cache === undefined) continue;
+    const cacheUnit = catalogUnitOf(cache);
+    if (cacheUnit !== undefined && cacheUnit !== "tokens") {
+      // Explicit non-token tier cache unit: drop both cache kinds
+      // (base rates included) rather than relabel or fall back.
+      invalidCacheKinds.add("cache_read");
+      invalidCacheKinds.add("cache_write");
+      continue;
+    }
     if (isInvalidScalarPrice(cache["read"])) invalidCacheKinds.add("cache_read");
     if (isInvalidScalarPrice(cache["write"])) invalidCacheKinds.add("cache_write");
   }
@@ -227,10 +263,11 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
   return rates;
 }
 
-const MODALITY_KIND: Record<string, TokenKind> = {
-  audio: "audio",
-  image: "image",
-  pdf: "pdf",
+const MODALITY_KIND: Record<string, Partial<Record<"input" | "output", TokenKind>>> = {
+  audio: { input: "audio", output: "audio_output" },
+  image: { input: "image", output: "image_output" },
+  pdf: { input: "pdf", output: "pdf_output" },
+  video: { output: "video_output" },
 };
 
 export function parseOpenAiCatalog(input: {
@@ -254,19 +291,25 @@ export function parseOpenAiCatalog(input: {
       ? ratesForTextCost(cost["text"])
       : [];
     if (cost !== undefined) {
-      for (const [modality, kind] of Object.entries(MODALITY_KIND)) {
+      for (const [modality, kinds] of Object.entries(MODALITY_KIND)) {
         const mod = cost[modality];
-        if (!isRecord(mod) || !isRecord(mod["input"]) || !supportsTokenUnit(mod["input"])) continue;
-        const node = mod["input"];
-        // Modality tier pricing is not implemented. Any override on
-        // this direction — unsupported unit, scalar-invalid tier
-        // price (tiersOf -> undefined), or a valid tier we cannot
-        // price — must not leave the base rate to be applied above
-        // the override threshold. No rate: pricing reports unknown.
-        const overrides = node["overrides"];
-        if (tiersOf(node) === undefined) continue;
-        if (Array.isArray(overrides) && overrides.length > 0) continue;
-        pushRate(rates, kind, dollarsToScaledMicros(node["price"]), 0);
+        if (!isRecord(mod)) continue;
+        for (const direction of ["input", "output"] as const) {
+          const kind = kinds[direction];
+          const node = mod[direction];
+          if (kind === undefined || !isRecord(node)) continue;
+          const unit = catalogUnitOf(node);
+          if (unit === "unknown") continue;
+          // Modality tier pricing is not implemented. Any override on
+          // this direction — unit mismatch, scalar-invalid tier
+          // price (tiersOf -> undefined), or a valid tier we cannot
+          // price — must not leave the base rate to be applied above
+          // the override threshold. No rate: pricing reports unknown.
+          const overrides = node["overrides"];
+          if (tiersOf(node, unit ?? "tokens") === undefined) continue;
+          if (Array.isArray(overrides) && overrides.length > 0) continue;
+          pushRate(rates, kind, unit ?? "tokens", dollarsToScaledMicros(node["price"]), 0);
+        }
       }
     }
     const go = isRecord(entry["go"]) ? entry["go"] : undefined;
@@ -333,13 +376,13 @@ export function parseModelsDevCatalog(input: {
       const rates: RateEntry[] = [];
       const cost = isRecord(modelRaw["cost"]) ? modelRaw["cost"] : undefined;
       const pushKinds = (c: Record<string, unknown>, tierMin: number) => {
-        pushRate(rates, "input", dollarsToScaledMicros(c["input"]), tierMin);
-        pushRate(rates, "output", dollarsToScaledMicros(c["output"]), tierMin);
-        pushRate(rates, "cache_read", dollarsToScaledMicros(c["cache_read"]), tierMin);
-        pushRate(rates, "cache_write", dollarsToScaledMicros(c["cache_write"]), tierMin);
+        pushRate(rates, "input", "tokens", dollarsToScaledMicros(c["input"]), tierMin);
+        pushRate(rates, "output", "tokens", dollarsToScaledMicros(c["output"]), tierMin);
+        pushRate(rates, "cache_read", "tokens", dollarsToScaledMicros(c["cache_read"]), tierMin);
+        pushRate(rates, "cache_write", "tokens", dollarsToScaledMicros(c["cache_write"]), tierMin);
         // Explicit per-model reasoning rate wins over output fallback.
-        pushRate(rates, "reasoning", dollarsToScaledMicros(c["reasoning"]), tierMin);
-        pushRate(rates, "audio", dollarsToScaledMicros(c["input_audio"]), tierMin);
+        pushRate(rates, "reasoning", "tokens", dollarsToScaledMicros(c["reasoning"]), tierMin);
+        pushRate(rates, "audio", "tokens", dollarsToScaledMicros(c["input_audio"]), tierMin);
       };
       // Kinds whose tier price is a scalar exact parsing rejects:
       // their base rate must not fall back above the tier threshold.

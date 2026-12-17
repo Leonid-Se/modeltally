@@ -11,10 +11,58 @@ export type CatalogSourceKind = "go" | "zen" | "modelsdev";
 export interface RateEntry {
   readonly kind: TokenKind;
   readonly unit: TokenUnit;
-  /** List price per million tokens in the catalog's native money (USD micros). */
+  /**
+   * List price per million `unit` in USD micros. The field name is
+   * historical (token-only origin); `unit` is the preserved
+   * denominator dimension. Only token rates have a proven
+   * per-million denominator in Phase ii — non-token rates are
+   * stored/exported faithfully but do not price until a Phase iii
+   * descriptor establishes their denominator.
+   */
   readonly usdMicrosPerMillionTokens: ListUsdMicrosPerMillionTokens;
   /** Tier applies when context tokens exceed this threshold (0 = base rate). */
   readonly tierMinContextTokens: number;
+}
+
+export type CompletenessStatus = "complete" | "partial" | "unknown";
+
+export interface CatalogCompleteness {
+  /**
+   * Whether the payload proves it enumerates every model of the
+   * source. A models payload alone never proves inventory
+   * completeness, so this stays "unknown" for snapshot-derived
+   * assessments.
+   */
+  readonly inventory: CompletenessStatus;
+  /** Every listed model carries at least one priced rate. */
+  readonly prices: CompletenessStatus;
+  /** Privacy attributes published for every model (Go `go` object). */
+  readonly attributes: CompletenessStatus;
+  readonly models: number;
+  readonly modelsWithRates: number;
+  readonly modelsWithPrivacy: number;
+}
+
+/**
+ * Separately assesses inventory/price/attribute completeness of a
+ * snapshot from what the payload itself contains. A successful 200
+ * with a model list proves none of the three by itself: inventory
+ * stays "unknown", prices are "complete" only when every model has
+ * a rate, attributes only when every model published privacy.
+ */
+export function assessCatalogCompleteness(snapshot: CatalogSnapshot): CatalogCompleteness {
+  const models = snapshot.models.length;
+  const modelsWithRates = snapshot.models.filter((m) => m.rates.length > 0).length;
+  const modelsWithPrivacy = snapshot.models.filter((m) => m.privacy !== undefined).length;
+  return {
+    inventory: "unknown",
+    prices: models === 0 ? "unknown" : modelsWithRates === models ? "complete" : "partial",
+    attributes:
+      models === 0 ? "unknown" : modelsWithPrivacy === models ? "complete" : "partial",
+    models,
+    modelsWithRates,
+    modelsWithPrivacy,
+  };
 }
 
 export interface TimeMultiplierRule {

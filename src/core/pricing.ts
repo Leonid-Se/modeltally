@@ -246,6 +246,12 @@ function pickRate(
 ): RateEntry | undefined {
   let best: RateEntry | undefined;
   for (const rate of model.rates) {
+    // Phase ii: only token-denominated rates have an established
+    // per-million denominator. Non-token catalog rates (character,
+    // minute, second, image) are preserved in storage/export with
+    // their unit, but the payload alone does not prove their
+    // denominator, so they never price here (Phase iii descriptors).
+    if (rate.unit !== "tokens") continue;
     if (rate.kind !== kind || rate.unit !== unit) continue;
     if (BigInt(rate.tierMinContextTokens) > contextTokens) continue;
     if (best === undefined || rate.tierMinContextTokens > best.tierMinContextTokens) {
