@@ -43,6 +43,12 @@
 `launch`, `factId` и idempotency key; разделить сохранённые байты,
 наблюдение и интерпретацию, не менять исторические времена и факты.
 Импорт проверяет контракт содержания независимо от версии envelope.
+Приёмка: точный факт и его экспорт читаются и арифметически сверяются без
+прежнего pricing-кода и исходного blob. Для этого сохраняются точные входы
+и строки расчёта: units, rates, denominators, factors, rounding, явный
+unknown, basis и provenance. Идемпотентная идентичность расчёта зависит от
+полного набора resolved inputs и correction operation; идентичность попытки
+расчёта не смешивается с идентичностью попытки сбора.
 
 B10: modality и unit не ограничены token-only перечислением; точная
 десятичная лексема сохраняется до арифметики; нормализатор, CLI, schema,
@@ -87,13 +93,20 @@ availability/privacy. Явные формат и interpreter stamps, лимит�
 
 Resolver учитывает официальные даты и changelog, структурные session
 events/ошибки и смены формы модели, source cost, `/usage` и residual,
-разрешённые native/logs, public catalog/docs/tracker и launch fallback.
+разрешённые native/logs, public catalog/docs/tracker и launch fallback, а
+также billing/usage history, **если доступна**.
 Достоверность времени и значения различаются; дата без времени не получает
 выдуманной полуночи. Первый отказ — верхняя граница состояния, switch не
 доказывает причину или цену; transient не является тарифной границей.
 Midpoint — только последний вариант при T0/T1 и только для использованных
 моделей; несколько скрытых изменений и недостаточное покрытие остаются
 неопределёнными.
+
+До реализации резолвера зафиксировать одно каноническое поле времени `T`
+для вызова и сохранять доступные начало и завершение. Локальный launch
+fallback допустим при подтверждённом стартовом refresh без более сильного
+свидетельства о границе, только для scope конкретного покрытого запуска;
+не распространять его на shared server, другие устройства или клиентов.
 
 Startup C: сразу считать по последнему известному состоянию, без блокировки
 вызова и без очереди pending-фактов. Позднее evidence из любого источника
@@ -103,7 +116,8 @@ Startup C: сразу считать по последнему известно�
 `recordedAt`, `corrects`, source-time и локальным `acceptedAt`, детерминированным
 as-of, частичными интервалами, выявлением циклов/конфликтов/revocation и
 проверяемым manifest. В отчёте — одна дата и метка происхождения; внутри —
-bracket и evidence.
+bracket и evidence. На расход выбирается ровно один актуальный basis;
+partial нельзя подменять более слабым full.
 
 ## Phase iv: observer и lifecycle
 
@@ -113,6 +127,16 @@ Writer B реализуется opt-in/default-off через узкий port, �
 `writer-threat-model.md`. Setup сервера не равен запуску клиента;
 authority launch только client-part setup или явный launcher, иначе
 `uncovered`.
+
+При default-off сбор не начинается. При opt-in стартовый refresh запускается
+немедленно и не блокирует вызовы; затем hourly-опрос работает в явно
+выбранном режиме жизни: пока активен поддержанный клиент либо пока жив
+shared server с наблюдателем. После сна/resume выполняется новый опрос,
+пропущенные опросы не синтезируются. При медленном или неуспешном refresh
+факт немедленно рассчитывается по последнему известному состоянию; поздние
+evidence дают `supersedes`. Это требования реализации, не доказанные
+гарантии хоста: порядок setup/hooks и отсутствие задержки проверяются
+изолированными замерами.
 
 Вход Phase i: CLI help, анонимный каталог и структурная выборка покрыты;
 standalone HTTP mock, отдельный localhost serve и slow mock покрыты частично.
@@ -134,14 +158,15 @@ setup/hook/refresh/dispatch. Для каждого заявленного пут
 |---|---|---|
 | ii: B10, лексема, полнота | дробный JSON-литерал и цена-строка; text/character, audio/minute, image/image, video/second, tokens, неведомая unit; неполный каталог/privacy | `tests/unit/catalog-dimensions.test.ts`, `tests/fixtures/catalog-dimensions.json` |
 | ii: ×0, точность, round-trip | явное free с доказанным scope; положительное ниже точности; missing unit/rate, unknown ×0; normalize → parser → store/read → export/import → compare | `tests/integration/tariff-zero-roundtrip.test.ts` |
-| ii: provenance и retention | A→B→A, повтор, 304 с валидным/удалённым blob и без него, ошибка/partial, 4 MiB граница, TTL/бюджет/старейший, redacted, резервные копии/WAL | `tests/integration/observation-retention.test.ts` |
+| ii: самодостаточный точный факт | без прежнего pricing-кода и исходного blob прочитать экспорт и арифметически сверить inputs/lines с units, rates, denominators, factors, rounding, unknown, basis и provenance; разные resolved inputs/correction operation не сливаются, ID расчёта и сбора независимы | `tests/integration/tariff-fact-self-contained.test.ts` |
+| ii: provenance и retention | A→B→A, повтор, 304 с валидным/удалённым blob и без него; cross-scope/source/URL и validator mismatch → нет успешного наблюдения/границы; ошибка/partial, 4 MiB граница, TTL/бюджет/старейший, redacted, резервные копии/WAL | `tests/integration/observation-retention.test.ts` |
 | ii: schema/import и конвертация | другая фактическая DDL при той же метке, совпадающий ID с разным содержимым, invalid graph, manifest; историческая копия только синтетическая/согласованная | `tests/integration/tariff-schema-conversion.test.ts` |
 | ii→iii: одна сборка, данные без релиза | изменение даты/ставки/формы JSON, alias, новый provider на поддержанном профиле, modality/unit, any/all unknown, conditional ×0, окно/лимит, новая нормализация payload | `tests/integration/tariff-data-evolution.test.ts` |
-| iii: безопасный AST и resolver | лимиты и invalid graph; UTC/IANA/DST, официальный exact/date-only, event/poll и scope mismatch, transient/switch/отказ, T0/T1 midpoint, tie, скрытые изменения, no-usage и clock skew | `tests/unit/tariff-rule-resolver.test.ts`, `tests/fixtures/tariff-evidence.json` |
-| iii: факты и коррекции | граница `max(L,X)`, немедленный факт и поздний supersedes, асинхронный повтор, конфликт/cycle/revocation, partial interval, as-of и import/export manifest | `tests/integration/tariff-corrections-asof.test.ts` |
-| iv: write-port и privacy | произвольный URL/redirect, SQL/meta/секрет, private raw, oversize, invalid schema, красные и разрешённые поля, export, collector on/off/error | `tests/integration/observer-privacy-gate.test.ts`, `tests/unit/observer-port.test.ts` |
-| iv: конкуренция и восстановление | несколько writers, TTL, stale fencing при publish, duplicate ID, crash/kill/restart без Cleanup, прерванные попытки, busy/timeout, sleep/clock drift/304 | `tests/integration/observer-concurrency.test.ts` |
-| iv: lifecycle и cross-phase | client/server launch scope, mock slow/offline, доступные V2 desktop/TUI/shared/remote/reload/WS, отдельные request paths; observation → граница → supersedes → manifest/as-of | `tests/integration/observer-lifecycle.test.ts`, `tests/integration/tariff-end-to-end.test.ts` |
+| iii: безопасный AST и resolver | UTC/IANA/DST, official/date-only, event/poll, scope mismatch, transient/switch; отказ — верхняя граница, не начало/цена; недостаточный midpoint → unknown, T0/T1, tie, скрытые изменения, no-usage и clock skew | `tests/unit/tariff-rule-resolver.test.ts`, `tests/fixtures/tariff-evidence.json` |
+| iii: факты и коррекции | вызов пересекает границу: канонический `T` и равенство на `max(L,X)`; поздний импорт с разными `recordedAt`/`acceptedAt` в локальном as-of; ровно один basis на расход, partial не подменяется более слабым full; supersedes, conflict/cycle/revocation, manifest | `tests/integration/tariff-corrections-asof.test.ts` |
+| iv: write-port и privacy | произвольный URL/redirect, SQL, попытки чтения и передачи meta/HMAC/device-secret через порт, private raw, oversize, invalid schema, разрешённые поля, export, collector on/off/error | `tests/integration/observer-privacy-gate.test.ts`, `tests/unit/observer-port.test.ts` |
+| iv: конкуренция и восстановление | несколько writers, TTL, stale fencing при publish, duplicate ID, crash/kill/restart без Cleanup, прерванные попытки, busy/timeout, sleep/clock drift; 304 cross-scope/source/URL или validator mismatch → нет успешного наблюдения/границы | `tests/integration/observer-concurrency.test.ts` |
+| iv: lifecycle и cross-phase | default-off → нет сбора; opt-in → немедленный refresh, hourly в выбранном режиме жизни, resume без синтетических опросов; slow/failed refresh → немедленный факт из последнего известного состояния без блокировки; client/server scope, доступные V2 desktop/TUI/shared/remote/reload/WS и request paths; observation → supersedes → manifest/as-of | `tests/integration/observer-lifecycle.test.ts`, `tests/integration/tariff-end-to-end.test.ts` |
 
 ## Stop-гейты и риски
 
