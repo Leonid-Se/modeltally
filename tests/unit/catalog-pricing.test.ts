@@ -103,6 +103,88 @@ describe("Go catalog normalization (golden fixture)", () => {
     }
   });
 
+  test("string decimal prices parse exactly; inexact or negative strings yield no rate", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [
+          {
+            id: "string-priced",
+            cost: { text: { input: { price: "1.25" }, output: { price: "0.000001" } } },
+          },
+          {
+            id: "string-too-precise",
+            cost: { text: { input: { price: "0.0000001" }, output: { price: 2 } } },
+          },
+          {
+            id: "string-negative",
+            cost: { text: { input: { price: "-1" }, output: { price: 2 } } },
+          },
+        ],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash",
+      snapshotId: SNAPSHOT_ID,
+    });
+    const priced = resolveCatalogModel(snap, "opencode", "string-priced");
+    assert.equal(
+      priced?.rates.find((r) => r.kind === "input")?.usdMicrosPerMillionTokens,
+      1_250_000n,
+    );
+    assert.equal(
+      priced?.rates.find((r) => r.kind === "output")?.usdMicrosPerMillionTokens,
+      1n,
+    );
+    // Sub-micro precision must never round to a known zero rate.
+    const tooPrecise = resolveCatalogModel(snap, "opencode", "string-too-precise");
+    assert.equal(tooPrecise?.rates.some((r) => r.kind === "input"), false);
+    const result = priceMessage({
+      counts: [tokenCount("input", "tokens", 1000)],
+      timestampMs: FETCHED_AT,
+      providerId: "opencode",
+      modelId: "string-too-precise",
+      snapshots: [snap],
+      options: { reasoningUsesOutputRate: false },
+    });
+    assert.equal(result.status, "unknown");
+    const negative = resolveCatalogModel(snap, "opencode", "string-negative");
+    assert.equal(negative?.rates.some((r) => r.kind === "input"), false);
+  });
+
+  test("an explicit zero time factor still establishes a free era", () => {
+    const snapshot: CatalogSnapshot = {
+      id: SNAPSHOT_ID,
+      sourceKind: "zen",
+      sourceUrl: "x",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "h",
+      models: [{
+        providerId: "opencode",
+        modelId: "zero-factor-model",
+        aliases: [],
+        rates: [{
+          kind: "input",
+          unit: "tokens",
+          usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(0),
+          tierMinContextTokens: 0,
+        }],
+        timeMultipliers: [],
+        dateMultipliers: [{ factorScaled: 0, fromMs: FETCHED_AT }],
+      }],
+    };
+    const eras = compareModelEras({
+      snapshots: [snapshot],
+      facts: [{
+        providerId: "opencode", modelId: "zero-factor-model",
+        timestampMs: FETCHED_AT, exactScaledUsd: 0n, snapshotId: snapshot.id,
+        pricingBasis: "at_time", tokens: [{ kind: "input", unit: "tokens", count: 10n }],
+      }],
+    });
+    assert.equal(eras[0]?.era, "free");
+  });
+
   test("parses models, denominators, privacy and peak rules", () => {
     const snap = loadGoFixture();
     assert.equal(snap.models.length, 3);

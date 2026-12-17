@@ -24,12 +24,28 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 function dollarsToScaledMicros(value: unknown): ListUsdMicrosPerMillionTokens | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
-  try {
-    return parseListPriceUsdPerMillionTokens(String(value));
-  } catch {
-    return undefined;
+  // JSON-number prices go through String(value): the shortest decimal
+  // that round-trips the parsed double. String payloads keep their
+  // lexical decimal form and are parsed exactly by the money parser.
+  // Anything the exact parser rejects (negative, >6 fractional digits
+  // beyond micros precision, non-decimal) yields no rate -> unknown
+  // later, never a rounded-to-zero price.
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) return undefined;
+    try {
+      return parseListPriceUsdPerMillionTokens(String(value));
+    } catch {
+      return undefined;
+    }
   }
+  if (typeof value === "string") {
+    try {
+      return parseListPriceUsdPerMillionTokens(value);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 const WEEKDAY_INDEX: Record<string, number> = {
