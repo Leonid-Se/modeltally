@@ -16,8 +16,8 @@ modality/direction/unit, наличию цен и `go` privacy; в первом 
 JSON не было, повторный успешный срез описан ниже.
 `parse_float=str` сохраняет лексическую запись JSON-дроби, но не отличает её
 тип от исходной JSON-строки: для сравнения типов нужен отдельный обычный
-разбор или собственные маркеры токенов. Тестовых фикстур и mock-провайдера
-не создавали.
+разбор или собственные маркеры токенов. В первом проходе тестовых фикстур и
+mock-провайдера не создавали.
 
 Существующую исходную SQLite обнаружили в стандартном data-каталоге OpenCode.
 Python открыл её URI с `mode=ro`, дополнительно `PRAGMA query_only=ON`; только
@@ -89,9 +89,9 @@ $cli = Join-Path $env:APPDATA 'ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.ex
 | Desktop cold/warm | uncovered | desktop lifecycle и безопасный пустой профиль не проверены |
 | server/shared-server, localhost shutdown | partial | отдельный localhost serve проверен; shared и штатный cleanup не проверены |
 | TUI | uncovered | help верхнего уровня не является запуском TUI |
-| run standalone/shared | partial | standalone с mock проверен; shared не проверен |
+| run standalone/shared | partial | standalone: два HTTP POST к mock измерены; shared не проверен |
 | remote/disabled/reload | uncovered | нет тестового хоста/конфигурации |
-| primary/title/compaction/generate, HTTP/WS | uncovered | нет безопасного mock dispatch и маркеров |
+| раздельная атрибуция primary/title/compaction/generate и WS | uncovered | назначение mock-запросов не определено; WS не проверен |
 | offline/slow/latency, setup/async и cleanup | partial | mock задержка проверена; offline и setup/async/cleanup не проверены |
 | анонимная HTTP-доступность и payload четырёх URL | covered | 200 и агрегаты ниже; не гарантия полноты вне среза |
 | SQLite структурная выборка | covered | read-only агрегаты найденной схемы; не доказана версия приложения |
@@ -133,6 +133,16 @@ cleanup; не переносить результат standalone на shared/rem
 не доказывают идентичность байтов или постоянную эквивалентность.
 Никакие сырые тела не сохраняются в репозитории.
 
+Отдельное [дополнение владельца](https://github.com/denII-sudo/modeltally/issues/19#issuecomment-7793368371)
+за 2026-12-17 02:55 UTC: `/inference/go/v1/models` и `/zen/go/v1/models`
+вернули одинаковые байты, 51585, SHA-256
+`4cd19edd533e9ec2f0915acc1a823d78fd779ef3528e0b59896c919a89089225`;
+`/inference/v1/models` и `/zen/v1/models` — одинаковые байты, 167306, SHA-256
+`eb30d6f52c22ae27f32c34357ca39ed5199556a2e0d21d4ed1a03c258ec569d7`.
+Ни совпадение в срезе владельца, ни расхождение в раздельных GET Terra и Sol
+не устанавливают постоянную эквивалентность или различие маршрутов.
+Исторический 403 остаётся необъяснённым.
+
 | Параметр среза | Go | Zen |
 |---|---:|---:|
 | моделей / с `cost` | 37 / 37 | 130 / 130 |
@@ -172,11 +182,14 @@ output и video output пропускаются. Качество сопоста
 Пустые временные профиль и cwd, отдельные HOME/USERPROFILE/APPDATA/
 LOCALAPPDATA/XDG/TEMP/TMP, минимальное окружение и конфигурация только во
 временной папке. Провайдер — исключительно `127.0.0.1`, OpenAI-compatible;
-без настоящих credentials. Python mock возвращал SSE для chat completions;
-все конфиги, логи и тестовые данные остались временными. CLI вызывается
-через указанный выше Desktop CLI. Уточнённые help-команды:
+без настоящих credentials. Использовался пакет
+`@opencode/ai/providers/openai-compatible` с base URL
+`http://127.0.0.1:<port>/v1`; Python mock на `POST /v1/chat/completions`
+возвращал поток `text/event-stream` (SSE). Все конфиги, логи и тестовые
+данные остались временными. Команды запуска через указанный выше Desktop CLI:
 `serve --hostname 127.0.0.1 --port <ephemeral> --print-logs --log-level debug`
-и `run --standalone --print-logs --log-level debug --model <mock/model>`.
+и `run --standalone --print-logs --log-level debug --model <mock/model> Hello`,
+где `Hello` — синтетический аргумент.
 Порт выбирался через bind к нулю и освобождался перед стартом, поэтому есть
 небольшое окно гонки; фактическое соединение подтверждено.
 
