@@ -560,7 +560,7 @@ Commands:
   sync [--dry-run] [--full-audit] [--usage-file F]
   ingest [--dry-run] [--full-audit] [--chunk N] [--tail N]
   catalog fetch --source go|zen|modelsdev | catalog list
-  price [--retroactive] [--fallback]
+  price [--retroactive] [--fallback] [--reprice]
   plan set --tier go --monthly-price-usd N --anchor <monthly resetsAt ISO>
              [--provider P] [--kind subscription|free_period]
              [--effective-from <ISO>] [--effective-to <ISO>]
@@ -728,6 +728,7 @@ async function main(): Promise<void> {
         snapshots: data.snapshots, plans: data.plans,
         retroactive: hasFlag(args, "retroactive"),
         fallback: hasFlag(args, "fallback"),
+        reprice: hasFlag(args, "reprice"),
       }));
       return;
     }

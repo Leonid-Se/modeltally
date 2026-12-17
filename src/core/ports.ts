@@ -245,6 +245,15 @@ export interface PricingStorePort {
   /** Revisions with no FULL current-generation cost row (partial-only
    * revisions are included: they are unpriced as totals). */
   countUnpricedRevisions(tx: StorageTransaction): number;
+  /**
+   * Active (not superseded) fact of a revision for one basis, if any.
+   * Used by recalculation to supersede instead of double-counting.
+   */
+  activeFact(
+    tx: StorageTransaction,
+    revisionId: string,
+    pricingBasis: string,
+  ): { readonly factId: string; readonly exactScaledUsd: bigint; readonly linesJson?: string } | undefined;
   /** Subset of countUnpricedRevisions: partial current-gen row and no
    * full current-gen row (all-revisions scope). */
   countPartialRevisions(tx: StorageTransaction): number;

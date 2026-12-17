@@ -177,7 +177,9 @@ CREATE TABLE IF NOT EXISTS msg_cost (
   priced_at INTEGER NOT NULL,
   fact_id TEXT NOT NULL DEFAULT '', idempotency_key TEXT NOT NULL DEFAULT '',
   supersedes_fact_id TEXT, correction_op_id TEXT,
-  PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis)
+  -- fact_id is part of the identity: a correction under the same
+  -- revision/generation/snapshot/basis appends instead of colliding.
+  PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis, fact_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS msg_cost_fact_id_key
   ON msg_cost(fact_id) WHERE fact_id <> '';
@@ -188,7 +190,8 @@ CREATE TABLE IF NOT EXISTS pricing_attempt (
   snapshot_id TEXT NOT NULL DEFAULT '', pricing_basis TEXT NOT NULL DEFAULT 'at_time',
   reason TEXT NOT NULL, attempted_at INTEGER NOT NULL,
   attempt_id TEXT NOT NULL DEFAULT '',
-  PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis)
+  -- Every collection attempt is its own immutable row.
+  PRIMARY KEY (revision_id, norm_version, algo_version, snapshot_id, pricing_basis, attempt_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS pricing_attempt_id_key
   ON pricing_attempt(attempt_id) WHERE attempt_id <> '';
@@ -687,10 +690,12 @@ export class SqliteSidecar implements SidecarStorePort {
     fullRows: number;
     partialRows: number;
   } {
+    // Superseded facts stay stored as history but are not active.
     const rows = this.all(
       tx,
       `SELECT revision_id, pricing_basis, lines_json, exact_scaled_usd, priced_at, rowid AS cost_rowid
-       FROM msg_cost WHERE algo_version = ? AND norm_version = ?`,
+       FROM msg_cost c WHERE algo_version = ? AND norm_version = ?
+         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)`,
       [PRICE_GENERATION, NORM_GENERATION],
     );
     const byRevision = new Map<
@@ -741,7 +746,9 @@ export class SqliteSidecar implements SidecarStorePort {
     // Only FULL priced rows skip repricing; partial rows are retryable
     // (a later snapshot may complete them), unknown rows likewise.
     const baseSql =
-      "SELECT revision_id, lines_json, exact_scaled_usd FROM msg_cost WHERE norm_version = ? AND algo_version = ?";
+      `SELECT revision_id, lines_json, exact_scaled_usd FROM msg_cost c
+       WHERE norm_version = ? AND algo_version = ?
+         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)`;
     const rows =
       bases !== undefined && bases.length > 0
         ? this.all(
@@ -839,10 +846,42 @@ export class SqliteSidecar implements SidecarStorePort {
         attempt.revisionId, attempt.normVersion, attempt.algoVersion,
         attempt.snapshotId ?? "", attempt.pricingBasis ?? "at_time",
         attempt.reason, Date.now(),
-        attempt.attemptId ?? createUlid(Date.now(), randomBytes(10)),
+        // Deterministic attempt identity: an identical retry is a no-op,
+        // a different reason/input appends a distinct attempt row.
+        attempt.attemptId ??
+          createHash("sha256")
+            .update(
+              JSON.stringify([
+                attempt.revisionId, attempt.normVersion, attempt.algoVersion,
+                attempt.snapshotId ?? "", attempt.pricingBasis ?? "at_time",
+                attempt.reason,
+              ]),
+            )
+            .digest("hex"),
       ],
     );
     return Number(res.changes) > 0;
+  }
+
+  activeFact(
+    tx: StorageTransaction,
+    revisionId: string,
+    pricingBasis: string,
+  ): { readonly factId: string; readonly exactScaledUsd: bigint; readonly linesJson?: string } | undefined {
+    const row = this.one(
+      tx,
+      `SELECT c.fact_id, c.exact_scaled_usd, c.lines_json FROM msg_cost c
+       WHERE c.revision_id = ? AND c.pricing_basis = ? AND c.fact_id <> ''
+         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
+       ORDER BY c.rowid DESC LIMIT 1`,
+      [revisionId, pricingBasis],
+    );
+    if (row === undefined) return undefined;
+    return {
+      factId: String(row["fact_id"]),
+      exactScaledUsd: BigInt(String(row["exact_scaled_usd"] ?? "0")),
+      ...(row["lines_json"] != null ? { linesJson: String(row["lines_json"]) } : {}),
+    };
   }
 
   countUnpricedRevisions(tx: StorageTransaction): number {
@@ -1783,9 +1822,12 @@ export class SqliteSidecar implements SidecarStorePort {
       tx,
       `SELECT r.revision_id, r.device_id, r.message_id, r.provider_id, r.model_id, r.time_created,
               c.rowid AS cost_rowid, c.exact_scaled_usd, c.snapshot_id, c.pricing_basis,
-              c.plan_version_id, c.algo_version, c.norm_version, c.priced_at, c.lines_json
+              c.plan_version_id, c.algo_version, c.norm_version, c.priced_at, c.lines_json,
+              c.fact_id, c.supersedes_fact_id
        FROM msg_cost c JOIN src_message_revision r ON r.revision_id = c.revision_id
        WHERE 1 = 1
+         -- Superseded facts remain stored but never count as active.
+         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
          -- NOTE: revoked (deleted-in-source) revisions intentionally
          -- REMAIN in quota facts: the provider already billed them;
          -- revocation marks active-content divergence, not spend.
@@ -2609,9 +2651,13 @@ export class SqliteSidecar implements SidecarStorePort {
           .filter((c) => c.pk > 0)
           .map((c) => c.name);
         if (pkCols.length > 0) {
+          // A PK column absent from the envelope takes its column default
+          // ('' for the text fact/attempt ids), never SQL NULL.
+          const pkValue = (c: string): SqlValue =>
+            row[c] === undefined ? "" : toSqlValue(row[c]);
           const existing = tx.queryOne(
             `SELECT * FROM "${table}" WHERE ${pkCols.map((c) => `"${c}" = ?`).join(" AND ")}`,
-            pkCols.map((c) => toSqlValue(row[c])),
+            pkCols.map((c) => pkValue(c)),
             (r) => r,
           );
           if (existing !== undefined) {

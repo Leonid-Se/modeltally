@@ -33,6 +33,8 @@ export interface PricingRunReport {
   readonly unknownByReason: Readonly<Record<string, number>>;
   readonly skippedAlreadyPriced: number;
   readonly plansPriced: number;
+  /** Facts appended as superseding corrections (reprice runs). */
+  readonly superseded: number;
 }
 
 export function runPricing(input: {
@@ -45,6 +47,11 @@ export function runPricing(input: {
   readonly retroactive?: boolean;
   /** Cross-source fallback estimates (labelled, never quota-bearing). */
   readonly fallback?: boolean;
+  /**
+   * Recalculate already-priced revisions too: changed facts are appended
+   * with `supersedes_fact_id` (old rows preserved, never double counted).
+   */
+  readonly reprice?: boolean;
 }): PricingRunReport {
   const batchSize = input.batchSize ?? 500;
   let priced = 0;
@@ -54,6 +61,7 @@ export function runPricing(input: {
   let unknown = 0;
   let skipped = 0;
   let plansPriced = 0;
+  let superseded = 0;
   const unknownByReason: Record<string, number> = {};
 
   const runBasis: PricingBasis = input.fallback === true
@@ -71,9 +79,11 @@ export function runPricing(input: {
       : input.retroactive === true
         ? ["at_time", "retroactive_estimate"]
         : ["at_time"];
-  const already = input.database.transaction((tx) =>
-    input.store.pricedRevisionKeys(tx, NORM_GENERATION, PRICE_GENERATION, acceptableBasis),
-  );
+  const already = input.reprice === true
+    ? new Set<string>()
+    : input.database.transaction((tx) =>
+        input.store.pricedRevisionKeys(tx, NORM_GENERATION, PRICE_GENERATION, acceptableBasis),
+      );
 
   let after = "";
   for (;;) {
@@ -146,51 +156,81 @@ export function runPricing(input: {
           },
         });
         if (result.status === "priced") {
-          const inserted = input.store.insertCostRow(tx, {
-            revisionId: rev.revisionId,
-            normVersion: NORM_GENERATION,
-            algoVersion: PRICE_GENERATION,
-            ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
-            ...planFields,
-            exactScaledUsd: result.exactScaledUsd,
-            pricingBasis: result.pricingBasis,
-            linesJson: serializeCostLines({
-              retroactive: result.retroactive ?? false,
-              completeness: "full",
-              lines: result.lines,
-              unknownLines: [],
-            }),
+          const linesJson = serializeCostLines({
+            retroactive: result.retroactive ?? false,
+            completeness: "full",
+            lines: result.lines,
+            unknownLines: [],
           });
-          if (inserted) {
-            priced++;
-            if (planVersion !== undefined) plansPriced++;
-          } else {
+          const active =
+            input.reprice === true
+              ? input.store.activeFact(tx, rev.revisionId, result.pricingBasis)
+              : undefined;
+          if (
+            active !== undefined &&
+            active.exactScaledUsd === result.exactScaledUsd &&
+            (active.linesJson ?? "") === linesJson
+          ) {
             skipped++;
+          } else {
+            const inserted = input.store.insertCostRow(tx, {
+              revisionId: rev.revisionId,
+              normVersion: NORM_GENERATION,
+              algoVersion: PRICE_GENERATION,
+              ...(result.snapshotId !== undefined ? { snapshotId: result.snapshotId } : {}),
+              ...planFields,
+              exactScaledUsd: result.exactScaledUsd,
+              pricingBasis: result.pricingBasis,
+              linesJson,
+              ...(active !== undefined ? { supersedesFactId: active.factId } : {}),
+            });
+            if (inserted) {
+              priced++;
+              if (active !== undefined) superseded++;
+              if (planVersion !== undefined) plansPriced++;
+            } else {
+              skipped++;
+            }
           }
         } else if (result.status === "partial") {
-          const inserted = input.store.insertCostRow(tx, {
-            revisionId: rev.revisionId,
-            normVersion: NORM_GENERATION,
-            algoVersion: PRICE_GENERATION,
-            snapshotId: result.snapshotId,
-            ...planFields,
-            exactScaledUsd: result.knownExactScaledUsd,
-            pricingBasis: result.pricingBasis,
-            linesJson: serializeCostLines({
-              retroactive: result.retroactive ?? false,
-              completeness: "partial",
-              lines: result.lines,
-              unknownLines: result.unknownLines,
-            }),
+          const linesJson = serializeCostLines({
+            retroactive: result.retroactive ?? false,
+            completeness: "partial",
+            lines: result.lines,
+            unknownLines: result.unknownLines,
           });
-          if (inserted) {
-            partial++;
-            for (const u of result.unknownLines) {
-              const key = `${u.kind}:${u.unit}`;
-              partialUnknownByKind[key] = (partialUnknownByKind[key] ?? 0) + 1;
-            }
-          } else {
+          const active =
+            input.reprice === true
+              ? input.store.activeFact(tx, rev.revisionId, result.pricingBasis)
+              : undefined;
+          if (
+            active !== undefined &&
+            active.exactScaledUsd === result.knownExactScaledUsd &&
+            (active.linesJson ?? "") === linesJson
+          ) {
             partialAlreadyPresent++;
+          } else {
+            const inserted = input.store.insertCostRow(tx, {
+              revisionId: rev.revisionId,
+              normVersion: NORM_GENERATION,
+              algoVersion: PRICE_GENERATION,
+              snapshotId: result.snapshotId,
+              ...planFields,
+              exactScaledUsd: result.knownExactScaledUsd,
+              pricingBasis: result.pricingBasis,
+              linesJson,
+              ...(active !== undefined ? { supersedesFactId: active.factId } : {}),
+            });
+            if (inserted) {
+              partial++;
+              if (active !== undefined) superseded++;
+              for (const u of result.unknownLines) {
+                const key = `${u.kind}:${u.unit}`;
+                partialUnknownByKind[key] = (partialUnknownByKind[key] ?? 0) + 1;
+              }
+            } else {
+              partialAlreadyPresent++;
+            }
           }
         } else {
           const inserted = input.store.insertPricingAttempt(tx, {
@@ -221,5 +261,6 @@ export function runPricing(input: {
     unknownByReason,
     skippedAlreadyPriced: skipped,
     plansPriced,
+    superseded,
   };
 }
