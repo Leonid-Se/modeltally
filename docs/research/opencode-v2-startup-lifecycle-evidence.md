@@ -1,6 +1,6 @@
 # Phase i: свидетельства каталога, lifecycle и событий OpenCode
 
-Срезы: 2026-12-17, 02:40 и 02:47 UTC. База проекта: `fb6e38b4738599683d62f67501dd093229b22c73`.
+Срезы: 2026-12-17, 02:40–02:53 UTC. База проекта: `fb6e38b4738599683d62f67501dd093229b22c73`.
 Это частичный аудит, не подтверждение полного контракта V2 2.5.1. Продуктовый
 код и базы не изменялись. Измеренное ниже отделено от проектных рекомендаций.
 
@@ -12,7 +12,8 @@
 Python 3 `urllib.request` с `HTTPRedirectHandler.redirect_request`, возвращающим
 `None`, и таймаутом 20 секунд. Для успешного JSON планировался разбор
 `json.loads(body, parse_float=str)` и агрегирование `data[*].cost` по
-modality/direction/unit, наличию цен и `go` privacy; успешного JSON не было.
+modality/direction/unit, наличию цен и `go` privacy; в первом срезе успешного
+JSON не было, повторный успешный срез описан ниже.
 `parse_float=str` сохраняет лексическую запись JSON-дроби, но не отличает её
 тип от исходной JSON-строки: для сравнения типов нужен отдельный обычный
 разбор или собственные маркеры токенов. Тестовых фикстур и mock-провайдера
@@ -78,29 +79,125 @@ $cli = Join-Path $env:APPDATA 'ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.ex
 Все шесть команд завершились с exit 0; версия — `opencode v2.5.1`.
 Верхняя справка и `run` показывают `--standalone` и `--server`, `serve` —
 `--hostname` и `--port`. `tui --help` вывел ту же верхнеуровневую справку,
-это не наблюдение TUI. Сервер, TUI и провайдер не запускались; timing и
-маркеры setup/hook/refresh/dispatch/cleanup не получены. Может ли setup или
-async hook задержать dispatch — **unknown**; вариант C — требование
-архитектуры, не измеренная гарантия хоста.
+это не наблюдение TUI. Справочные вызовы не запускали сервер, TUI или
+провайдера; timing и маркеры setup/hook/refresh/dispatch/cleanup при них не получены.
+Результаты последующих запусков описаны ниже.
 
 | Путь / проверка | Статус | Основание / следующий шаг |
 |---|---|---|
 | CLI version/help | covered | упакованный CLI v2.5.1, шесть безопасных справочных вызовов |
 | Desktop cold/warm | uncovered | desktop lifecycle и безопасный пустой профиль не проверены |
-| server/shared-server, localhost shutdown | uncovered | help получен, реальный запуск и shutdown не измерены |
+| server/shared-server, localhost shutdown | partial | отдельный localhost serve проверен; shared и штатный cleanup не проверены |
 | TUI | uncovered | help верхнего уровня не является запуском TUI |
-| run standalone/shared | uncovered | нет mock-провайдера и измерения dispatch |
+| run standalone/shared | partial | standalone с mock проверен; shared не проверен |
 | remote/disabled/reload | uncovered | нет тестового хоста/конфигурации |
 | primary/title/compaction/generate, HTTP/WS | uncovered | нет безопасного mock dispatch и маркеров |
-| offline/slow/latency, setup/async и cleanup | uncovered | нет изолированного измерительного стенда |
-| анонимная HTTP-доступность четырёх URL | covered | только статусы/заголовки ошибок; не payload |
+| offline/slow/latency, setup/async и cleanup | partial | mock задержка проверена; offline и setup/async/cleanup не проверены |
+| анонимная HTTP-доступность и payload четырёх URL | covered | 200 и агрегаты ниже; не гарантия полноты вне среза |
 | SQLite структурная выборка | covered | read-only агрегаты найденной схемы; не доказана версия приложения |
 
-Для будущего промера подтвердить допустимый localhost bind и полную изоляцию.
-Использовать только mock provider, события с монотонными и UTC
-метками и контролируемые успешное/медленное/offline поведения. Измерять
+Итого: 3 covered, 3 partial, 4 uncovered строки из 10; partial не означает
+покрытия всех путей группы. Для будущего промера использовать mock provider,
+события с монотонными и UTC метками и контролируемые успешное/медленное/offline
+поведения. Измерять
 отдельно client launch, server/location setup, hook, refresh commit, dispatch,
 cleanup; не переносить результат standalone на shared/remote.
+
+### Повторный анонимный срез 02:48–02:49 UTC
+
+Документация подтвердила `GET https://opencode.ai/inference/go/v1/models`
+для Go и `GET https://opencode.ai/inference/v1/models` для OpenCode Models;
+ключ необязателен. GET без credentials/cookies, Accept JSON; `no-UA` —
+без заголовка User-Agent, `browser` — браузерный UA без redirect,
+`follow` — без UA с разрешённым redirect. Первоначальный запрос выше через
+стандартный urllib не удалял его стандартный User-Agent; причины 403 не
+установлены. Повторный срез:
+
+| UTC 17.12 | Вариант | Путь | HTTP | Location | Content-Type | байт |
+|---|---|---|---:|---|---|---:|
+| 02:48:56 | no-UA | `/inference/go/v1/models` | 200 | нет | application/json | 51585 |
+| 02:48:56 | no-UA | `/inference/v1/models` | 200 | нет | application/json | 167307 |
+| 02:48:57 | no-UA | `/zen/go/v1/models` | 200 | нет | application/json | 51585 |
+| 02:48:58 | no-UA | `/zen/v1/models` | 200 | нет | application/json | 167307 |
+| 02:48:59 | browser | `/inference/go/v1/models` | 200 | нет | application/json | 51585 |
+| 02:49:00 | browser | `/inference/v1/models` | 200 | нет | application/json | 167307 |
+| 02:49:00 | browser | `/zen/go/v1/models` | 200 | нет | application/json | 51585 |
+| 02:49:01 | browser | `/zen/v1/models` | 200 | нет | application/json | 167307 |
+| 02:49:02 | follow | `/inference/go/v1/models` | 200 | нет | application/json | 51585 |
+| 02:49:02 | follow | `/inference/v1/models` | 200 | нет | application/json | 167307 |
+| 02:49:03 | follow | `/zen/go/v1/models` | 200 | нет | application/json | 51585 |
+| 02:49:04 | follow | `/zen/v1/models` | 200 | нет | application/json | 167307 |
+
+В `follow` промежуточных redirect не было. Повторные раздельные GET дали
+разные SHA-256 между URL внутри обеих пар: одинаковый размер и агрегаты
+не доказывают идентичность байтов или постоянную эквивалентность.
+Никакие сырые тела не сохраняются в репозитории.
+
+| Параметр среза | Go | Zen |
+|---|---:|---:|
+| моделей / с `cost` | 37 / 37 | 130 / 130 |
+| моделей с `text.input.price` / `text.output.price` | 37 / 37 | 114 / 108 |
+| прямых `price`: JSON дробных / целых / строк | 50 / 25 / 0 | 123 / 136 / 0 |
+| моделей с `go.training`, `go.zdr`, `go.limited_regions`, `go.monthly_usage` | по 37 | объект `go` отсутствует |
+
+Цена существует для каждой непосредственно наблюдённой пары
+modality/direction ниже; отсутствие text input/output у части Zen моделей не
+доказывает отсутствие иной цены. Успешный список не доказывает полноту
+inventory, tiers, cache или privacy. `go` privacy — наличие поля, не оценка
+его значения и не доказательство privacy Zen.
+
+| Zen modality.direction | `unit` | число моделей |
+|---|---|---:|
+| audio.input | minute / отсутствует | 8 / 10 |
+| audio.output | отсутствует | 2 |
+| image.input | image / отсутствует | 4 / 1 |
+| image.output | image / отсутствует | 3 / 2 |
+| text.input | character / отсутствует | 4 / 110 |
+| text.output | отсутствует | 108 |
+| video.output | second / отсутствует | 4 / 3 |
+
+Для Go: text.input и output без `unit` по 37, audio.input без `unit` 1.
+Отсутствие `unit` не трактуется здесь как доказанная единица. Агрегаты
+получены локально с `json.loads(..., parse_float=str)`; отдельный повторный
+разбор с подклассами строк для `parse_float` и `parse_int` отличает JSON
+числа от настоящих строк и сохраняет запись числового литерала. Указанные
+счётчики относятся только к прямым `cost.<modality>.<direction>.price`,
+не к вложенным cache/tier/multiplier. По `normalize.ts` выше наблюдаемые
+4 character, 8 minute и 4 image input рискуют маркировкой `tokens`; image
+output и video output пропускаются. Качество сопоставления зависит от того,
+примет ли конвертер конкретное значение.
+
+### Изолированные localhost и mock-пробы 02:51–02:53 UTC
+
+Пустые временные профиль и cwd, отдельные HOME/USERPROFILE/APPDATA/
+LOCALAPPDATA/XDG/TEMP/TMP, минимальное окружение и конфигурация только во
+временной папке. Провайдер — исключительно `127.0.0.1`, OpenAI-compatible;
+без настоящих credentials. Python mock возвращал SSE для chat completions;
+все конфиги, логи и тестовые данные остались временными. CLI вызывается
+через указанный выше Desktop CLI. Уточнённые help-команды:
+`serve --hostname 127.0.0.1 --port <ephemeral> --print-logs --log-level debug`
+и `run --standalone --print-logs --log-level debug --model <mock/model>`.
+Порт выбирался через bind к нулю и освобождался перед стартом, поэтому есть
+небольшое окно гонки; фактическое соединение подтверждено.
+
+| Проба; относительно собственного launch | Наблюдаемые отметки, мс |
+|---|---|
+| отдельный serve | bootstrap БД во временном профиле: начало 603, окончание 626; аутентифицированный `GET /api/info` 200: 676 |
+| serve shutdown | CTRL_BREAK: 22 мс, код Windows `0xC000013A`; graceful cleanup не подтверждён |
+| standalone normal | `location services booted`: 622; POST mock: 1513 и 1522; mock закончил ответы: 1513 и 1522; CLI завершился exit 0: 2023 |
+| standalone slow (задержка mock 2000 мс) | location booted: 481; POST: 930 и 939; ответы: 2930 и 2939; CLI exit 0: 3364 |
+
+Время launch измерено монотонными часами; времена log marker относительно
+wall-clock launch и могут иметь погрешность часов/округления. Два POST могли
+быть разными внутренними запросами; их назначение не идентифицировано.
+При первой serve-пробе неавторизованный `/api/info` возвращал 401, затем
+отдельная чистая проба с временным случайным паролем и Basic auth получила
+200; пароль и тело ответа не публикуются. После CTRL_BREAK процесс завершился;
+mock остановлен. `location services booted` и bootstrap — не plugin setup.
+`setup`, hook, refresh commit, завершение работы Cleanup и порядок относительно
+dispatch не измерены; возможность задержки dispatch setup/async — **unknown**.
+Slow не заменяет offline. Реальные Desktop, интерактивный TUI, shared/remote,
+reload, отдельные title/compaction/generate и WS остаются uncovered.
 
 ## Структурный контракт SQLite: измерено
 
@@ -186,8 +283,8 @@ JSON-пути и типы, не искать 429 в тексте. Безопас
 
 * Phase ii: хранить единицу и modality отдельно от десятичной лексемы,
   provenance и независимые статусы полноты inventory/цен/privacy; unknown
-  вместо подмены токенами. Добавить fixtures реальных очищенных payload после
-  успешного доступа, в том числе JSON-числа/строки, нули и все размерности B10.
+  вместо подмены токенами. Добавить fixtures очищенных payload, в том числе
+  синтетические JSON-строки цен, нули и все наблюдавшиеся размерности B10.
 * Для collector/schema различать created/updated/completed, доказанное
   структурное событие и текстовый кандидат, uncertainty, source и scope;
   тестировать дедупликацию и отсутствие вывода приватного содержимого.
@@ -195,6 +292,7 @@ JSON-пути и типы, не искать 429 в тексте. Безопас
   предусмотреть uncovered, non-blocking refresh, коррекции `supersedes`,
   ограниченный cleanup и отдельное согласование прав writer.
 
-`dated-tariff-rules.md` не изменён: 403 и частичный структурный срез не
+`dated-tariff-rules.md` не изменён: повторный успешный срез и частичные
+структурные/lifecycle наблюдения не
 опровергают его явно датированные наблюдения или архитектурные допущения.
 §4.4 остаётся закрытым, plugin — `observe`; никаких правил активации не меняли.
