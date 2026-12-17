@@ -1,0 +1,19 @@
+{
+  "data": [
+    {
+      "id": "character-audio-image",
+      "cost": {
+        "text": {
+          "input": {"unit": "character", "price": 1, "cache": {"read": 0.1}, "overrides": [{"when": {"context": {"gt": 5}}, "price": 2}]},
+          "output": {"price": 3}
+        },
+        "audio": {"input": {"unit": "minute", "price": 4}},
+        "image": {"input": {"unit": "image", "price": 5}}
+      }
+    },
+    {
+      "id": "unknown-output-unit",
+      "cost": {"text": {"input": {"unit": "tokens", "price": 1}, "output": {"unit": "future-unit", "price": 2}}}
+    }
+  ]
+}

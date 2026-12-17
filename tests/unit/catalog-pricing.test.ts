@@ -38,6 +38,25 @@ function loadGoFixture(): CatalogSnapshot {
 }
 
 describe("Go catalog normalization (golden fixture)", () => {
+  test("does not relabel explicitly non-token or unknown units as token prices", () => {
+    const path = join(process.cwd(), "tests", "fixtures", "catalog-unsupported-units.json");
+    const payload: unknown = JSON.parse(readFileSync(path, "utf8"));
+    const snapshot = parseOpenAiCatalog({
+      payload, sourceKind: "zen", providerId: "opencode",
+      sourceUrl: "https://example.invalid/models", fetchedAtMs: FETCHED_AT,
+      contentHash: "fixture-hash", snapshotId: SNAPSHOT_ID,
+    });
+    assert.deepEqual(snapshot.models[0]?.rates.map((rate) => rate.kind), ["output"]);
+    assert.deepEqual(snapshot.models[1]?.rates.map((rate) => rate.kind), ["input"]);
+    const result = priceMessage({
+      counts: [tokenCount("input", "tokens", 10)],
+      timestampMs: FETCHED_AT, providerId: "opencode",
+      modelId: "character-audio-image", snapshots: [snapshot],
+      options: { reasoningUsesOutputRate: false },
+    });
+    assert.equal(result.status, "unknown");
+  });
+
   test("parses models, denominators, privacy and peak rules", () => {
     const snap = loadGoFixture();
     assert.equal(snap.models.length, 3);

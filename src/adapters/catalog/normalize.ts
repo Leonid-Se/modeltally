@@ -137,11 +137,18 @@ function pushRate(
   rates.push({ kind, unit: "tokens", usdMicrosPerMillionTokens: priceMicros, tierMinContextTokens });
 }
 
+// Until the current token-only storage and pricing contract supports other
+// dimensions, never reinterpret an explicitly different unit as tokens.
+// An omitted unit retains the existing catalog default.
+function supportsTokenUnit(cost: Record<string, unknown>): boolean {
+  return cost["unit"] === undefined || cost["unit"] === "tokens";
+}
+
 function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
   const rates: RateEntry[] = [];
   const input = isRecord(textCost["input"]) ? textCost["input"] : undefined;
   const output = isRecord(textCost["output"]) ? textCost["output"] : undefined;
-  if (input !== undefined) {
+  if (input !== undefined && supportsTokenUnit(input)) {
     pushRate(rates, "input", dollarsToScaledMicros(input["price"]), 0);
     const cache = isRecord(input["cache"]) ? input["cache"] : undefined;
     if (cache !== undefined) {
@@ -159,7 +166,7 @@ function ratesForTextCost(textCost: Record<string, unknown>): RateEntry[] {
       }
     }
   }
-  if (output !== undefined) {
+  if (output !== undefined && supportsTokenUnit(output)) {
     pushRate(rates, "output", dollarsToScaledMicros(output["price"]), 0);
     for (const tier of tiersOf(output)) {
       pushRate(rates, "output", dollarsToScaledMicros(tier.price), tier.minContext);
@@ -197,7 +204,7 @@ export function parseOpenAiCatalog(input: {
     if (cost !== undefined) {
       for (const [modality, kind] of Object.entries(MODALITY_KIND)) {
         const mod = cost[modality];
-        if (isRecord(mod) && isRecord(mod["input"])) {
+        if (isRecord(mod) && isRecord(mod["input"]) && supportsTokenUnit(mod["input"])) {
           pushRate(rates, kind, dollarsToScaledMicros(mod["input"]["price"]), 0);
         }
       }
