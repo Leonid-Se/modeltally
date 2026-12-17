@@ -393,8 +393,15 @@ describe("Go catalog normalization (golden fixture)", () => {
       }],
       dateMultipliers: [{ factorScaled: 1, fromMs: FETCHED_AT }],
     };
-    assert.equal(timeFactorScaledAt(tinyModel, FETCHED_AT), 0);
+    assert.equal(timeFactorScaledAt(tinyModel, FETCHED_AT), undefined);
     assert.equal(hasExplicitZeroFactorAt(tinyModel, FETCHED_AT), false);
+    assert.equal(timeFactorScaledAt({
+      ...tinyModel,
+      timeMultipliers: [
+        ...tinyModel.timeMultipliers,
+        { factorScaled: 100_000_000, utcDays: [4], utcWindows: [{ start: "00:00", end: "23:59" }] },
+      ],
+    }, FETCHED_AT), 1);
     const snapshot: CatalogSnapshot = {
       id: SNAPSHOT_ID,
       sourceKind: "zen",
@@ -403,6 +410,18 @@ describe("Go catalog normalization (golden fixture)", () => {
       contentHash: "h",
       models: [tinyModel],
     };
+    const paidSnapshot: CatalogSnapshot = {
+      ...snapshot,
+      models: [{ ...tinyModel, rates: [{
+        ...tinyModel.rates[0]!,
+        usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(1_000_000),
+      }] }],
+    };
+    assert.equal(priceMessage({
+      counts: [tokenCount("input", "tokens", 10)], timestampMs: FETCHED_AT,
+      providerId: "opencode", modelId: "tiny-product", snapshots: [paidSnapshot],
+      options: { reasoningUsesOutputRate: false },
+    }).status, "unknown");
     const eras = compareModelEras({
       snapshots: [snapshot],
       facts: [{

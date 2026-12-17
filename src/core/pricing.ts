@@ -196,9 +196,9 @@ export function hasExplicitZeroFactorAt(model: CatalogModel, atMs: number): bool
   );
 }
 
-/** Product of all time multipliers plus the latest applicable date rule (x10,000 each). */
-export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
-  let factor = 10_000;
+/** Product of applicable multipliers, rounded once at x10,000 precision.
+ * A positive product that cannot be represented is unknown, never zero. */
+export function timeFactorScaledAt(model: CatalogModel, atMs: number): number | undefined {
   // Date rules supersede, not accumulate: a later price change
   // replaces the earlier factor instead of multiplying onto it.
   let latestDateRule: { factorScaled: number; fromMs: number } | undefined;
@@ -207,13 +207,24 @@ export function timeFactorScaledAt(model: CatalogModel, atMs: number): number {
       latestDateRule = rule;
     }
   }
-  if (latestDateRule !== undefined) {
-    factor = Math.round((factor / 10_000) * latestDateRule.factorScaled);
-  }
+  const factors: number[] = [];
+  if (latestDateRule !== undefined) factors.push(latestDateRule.factorScaled);
   for (const rule of model.timeMultipliers) {
-    if (timeRuleAppliesAt(rule, atMs)) factor = Math.round((factor / 10_000) * rule.factorScaled);
+    if (timeRuleAppliesAt(rule, atMs)) factors.push(rule.factorScaled);
   }
-  return factor;
+  if (factors.length > 1024 || factors.some((factor) => !Number.isSafeInteger(factor) || factor < 0)) {
+    return undefined;
+  }
+  if (factors.includes(0)) return 0;
+  let numerator = 10_000n;
+  let denominator = 1n;
+  for (const factor of factors) {
+    numerator *= BigInt(factor);
+    denominator *= 10_000n;
+  }
+  const rounded = (numerator + denominator / 2n) / denominator;
+  if (rounded === 0n || rounded > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+  return Number(rounded);
 }
 
 function contextTokensOf(
@@ -345,6 +356,9 @@ export function priceMessage(input: {
     input.options.applyTimeMultipliers === false
       ? 10_000
       : timeFactorScaledAt(model, input.timestampMs);
+  if (factorScaled === undefined) {
+    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id };
+  }
   const lines: PricedLine[] = [];
   const unknownByKey = new Map<string, UnknownTokenLine>();
   let total = 0n;
