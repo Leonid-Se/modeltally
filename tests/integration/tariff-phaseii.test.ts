@@ -253,8 +253,13 @@ describe("phase ii payload blobs, observations and retention", () => {
         }), /different content/);
         assert.throws(() => opened.store.insertInterpretation(tx, {
           id: "int-1", observationId: "obs-1", interpreter: "norm-v1",
-          interpretedAtMs: FETCHED_AT, resultJson: '{"changed":true}',
+          interpretedAtMs: FETCHED_AT, resultJson: '{"notes":"changed"}',
         }), /different content/);
+        // Arbitrary nested/unknown JSON never enters the structural columns.
+        assert.throws(() => opened.store.insertInterpretation(tx, {
+          id: "int-3", observationId: "obs-1", interpreter: "norm-v1",
+          interpretedAtMs: FETCHED_AT, resultJson: '{"secret":{"workspace":"/home/x"}}',
+        }), /not allowed/);
         assert.throws(() => opened.store.insertInterpretation(tx, {
           id: "int-2", observationId: "obs-missing", interpreter: "norm-v1",
           interpretedAtMs: FETCHED_AT,

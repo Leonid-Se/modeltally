@@ -306,6 +306,65 @@ CREATE TABLE IF NOT EXISTS launch (
  * (applied to copies only; product opens never migrate in place). */
 export const SIDECAR_SCHEMA_DDL = SCHEMA;
 
+/** Structural allowlist for observation provenance (no personal data). */
+const OBSERVATION_PROVENANCE_KEYS = new Set([
+  "method", "httpDate", "etag", "lastModified", "redirects", "bytes",
+  "clockQuality", "completenessSource", "sourceVersion", "requestDurationMs",
+]);
+
+/** Structural allowlist for interpretation results. */
+const INTERPRETATION_RESULT_KEYS = new Set([
+  "inventory", "prices", "attributes", "modelCount", "dimensions",
+  "units", "parserVersion", "descriptor", "notes", "unknownReasons",
+]);
+
+const STRUCTURAL_JSON_MAX_BYTES = 8 * 1024;
+
+/**
+ * Parses a structural JSON object, enforces the key allowlist and
+ * keeps values to primitives or flat arrays of primitives (bounded).
+ * Arbitrary nested JSON, private payloads and oversized text are
+ * rejected, never stored or exported.
+ */
+function parseStructuralJson(
+  text: string,
+  allowed: ReadonlySet<string>,
+  label: string,
+): Record<string, unknown> {
+  if (text.length > STRUCTURAL_JSON_MAX_BYTES) {
+    throw new Error(`${label}: exceeds ${STRUCTURAL_JSON_MAX_BYTES} bytes`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`${label}: not valid JSON`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label}: must be a JSON object`);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!allowed.has(key)) throw new Error(`${label}: key ${JSON.stringify(key)} is not allowed`);
+    const primitive =
+      value === null ||
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean";
+    const flatArray =
+      Array.isArray(value) &&
+      value.length <= 64 &&
+      value.every(
+        (v) => typeof v === "string" || typeof v === "number" || typeof v === "boolean",
+      );
+    if (!primitive && !flatArray) {
+      throw new Error(`${label}: value of ${JSON.stringify(key)} must be primitive or a flat array`);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
 function canonicalJsonText(text: string): string | undefined {
   try {
     const sortDeep = (x: unknown): unknown => {
@@ -1634,6 +1693,13 @@ export class SqliteSidecar implements SidecarStorePort {
       }
     }
     const url = sanitizeRecordedUrl(input.sourceUrl);
+    const provenanceJson = JSON.stringify(
+      parseStructuralJson(
+        input.provenanceJson ?? "{}",
+        OBSERVATION_PROVENANCE_KEYS,
+        "observation.provenance_json",
+      ),
+    );
     const existing = this.one(tx, "SELECT * FROM observation WHERE id = ?", [input.id]);
     // A 304 only revalidates the SAME source/URL/scope that previously
     // stored this blob: a bare hash match across scopes is not evidence.
@@ -1673,7 +1739,7 @@ export class SqliteSidecar implements SidecarStorePort {
         content_hash: contentHash,
         status,
         completeness: input.completeness ?? "unknown",
-        provenance_json: input.provenanceJson ?? "{}",
+        provenance_json: provenanceJson,
       });
       if (!same) throw new Error(`sidecar: observation ${input.id} already exists with different content`);
       return { inserted: false, bound: existing["payload_blob_id"] != null };
@@ -1688,7 +1754,7 @@ export class SqliteSidecar implements SidecarStorePort {
         input.observedAtMs, input.acceptedAtMs,
         input.requestStartedAtMs ?? null, input.requestEndedAtMs ?? null,
         input.httpStatus ?? null, blobId, contentHash,
-        status, input.completeness ?? "unknown", input.provenanceJson ?? "{}",
+        status, input.completeness ?? "unknown", provenanceJson,
       ],
     );
     return { inserted: true, bound };
@@ -1697,6 +1763,13 @@ export class SqliteSidecar implements SidecarStorePort {
   insertInterpretation(tx: StorageTransaction, input: InterpretationInput): boolean {
     const obs = this.one(tx, "SELECT id FROM observation WHERE id = ?", [input.observationId]);
     if (obs === undefined) throw new Error(`sidecar: observation ${input.observationId} not found`);
+    const resultJson = JSON.stringify(
+      parseStructuralJson(
+        input.resultJson ?? "{}",
+        INTERPRETATION_RESULT_KEYS,
+        "interpretation.result_json",
+      ),
+    );
     const existing = this.one(tx, "SELECT * FROM interpretation WHERE id = ?", [input.id]);
     if (existing !== undefined) {
       const same = this.rowMatches(existing, {
@@ -1706,7 +1779,7 @@ export class SqliteSidecar implements SidecarStorePort {
         inventory_status: input.inventoryStatus ?? "unknown",
         prices_status: input.pricesStatus ?? "unknown",
         attributes_status: input.attributesStatus ?? "unknown",
-        result_json: input.resultJson ?? "{}",
+        result_json: resultJson,
       });
       if (!same) throw new Error(`sidecar: interpretation ${input.id} already exists with different content`);
       return false;
@@ -1718,7 +1791,7 @@ export class SqliteSidecar implements SidecarStorePort {
       [
         input.id, input.observationId, input.interpreter, input.interpretedAtMs,
         input.inventoryStatus ?? "unknown", input.pricesStatus ?? "unknown",
-        input.attributesStatus ?? "unknown", input.resultJson ?? "{}",
+        input.attributesStatus ?? "unknown", resultJson,
       ],
     );
     return true;
@@ -2463,12 +2536,27 @@ export class SqliteSidecar implements SidecarStorePort {
         return { ...rest, data_available: false };
       });
     }
+    const filteredStructural = (text: unknown, allowed: ReadonlySet<string>): string => {
+      try {
+        return JSON.stringify(parseStructuralJson(String(text ?? "{}"), allowed, "export"));
+      } catch {
+        // Arbitrary/legacy JSON never leaves: only the empty structure.
+        return "{}";
+      }
+    };
     if (Array.isArray(out["observation"])) {
       out["observation"] = (out["observation"] as Array<Record<string, unknown>>).map((row) => ({
         ...row,
         ...(typeof row["source_url"] === "string"
           ? { source_url: sanitizeRecordedUrl(row["source_url"]) }
           : {}),
+        provenance_json: filteredStructural(row["provenance_json"], OBSERVATION_PROVENANCE_KEYS),
+      }));
+    }
+    if (Array.isArray(out["interpretation"])) {
+      out["interpretation"] = (out["interpretation"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        result_json: filteredStructural(row["result_json"], INTERPRETATION_RESULT_KEYS),
       }));
     }
     // Rows stored before URL sanitization may carry query secrets:
@@ -3036,6 +3124,11 @@ export class SqliteSidecar implements SidecarStorePort {
     {
       let inserted = 0;
       for (const row of asRows("observation")) {
+        parseStructuralJson(
+          String(row["provenance_json"] ?? "{}"),
+          OBSERVATION_PROVENANCE_KEYS,
+          "import observation.provenance_json",
+        );
         const incomingBlobId =
           row["payload_blob_id"] === null || row["payload_blob_id"] === undefined ||
           row["payload_blob_id"] === ""
@@ -3083,7 +3176,14 @@ export class SqliteSidecar implements SidecarStorePort {
       }
       counts["observation"] = inserted;
     }
-    insertAll("interpretation", asRows("interpretation"));
+    insertAll("interpretation", asRows("interpretation"), (row) => {
+      parseStructuralJson(
+        String(row["result_json"] ?? "{}"),
+        INTERPRETATION_RESULT_KEYS,
+        "import interpretation.result_json",
+      );
+      return row;
+    });
     insertAll("rule_assertion", asRows("rule_assertion"));
     insertAll("boundary_evidence", asRows("boundary_evidence"));
     insertAll("launch", asRows("launch"));
@@ -3345,6 +3445,71 @@ function validateSidecarShape(db: DatabaseSync): void {
   if (missing.length > 0) {
     throw new Error(
       `sidecar: incompatible shape (missing ${missing.join(", ")}); export data first, then rebuild or convert the sidecar`,
+    );
+  }
+  // Column names alone don't prove compatibility: identity keys,
+  // nullability and the critical UNIQUE/FK constraints are checked too.
+  const problems: string[] = [];
+  const tableInfo = (t: string): Array<{ name: string; notnull: number; pk: number }> =>
+    db.prepare(`PRAGMA table_info(${JSON.stringify(t)})`).all() as Array<{
+      name: string;
+      notnull: number;
+      pk: number;
+    }>;
+  for (const [table, expected] of [
+    ["msg_cost", 6],
+    ["pricing_attempt", 6],
+  ] as const) {
+    const actual = tableInfo(table).filter((r) => Number(r.pk) > 0).length;
+    if (actual !== expected) problems.push(`${table} PK columns ${actual} != ${expected}`);
+  }
+  for (const [table, column] of [
+    ["payload_blob", "content_hash"],
+    ["observation", "observed_at"],
+    ["observation", "status"],
+    ["msg_cost", "fact_id"],
+    ["pricing_attempt", "attempt_id"],
+    ["rule_assertion", "recorded_at"],
+    ["launch", "run_id"],
+  ] as const) {
+    const row = tableInfo(table).find((r) => r.name === column);
+    if (row !== undefined && Number(row.notnull) !== 1 && Number(row.pk) === 0) {
+      problems.push(`${table}.${column} is nullable`);
+    }
+  }
+  const hasUniqueIndex = (table: string, columns: readonly string[]): boolean => {
+    const indexes = db.prepare(`PRAGMA index_list(${JSON.stringify(table)})`).all() as Array<{
+      name: string;
+      unique: number;
+    }>;
+    for (const ix of indexes) {
+      if (Number(ix.unique) !== 1) continue;
+      const names = (
+        db.prepare(`PRAGMA index_info(${JSON.stringify(ix.name)})`).all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      if (names.length === columns.length && columns.every((c) => names.includes(c))) return true;
+    }
+    return false;
+  };
+  if (!hasUniqueIndex("price_snapshot", ["source_kind", "content_hash"])) {
+    problems.push("price_snapshot lacks UNIQUE(source_kind, content_hash)");
+  }
+  const foreignKeyTargets = (table: string): string[] =>
+    (db.prepare(`PRAGMA foreign_key_list(${JSON.stringify(table)})`).all() as Array<{ table: string }>)
+      .map((r) => r.table);
+  for (const [table, target] of [
+    ["token_count", "revision_norm"],
+    ["interpretation", "observation"],
+    ["observation", "payload_blob"],
+    ["msg_cost", "src_message_revision"],
+  ] as const) {
+    if (!foreignKeyTargets(table).includes(target)) {
+      problems.push(`${table} lacks FK to ${target}`);
+    }
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `sidecar: incompatible constraints (${problems.join("; ")}); export data first, then rebuild or convert the sidecar`,
     );
   }
 }
