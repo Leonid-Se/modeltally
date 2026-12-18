@@ -65,7 +65,37 @@ function hhmm(v: unknown): string | undefined {
   return typeof v === "string" && /^\d{2}:\d{2}$/.test(v) ? v : undefined;
 }
 
-function parseDateMultipliers(cost: Record<string, unknown>): DateMultiplierRule[] {
+/**
+ * True when a `when` tree holds a condition this normalizer cannot
+ * represent exactly (negation, batch/other keys, partial hour bounds).
+ * Such a multiplier must fail closed: applying the time window while
+ * ignoring the rest would invert or over-apply the price.
+ */
+function hasUnsupportedTimeCondition(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasUnsupportedTimeCondition);
+  if (!isRecord(node)) return false;
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "date") continue; // date rules are parsed separately
+    if (key === "utc_days") continue;
+    if (key === "utc_hours") {
+      if (!isRecord(value)) return true;
+      if (Object.keys(value).some((k) => k !== "gte" && k !== "lt")) return true;
+      // Partial bounds are fine when the counterpart is a sibling in
+      // the same group; the parser checks pairing after collecting.
+      continue;
+    }
+    if (key === "any" || key === "all") {
+      if (hasUnsupportedTimeCondition(value)) return true;
+      continue;
+    }
+    return true; // not, batch, context, ...
+  }
+  return false;
+}
+
+function parseDateMultipliers(
+  cost: Record<string, unknown>,
+): DateMultiplierRule[] | undefined {
   const raw = cost["multipliers"];
   if (!Array.isArray(raw)) return [];
   const rules: DateMultiplierRule[] = [];
@@ -75,21 +105,29 @@ function parseDateMultipliers(cost: Record<string, unknown>): DateMultiplierRule
     if (typeof factor !== "number" || !Number.isFinite(factor) || factor < 0) continue;
     const when = entry["when"];
     if (!isRecord(when) || !isRecord(when["date"])) continue;
-    const gte = when["date"]["gte"];
-    if (typeof gte !== "string") continue;
+    const date = when["date"];
+    const gte = date["gte"];
+    // A multiplier is a list-price adjustment, not a tariff boundary:
+    // a date-only claim starts at UTC midnight here. Boundary precision
+    // (date known, time unknown) is handled by the tariff boundary path.
+    if (typeof gte !== "string" || Object.keys(date).some((k) => k !== "gte")) {
+      return undefined;
+    }
     const fromMs = Date.parse(gte);
-    if (!Number.isFinite(fromMs)) continue;
+    if (!Number.isFinite(fromMs)) return undefined;
     const factorScaled = Math.round(factor * 10_000);
     // An explicit 0 is a published free rule and must survive. A
     // positive factor below half a scaled unit rounds to 0 and must
     // not become a free rule either.
-    if (factor > 0 && factorScaled <= 0) continue;
+    if (factor > 0 && factorScaled <= 0) return undefined;
     rules.push({ factorScaled, fromMs });
   }
   return rules;
 }
 
-function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule[] {
+function parseTimeMultipliers(
+  cost: Record<string, unknown>,
+): TimeMultiplierRule[] | undefined {
   const raw = cost["multipliers"];
   if (!Array.isArray(raw)) return [];
   const rules: TimeMultiplierRule[] = [];
@@ -100,6 +138,7 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
     if (typeof factor !== "number" || !Number.isFinite(factor) || factor < 0) continue;
     const when = entry["when"];
     if (!isRecord(when)) continue;
+    if (hasUnsupportedTimeCondition(when)) return undefined;
     const daysRaw = isRecord(when["utc_days"]) ? when["utc_days"]["in"] : undefined;
     if (!Array.isArray(daysRaw)) continue; // batch/other conditions: not applicable to local messages
     const utcDays = daysRaw
@@ -108,20 +147,28 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
       .filter((d): d is number => d !== undefined);
     if (utcDays.length === 0) continue;
     const windows: Array<{ start: string; end: string }> = [];
+    let unpairedHours = false;
     // Bounds arrive as sibling objects ({utc_hours:{gte}} and
     // {utc_hours:{lt}}) inside an all[] group: pair them per array.
     const collect = (node: unknown): void => {
       if (Array.isArray(node)) {
         let start: string | undefined;
         let end: string | undefined;
+        let sawHours = false;
         for (const el of node) {
           if (isRecord(el) && isRecord(el["utc_hours"])) {
+            sawHours = true;
             start ??= hhmm(el["utc_hours"]["gte"]);
             end ??= hhmm(el["utc_hours"]["lt"]);
           }
         }
+        if (sawHours && (start === undefined || end === undefined)) unpairedHours = true;
         if (start !== undefined && end !== undefined) windows.push({ start, end });
-        node.forEach(collect);
+        // Elements consumed for hour pairing are not revisited alone
+        // (that would look like an unpaired bound).
+        for (const el of node) {
+          if (!(isRecord(el) && isRecord(el["utc_hours"]))) collect(el);
+        }
         return;
       }
       if (!isRecord(node)) return;
@@ -129,12 +176,13 @@ function parseTimeMultipliers(cost: Record<string, unknown>): TimeMultiplierRule
       if (isRecord(hours)) {
         const start = hhmm(hours["gte"]);
         const end = hhmm(hours["lt"]);
-        if (start !== undefined && end !== undefined) windows.push({ start, end });
+        if (start === undefined || end === undefined) unpairedHours = true;
+        else windows.push({ start, end });
       }
       for (const v of Object.values(node)) collect(v);
     };
     collect(when["any"] ?? when["all"] ?? when);
-    if (windows.length === 0) continue;
+    if (unpairedHours || windows.length === 0) return undefined;
     const factorScaled = Math.round(factor * 10_000);
     if (factor > 0 && factorScaled <= 0) continue;
     rules.push({ factorScaled, utcDays, utcWindows: windows });
@@ -323,6 +371,12 @@ export function parseOpenAiCatalog(input: {
     }
     const canonicalRaw = entry["canonical_id"];
     const canonicalId = typeof canonicalRaw === "string" ? canonicalRaw : undefined;
+    // A multiplier condition we cannot represent exactly makes every
+    // price of this model unknown: silently applying part of it (or
+    // dropping it) would charge a wrong known price.
+    const timeRules = cost !== undefined ? parseTimeMultipliers(cost) : [];
+    const dateRules = cost !== undefined ? parseDateMultipliers(cost) : [];
+    if (timeRules === undefined || dateRules === undefined) rates.length = 0;
     models.push({
       providerId: input.providerId,
       modelId,
@@ -330,9 +384,9 @@ export function parseOpenAiCatalog(input: {
       aliases: canonicalId !== undefined && canonicalId !== modelId ? [modelId] : [],
       rates,
       ...(goMonthlyUsageUsdMicros !== undefined ? { goMonthlyUsageUsdMicros } : {}),
-      timeMultipliers: cost !== undefined ? parseTimeMultipliers(cost) : [],
-      ...(cost !== undefined && parseDateMultipliers(cost).length > 0
-        ? { dateMultipliers: parseDateMultipliers(cost) }
+      timeMultipliers: timeRules ?? [],
+      ...(dateRules !== undefined && dateRules.length > 0
+        ? { dateMultipliers: dateRules }
         : {}),
       ...(go !== undefined
         ? {

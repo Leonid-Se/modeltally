@@ -54,7 +54,23 @@ module.exports = plugin.defineWindow((ctx) => {
           try { await server.RpcAsync("modeltally-observer", method, payload); } catch { /* fail open */ }
         });
       };
-      send("launch", { runId, launchId, anchor: "window", atMs: Date.now() });
+      // A launch can lose the lease to a previous plugin instance for
+      // up to its TTL: retry a few times instead of losing the launch.
+      const launchWithRetry = (attempt) => {
+        if (disposed) return;
+        queue = queue.then(async () => {
+          try {
+            const res = await server.RpcAsync("modeltally-observer", "launch", {
+              runId, launchId, anchor: "window", atMs: Date.now(),
+            });
+            const ok = res && res.json ? res.json.ok !== false : true;
+            if (!ok && attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
+          } catch {
+            if (attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
+          }
+        });
+      };
+      launchWithRetry(0);
       const heartbeat = () => {
         if (disposed) return;
         task.delay(60, () => {

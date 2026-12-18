@@ -41,6 +41,8 @@ export interface ObserverLaunch {
   readonly runId: string;
   /** Launch authority: only a client-part setup or explicit launcher. */
   readonly source: "client" | "server";
+  /** Where launch time came from; server setup is never a client launch. */
+  readonly anchor: "window" | "launcher" | "server";
   readonly atMs: number;
 }
 
@@ -201,6 +203,13 @@ function validateOperation(op: ObserverOperation): void {
       assertTime(op.launch.atMs, "launch time");
       if (op.launch.source !== "client" && op.launch.source !== "server") {
         throw new Error("observer: invalid launch source");
+      }
+      if (op.launch.anchor !== "window" && op.launch.anchor !== "launcher" && op.launch.anchor !== "server") {
+        throw new Error("observer: invalid launch anchor");
+      }
+      // Server setup never declares a client launch.
+      if (op.launch.source === "server" && op.launch.anchor !== "server") {
+        throw new Error("observer: server launch must use the server anchor");
       }
       return;
     case "heartbeat":

@@ -87,7 +87,7 @@ function launchOp(attemptId: string): ObserverOperation {
   return {
     type: "launch",
     attemptId,
-    launch: { launchId: "launch-1", runId: "run-1", source: "client", atMs: NOW },
+    launch: { launchId: "launch-1", runId: "run-1", source: "client", anchor: "window", atMs: NOW },
   };
 }
 
