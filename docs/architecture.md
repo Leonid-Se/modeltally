@@ -318,11 +318,15 @@ for `peak_multiplier` (separate decision, with partial pricing).
   Policies (https://opencode.ai/docs/policies/), Enterprise
   free-model blocking (https://opencode.ai/docs/enterprise/), and
   config locations/precedence (https://opencode.ai/docs/config/).
-  Today recommend inputs do not carry that host-allowed set.
-  Both CLI and plugin classify recommendations as `UNK` with reason
-  `host_allowed_unavailable` rather than guessing; host eligibility is
-  not verified. The owner's explicit UNK policy still applies, and
-  applying any recommendation is manual.
+  Recommend inputs carry that host-allowed set only when the caller has
+  it (owner decision 18.12.2026): the plugin reads the host's own model
+  catalog (`ctx.model.list`); the CLI accepts an explicit
+  `--host-models provider/model,...` list. Models the host does not list
+  are moved to `deniedGroups` with `hostRestriction:
+  "not_in_host_catalog"`. Without such an input no `hostAllowed` claim
+  is emitted and host eligibility stays unreported; it is never inferred
+  from a price catalog or alias. The owner's explicit UNK policy still
+  applies, and applying any recommendation is manual.
   Evidence checked in the installed 2.6.1 SDK: `ctx.model.list` is
   `ModelApi.list` (`@opencode/plugin/dist/promise/model.d.ts`), backed by
   `GET /api/model` (`@opencode/protocol/dist/groups/model.js`). The

@@ -576,7 +576,7 @@ Commands:
   journal record --provider P --model M [--variant V] [--task-class C] [--reaction R] [--reason X] [--message-id ID] [--session-id ID]
   journal list [--limit N]
   outcome mark --provider P --model M --verdict success|failure [--variant V] [--task-class C] [--reason X]
-  recommend [--task-class C] [--manual-only]
+  recommend [--task-class C] [--manual-only] [--host-models provider/model,...]
   signals compute [--dry-run]  (automatic outcome signals; dry-run previews without writing)
   export --out F | import --file F
   backup --out F.db
@@ -1519,11 +1519,24 @@ async function main(): Promise<void> {
       }));
       const outcomesTruncated = outcomes.length > 100_000;
       const taskFilter = flag(args, "task-class");
+      const hostModelsRaw = flag(args, "host-models");
+      const hostAllowedModels = hostModelsRaw === undefined
+        ? undefined
+        : hostModelsRaw.split(",").map((pair) => {
+            const slash = pair.indexOf("/");
+            const providerId = slash > 0 ? pair.slice(0, slash).trim() : "";
+            const modelId = slash > 0 ? pair.slice(slash + 1).trim() : "";
+            if (providerId === "" || modelId === "") {
+              fail("recommend: --host-models entries must be provider/model");
+            }
+            return { providerId, modelId };
+          });
       const { groups, deniedGroups, untaggedFailures } = computeHostRecommendations(outcomes, Date.now(), {
         snapshots,
         ...(config.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
         ...(taskFilter !== undefined ? { taskClass: taskFilter } : {}),
         ...(hasFlag(args, "manual-only") ? { manualOnly: true } : {}),
+        ...(hostAllowedModels !== undefined ? { hostAllowedModels } : {}),
       });
       const signalsComputedAt = opened.database.transaction((tx) =>
         opened.store.getMetaValue(tx, SIGNAL_COMPUTED_META_KEY),

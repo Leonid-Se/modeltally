@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import {
   classifyPrivacy,
   computeEligibleRecommendations,
+  computeHostRecommendations,
   privacyAttributesConsensus,
   privacyAttributesFor,
   resolvePrivacyPolicy,
@@ -391,6 +392,31 @@ describe("computeEligibleRecommendations", () => {
     });
     assert.equal(r.groups[0]?.status, "advise");
     assert.equal(r.groups[0]?.privacy?.source, "explicit");
+  });
+
+  test("host catalog marks allowed models and denies the rest", () => {
+    const snaps = [snapshot({
+      id: "snap-host",
+      models: [
+        { providerId: "opencode-go", modelId: "m-zdrplus", aliases: [], rates: [], timeMultipliers: [], privacy: { training: false, zdr: true } },
+        { providerId: "opencode-go", modelId: "m-other", aliases: [], rates: [], timeMultipliers: [], privacy: { training: false, zdr: true } },
+      ],
+    })];
+    const outcomes = [...twoSuccesses("m-zdrplus"), ...twoSuccesses("m-other")];
+    const r = computeEligibleRecommendations(outcomes, NOW, {
+      snapshots: snaps,
+      hostAllowedModels: [{ providerId: "opencode-go", modelId: "m-zdrplus" }],
+    });
+    assert.equal(r.groups.find((g) => g.modelId === "m-zdrplus")?.hostAllowed, true);
+    const denied = r.deniedGroups.find((g) => g.modelId === "m-other");
+    assert.equal(denied?.hostAllowed, false);
+    assert.equal(denied?.hostRestriction, "not_in_host_catalog");
+  });
+
+  test("without a host catalog no hostAllowed claim is emitted", () => {
+    const r = computeHostRecommendations(twoSuccesses("m-zdrplus"), NOW, { snapshots: snapsZdrPlus });
+    assert.equal(r.groups[0]?.hostAllowed, undefined);
+    assert.equal(r.groups[0]?.privacy?.group, "ZDR+");
   });
 
   test("untagged aggregate stays diagnostic under eligibility", () => {

@@ -76,7 +76,7 @@ interface FixtureState {
 async function setupFixture(
   options: unknown,
   appVersion = "2.6.1",
-  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean; readonly rpcNull?: boolean },
+  preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean; readonly rpcNull?: boolean; readonly hostModels?: readonly { readonly providerId: string; readonly modelId: string }[] },
 ): Promise<FixtureState> {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
   const stateDir = preset?.stateDir ?? join(dir, "state");
@@ -186,6 +186,20 @@ async function setupFixture(
         },
       },
     },
+    ...(preset?.hostModels !== undefined
+      ? {
+          model: {
+            list: async () => ({
+              location: { directory: dir },
+              data: preset.hostModels!.map((m) => ({
+                providerID: m.providerId,
+                modelID: m.modelId,
+                enabled: true,
+              })),
+            }),
+          },
+        }
+      : {}),
     tool: {
       transform: async (cb: (editor: { add: (def: FakeToolDef) => void }) => void) => {
         cb({
@@ -1262,6 +1276,68 @@ describe("plugin gate wiring (fake ctx)", () => {
         assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "TRN");
       } finally {
         shadowFx.cleanup();
+      }
+    } finally {
+      rmSync(sidecarDir, { recursive: true, force: true });
+    }
+  });
+
+  test("status recommend uses the host catalog and denies models it does not list", async () => {
+    const sidecarDir = mkdtempSync(join(tmpdir(), "modeltally-plugin-host-"));
+    const sidecarPath = join(sidecarDir, "sidecar.db");
+    const opened = createSidecar(sidecarPath);
+    opened.database.transaction((tx) => {
+      opened.store.saveSnapshot(tx, {
+        id: createUlid(Date.now(), randomBytes(10)),
+        sourceKind: "go",
+        sourceUrl: "test://host-catalog",
+        fetchedAtMs: Date.now(),
+        contentHash: `host-catalog-${randomBytes(4).toString("hex")}`,
+        models: ["allowed", "blocked"].map((modelId) => ({
+          providerId: "opencode-go",
+          modelId,
+          aliases: [],
+          rates: [],
+          timeMultipliers: [],
+          privacy: { training: false, zdr: true },
+        })),
+      });
+      for (const modelId of ["allowed", "blocked"]) {
+        for (let i = 0; i < 2; i++) {
+          opened.store.recordOutcome(tx, {
+            id: createUlid(Date.now(), randomBytes(10)),
+            recordedAtMs: Date.now(),
+            providerId: "opencode-go",
+            modelId,
+            verdict: "success",
+            source: "manual",
+            signal: "manual_mark",
+            taskClass: "coding",
+          });
+        }
+      }
+    });
+    opened.database.close();
+    try {
+      const fx = await setupFixture({ mode: "observe" }, "2.6.1", {
+        dbPath: sidecarPath,
+        hostModels: [{ providerId: "opencode-go", modelId: "allowed" }],
+      });
+      try {
+        const out = await fx.tools.get("modeltally_status")?.execute({}, {});
+        const parsed = JSON.parse(out?.content ?? "{}") as {
+          recommend: {
+            groups: Array<{ modelId?: string; hostAllowed?: boolean }>;
+            deniedGroups: Array<{ modelId?: string; hostAllowed?: boolean; hostRestriction?: string }>;
+          };
+        };
+        assert.deepEqual(parsed.recommend.groups.map((g) => [g.modelId, g.hostAllowed]), [["allowed", true]]);
+        assert.deepEqual(
+          parsed.recommend.deniedGroups.map((g) => [g.modelId, g.hostAllowed, g.hostRestriction]),
+          [["blocked", false, "not_in_host_catalog"]],
+        );
+      } finally {
+        fx.cleanup();
       }
     } finally {
       rmSync(sidecarDir, { recursive: true, force: true });

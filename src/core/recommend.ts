@@ -26,6 +26,11 @@ export interface RecommendGroup {
   readonly privacy?: PrivacyInfo;
   /** Untagged evidence for this provider/model/variant, across task classes. */
   readonly untaggedFailures?: UntaggedFailureAggregate;
+  /**
+   * Whether the host's own model catalog lists this model. Absent when
+   * no host catalog was supplied; never guessed from a price catalog.
+   */
+  readonly hostAllowed?: boolean;
 }
 
 export interface UntaggedFailureAggregate {

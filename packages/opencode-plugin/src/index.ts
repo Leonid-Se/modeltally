@@ -689,13 +689,25 @@ export default Plugin.define({
       }
     }
 
-    function readRecommend(): Record<string, unknown> {
+    async function readRecommend(): Promise<Record<string, unknown>> {
       try {
         if (!existsSync(sidecarPath)) return { sidecarUnavailable: true };
           const { outcomes, snapshots } = readRecommendationInputs(sidecarPath);
+          // The host's own catalog is the authority on what it allows;
+          // when it cannot be read, eligibility stays explicitly unknown.
+          let hostAllowedModels: { providerId: string; modelId: string }[] | undefined;
+          try {
+            const listed = await ctx.model.list({ location: { directory: ctx.location.directory } });
+            hostAllowedModels = listed.data
+              .filter((m) => m.enabled !== false)
+              .map((m) => ({ providerId: m.providerID, modelId: m.modelID }));
+          } catch {
+            hostAllowedModels = undefined;
+          }
           const r = computeHostRecommendations(outcomes, Date.now(), {
             snapshots,
             ...(config?.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
+            ...(hostAllowedModels !== undefined ? { hostAllowedModels } : {}),
           });
           const serialize = (g: RecommendGroup | DeniedRecommendGroup) => ({
             ...g,
@@ -736,7 +748,7 @@ export default Plugin.define({
             }
           : {}),
         journalSummary: summarizeGateEvaluations(records),
-        recommend: readRecommend(),
+        recommend: await readRecommend(),
       };
       if (inertReason !== undefined || registrationError !== undefined || disposed || config === undefined || config.mode === "off") {
         const reason = inertReason ?? (registrationError !== undefined ? "registration_failed" : "mode_off");

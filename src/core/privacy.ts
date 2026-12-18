@@ -90,6 +90,8 @@ export interface PrivacyInfo {
 
 export type DeniedRecommendGroup = Omit<RecommendGroup, "status"> & {
   readonly status: "denied";
+  /** Set when the host's own catalog does not list the model. */
+  readonly hostRestriction?: "not_in_host_catalog";
 };
 
 export interface EligibleRecommendResult extends RecommendResult {
@@ -358,6 +360,11 @@ export function computeEligibleRecommendations(
     readonly privacyLayers?: readonly PrivacyPolicyConfig[];
     readonly taskClass?: string;
     readonly manualOnly?: boolean;
+    /** The host's own model catalog: models it currently allows. */
+    readonly hostAllowedModels?: readonly {
+      readonly providerId: string;
+      readonly modelId: string;
+    }[];
     readonly hostAllowedUnavailable?: boolean;
   },
 ): EligibleRecommendResult {
@@ -378,13 +385,20 @@ export function computeEligibleRecommendations(
     }
   }
   const policy = resolvePrivacyPolicy(opts.privacyLayers ?? [], [...classifications.values()]);
+  const hostCatalog = opts.hostAllowedModels !== undefined
+    ? new Set(opts.hostAllowedModels.map((m) => modelKeyOf(m.providerId, m.modelId)))
+    : undefined;
   const groups: RecommendGroup[] = [];
   const deniedGroups: DeniedRecommendGroup[] = [];
   for (const g of ranked.groups) {
     const classification = classifications.get(modelKeyOf(g.providerId, g.modelId))!;
     const { level, source } = policy.levelFor(classification.group, classification.label);
+    const hostAllowed = hostCatalog === undefined
+      ? undefined
+      : hostCatalog.has(modelKeyOf(g.providerId, g.modelId));
     const base: Omit<RecommendGroup, "status"> = {
       ...g,
+      ...(hostAllowed !== undefined ? { hostAllowed } : {}),
       privacy: {
         group: classification.group,
         label: classification.label,
@@ -402,6 +416,17 @@ export function computeEligibleRecommendations(
         ...(classification.snapshot !== undefined ? { snapshot: classification.snapshot } : {}),
       },
     };
+    if (hostAllowed === false) {
+      // The host will not run this model: never recommend it, even
+      // when its privacy class and ranking would allow it.
+      deniedGroups.push({
+        ...base,
+        status: "denied",
+        hostRestriction: "not_in_host_catalog",
+        privacy: { ...base.privacy!, rankingStatus: g.status },
+      });
+      continue;
+    }
     if (level === "deny") {
       deniedGroups.push({
         ...base,
@@ -440,9 +465,10 @@ export function computeEligibleRecommendations(
 /**
  * Both entry points (CLI and plugin) use this one function, so the
  * privacy answer is derived only from catalog data through the
- * provider consensus algorithm. Host eligibility is never inferred
- * from an alias or a catalog; when the catalog has no answer the
- * classification is an explicit unknown.
+ * provider consensus algorithm. Host eligibility is a separate claim:
+ * it is set only from the host's own model catalog when the caller
+ * passes one (`hostAllowedModels`), never inferred from an alias or a
+ * price catalog. Callers without a host leave it unreported/unknown.
  */
 export function computeHostRecommendations(
   outcomes: readonly StoredOutcome[],
@@ -452,7 +478,15 @@ export function computeHostRecommendations(
     readonly privacyLayers?: readonly PrivacyPolicyConfig[];
     readonly taskClass?: string;
     readonly manualOnly?: boolean;
+    /** The host's own model catalog, when the caller has a host. */
+    readonly hostAllowedModels?: readonly {
+      readonly providerId: string;
+      readonly modelId: string;
+    }[];
   },
 ): EligibleRecommendResult {
+  // Host eligibility is claimed only from the host's own catalog:
+  // without it no hostAllowed field is emitted, and it is never
+  // inferred from a price catalog or a provider alias.
   return computeEligibleRecommendations(outcomes, nowMs, opts);
 }
