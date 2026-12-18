@@ -183,4 +183,4 @@ One current layout with no migration path; scaled-integer money and fact identit
 
 - Host-allowed input: implemented (`e9e5d5c`); residual catalog completeness is documented behaviour.
 - Partial `/usage`: the whole snapshot is no longer dropped on an absent required window (`54c005a`); only malformed or empty payloads remain errors. Reconcile denominators (B7/B8) are still Go-only.
-- Storage/load boundaries: superseded-fact filtering no longer rescans `pricing_attempt` per row (`bd15b43`; `countCostRows` 185 s → 0.28 s on the dev DB); retention is configurable (`09905f4`). The narrow read port and `raw_data` retention policy remain open.
+- Storage/load boundaries: superseded-fact filtering no longer rescans `pricing_attempt` per row (`bd15b43`; `countCostRows` 185 s → 0.28 s on the dev DB); payload retention is configurable (`09905f4`); the plugin reaches the sidecar only through `plugin-runtime.ts`, and `retention.rawDataDays` implements an opt-in raw-data policy (default: keep forever) in `f4ec869`. The narrow read port and the raw-data policy knob are therefore implemented; only the owner's chosen value remains.

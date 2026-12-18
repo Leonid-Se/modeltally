@@ -168,3 +168,34 @@ export function planVersionAt(
   return best;
 }
 
+/**
+ * Deterministic winner across plans (e.g. several tiers effective at the
+ * same instant): latest start, then higher version number, then tier
+ * key, then plan id. Never "whichever plan happened to be first".
+ */
+export function latestPlanVersionAt(
+  plans: readonly Plan[],
+  atMs: number,
+): { readonly plan: Plan; readonly version: PlanVersion } | undefined {
+  const rank = (version: PlanVersion): readonly [number, number, string] =>
+    [version.effectiveFromMs, version.version, version.tierKey];
+  let best: { plan: Plan; version: PlanVersion } | undefined;
+  for (const plan of plans) {
+    const version = planVersionAt(plan, atMs);
+    if (version === undefined) continue;
+    if (best === undefined) {
+      best = { plan, version };
+      continue;
+    }
+    const a = rank(version);
+    const b = rank(best.version);
+    const order =
+      a[0] !== b[0] ? a[0] - b[0]
+        : a[1] !== b[1] ? a[1] - b[1]
+          : a[2] !== b[2] ? (a[2] < b[2] ? -1 : 1)
+            : plan.id < best.plan.id ? -1 : plan.id > best.plan.id ? 1 : 0;
+    if (order > 0) best = { plan, version };
+  }
+  return best;
+}
+

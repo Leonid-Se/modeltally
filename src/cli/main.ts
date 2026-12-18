@@ -48,7 +48,7 @@ import {
   tightestWindow,
   windowPace,
 } from "../core/plan.js";
-import { planVersionAt, windowInterval, type WindowSpec } from "../domain/plans.js";
+import { latestPlanVersionAt, windowInterval, type WindowSpec } from "../domain/plans.js";
 import {
   buildExportEnvelope,
   verifyExportEnvelope,
@@ -1123,14 +1123,10 @@ async function main(): Promise<void> {
       // Latest plan version effective now for the Go provider:
       // report denominators/reconcile are Go-scoped, so another
       // provider's more recent plan must never supply the tier.
-      let version: Plan["versions"][number] | undefined;
-      for (const p of data.plans) {
-        if (p.providerId !== "opencode-go") continue;
-        const v = planVersionAt(p, now);
-        if (v !== undefined && (version === undefined || v.effectiveFromMs > version.effectiveFromMs)) {
-          version = v;
-        }
-      }
+      const version: Plan["versions"][number] | undefined = latestPlanVersionAt(
+        data.plans.filter((p) => p.providerId === "opencode-go"),
+        now,
+      )?.version;
       const tierAssumed = flag(args, "tier") === undefined && version === undefined;
       const tier = flag(args, "tier") ?? version?.tierKey ?? "go";
       const coverage: Coverage = {

@@ -188,6 +188,11 @@ describe("Go usage fetch", () => {
     // A present but malformed window is not "absent".
     await assert.rejects(call({ rolling: { percent: 10 }, weekly: { percent: 200 } }),
       { kind: "invalid_payload" });
+    await assert.rejects(call({ rolling: { percent: 10 }, weekly: null }),
+      { kind: "invalid_payload" });
+    // The optional monthly window may be explicitly null.
+    const noMonthly = await call({ rolling: { percent: 10 }, weekly: { percent: 20 }, monthly: null });
+    assert.deepEqual(noMonthly.windows.map((w) => w.key), ["rolling", "weekly"]);
     await assert.rejects(call({}), { kind: "invalid_payload" });
   });
 });

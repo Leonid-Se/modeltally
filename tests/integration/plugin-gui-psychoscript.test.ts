@@ -154,6 +154,36 @@ describe("Psychoscript GUI pill", () => {
     assert.equal(launches.length, 1);
   });
 
+  test("menu marks expired and hard-stale windows instead of showing stale values", async () => {
+    const expiredState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
+      windows: Array<{ resetsAtMs?: number }>;
+    };
+    expiredState.windows[0]!.resetsAtMs = Date.now() - 1000;
+    const expired = loadGui({ rpc: async () => expiredState });
+    await flush();
+    assert.match(String(expired.pills[0]?.show({})?.rows?.[0]?.detail), /^expired · resets /);
+
+    const staleState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
+      observedAtMs: number;
+      hardStaleMs: number;
+    };
+    staleState.observedAtMs = Date.now() - 10_000_000;
+    staleState.hardStaleMs = 1;
+    const stale = loadGui({ rpc: async () => staleState });
+    await flush();
+    assert.match(String(stale.pills[0]?.show({})?.rows?.[0]?.detail), / · stale$/);
+  });
+
+  test("a rejected close never surfaces as an unhandled rejection", async () => {
+    const gui = loadGui({
+      pluginOptions: { observationEnabled: true },
+      rpc: async () => { throw new Error("down"); },
+    });
+    await flush();
+    gui.dispose();
+    await flush();
+  });
+
   test("observer close is sent directly on dispose, not queued", async () => {
     const gui = loadGui({
       pluginOptions: { observationEnabled: true },

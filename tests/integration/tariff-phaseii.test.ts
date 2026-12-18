@@ -113,6 +113,18 @@ describe("phase ii payload blobs, observations and retention", () => {
            VALUES ('rev-3', ?, 'ok', ?)`,
           [NORM_GENERATION, FETCHED_AT],
         );
+        // Old revision whose norm FAILED: raw must survive for a retry.
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-4', ?, 'msg-4', 4, 'sess-1', 'assistant', 0, ?, ?, '{"raw":4}', 'h4', ?)`,
+          [DEVICE, old, old, old],
+        );
+        tx.execute(
+          `INSERT INTO revision_norm(revision_id, norm_version, norm_status, created_at)
+           VALUES ('rev-4', ?, 'error', ?)`,
+          [NORM_GENERATION, old],
+        );
       });
       const evicted = opened.database.transaction((tx) => opened.store.evictRawData(tx, FETCHED_AT - 500));
       assert.equal(evicted, 1);
@@ -120,7 +132,14 @@ describe("phase ii payload blobs, observations and retention", () => {
         tx.query("SELECT revision_id, raw_data FROM src_message_revision ORDER BY revision_id",
           [], (r) => [String(r["revision_id"]), String(r["raw_data"])]),
       );
-      assert.deepEqual(raws, [["rev-1", ""], ["rev-2", "{\"raw\":2}"], ["rev-3", "{\"raw\":3}"]]);
+      assert.deepEqual(raws, [
+        ["rev-1", ""],
+        ["rev-2", "{\"raw\":2}"],
+        ["rev-3", "{\"raw\":3}"],
+        ["rev-4", "{\"raw\":4}"],
+      ]);
+      // A very long retention clamps to cutoff 0: accepted, evicts nothing.
+      assert.equal(opened.database.transaction((tx) => opened.store.evictRawData(tx, 0)), 0);
     } finally {
       opened.database.close();
     }

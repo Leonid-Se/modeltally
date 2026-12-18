@@ -95,9 +95,11 @@ module.exports = plugin.defineWindow((ctx) => {
         // Close must not wait behind a queued heartbeat: the window can
         // be gone before the queue drains. Best-effort, fail open.
         try {
-          void server.RpcAsync("modeltally-observer", "close", {
+          // Both a synchronous throw and a rejected promise are
+          // swallowed: the window is going away, nothing may surface.
+          Promise.resolve(server.RpcAsync("modeltally-observer", "close", {
             input: { launchId, atMs: Date.now() },
-          });
+          })).catch(() => {});
         } catch { /* observer is independent of the indicator */ }
       });
     } catch { /* observer is independent of the indicator */ }
@@ -200,15 +202,28 @@ module.exports = plugin.defineWindow((ctx) => {
   const menuRows = () => {
     const windows =
       answered && state !== null && Array.isArray(state.windows) ? state.windows : [];
-    const rows = windows.filter(Boolean).map((w) => ({
-      id: String(w.key),
-      label: shortLabel(w.key),
-      icon: "clock",
-      detail:
-        (w.remainingBoundScaled !== undefined ? `≤${formatBound(w.remainingBoundScaled)}` : "?") +
-        (w.resetsAtMs !== undefined ? ` · resets ${formatReset(w.resetsAtMs)}` : "") +
-        (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : ""),
-    }));
+    const now = Date.now();
+    const observed = state !== null ? state.observedAtMs : undefined;
+    const ageMs = observed === undefined ? undefined : now - observed;
+    const hardDead =
+      state !== null && ageMs !== undefined &&
+      Number.isFinite(state.hardStaleMs) && ageMs > state.hardStaleMs;
+    const rows = windows.filter(Boolean).map((w) => {
+      const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
+      const stale =
+        hardDead ||
+        (w.state === "fresh_no_reset" && ageMs !== undefined &&
+          Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs);
+      // A value past its reset (or from a hard-stale snapshot) is never
+      // shown as if it were current.
+      const detail = expired
+        ? `expired · resets ${formatReset(w.resetsAtMs)}`
+        : (w.remainingBoundScaled !== undefined ? `≤${formatBound(w.remainingBoundScaled)}` : "?") +
+          (w.resetsAtMs !== undefined ? ` · resets ${formatReset(w.resetsAtMs)}` : "") +
+          (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : "") +
+          (stale ? " · stale" : "");
+      return { id: String(w.key), label: shortLabel(w.key), icon: "clock", detail };
+    });
     if (rows.length > 0) return rows;
     return [{
       id: "status",

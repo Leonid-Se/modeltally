@@ -54,10 +54,18 @@ export function parseGoUsagePayload(
   const windows: GoUsageWindow[] = [];
   for (const key of WINDOW_KEYS) {
     const raw = usage[key];
-    if (raw === undefined || raw === null) {
+    if (raw === undefined) {
       // An absent window is honest partial data: the gate marks a
       // required missing window blind/partialBlind. A PRESENT window
       // with a malformed percent is still an error below.
+      continue;
+    }
+    if (raw === null) {
+      // `null` is present-but-not-an-object, not absence. Only the
+      // optional monthly window may be explicitly null.
+      if (key !== "monthly") {
+        throw new GoUsageError(`go usage: window ${key} is null`, "invalid_payload");
+      }
       continue;
     }
     if (!isRecord(raw)) {

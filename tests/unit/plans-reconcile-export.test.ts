@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import { asDeviceId, asUlid } from "../../src/domain/identity.js";
 import { subscriptionPriceUsdMicros } from "../../src/domain/money.js";
 import {
+  latestPlanVersionAt,
   planVersionAt,
   planVersionKind,
   windowInterval,
@@ -110,6 +111,31 @@ describe("plan versions and caps", () => {
     assert.equal(planVersionAt(plan, 1000)?.version, 1);
     assert.equal(planVersionAt(plan, 4999)?.version, 1);
     assert.equal(planVersionAt(plan, 5000)?.version, 2);
+  });
+
+  test("latestPlanVersionAt breaks ties across plans deterministically", () => {
+    const make = (id: string, version: number, tier: string, fromMs = 1000): Plan => ({
+      id: asUlid(id),
+      providerId: "opencode-go",
+      tierKey: tier,
+      versions: [{
+        id: asUlid(id), version,
+        monthlyPriceUsdMicros: subscriptionPriceUsdMicros(1),
+        effectiveFromMs: fromMs, tierKey: tier, windows: [],
+      }],
+    });
+    const a = make("01ARZ3NDEKTSV4RRFFQ69G5FAV", 1, "go");
+    const b = make("01ARZ3NDEKTSV4RRFFQ69G5FBV", 2, "go-plus");
+    // Same start: higher version wins regardless of input order.
+    assert.equal(latestPlanVersionAt([a, b], 1000)?.plan.id, b.id);
+    assert.equal(latestPlanVersionAt([b, a], 1000)?.plan.id, b.id);
+    // Same version: tier key, then plan id.
+    const c = make("01ARZ3NDEKTSV4RRFFQ69G5FCV", 2, "go");
+    assert.equal(latestPlanVersionAt([c, b], 1000)?.plan.id, b.id);
+    assert.equal(latestPlanVersionAt([c, a], 1000)?.plan.id, c.id);
+    // A later start always wins over version.
+    const later = make("01ARZ3NDEKTSV4RRFFQ69G5FDV", 1, "go", 2000);
+    assert.equal(latestPlanVersionAt([b, later], 2000)?.plan.id, later.id);
   });
 
 });

@@ -683,7 +683,8 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
        WHERE raw_data <> '' AND time_created < ?
          AND EXISTS (
            SELECT 1 FROM revision_norm n
-           WHERE n.revision_id = src_message_revision.revision_id AND n.norm_version = ?)`,
+           WHERE n.revision_id = src_message_revision.revision_id
+             AND n.norm_version = ? AND n.norm_status = 'ok')`,
       [cutoffMs, NORM_GENERATION],
     );
     return Number(res.changes);

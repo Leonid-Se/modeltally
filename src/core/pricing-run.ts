@@ -6,7 +6,7 @@
 // (reasoning, source pinning) come from the per-provider policy.
 
 import type { TokenCount } from "../domain/tokens.js";
-import { planVersionAt, type Plan } from "../domain/plans.js";
+import { latestPlanVersionAt, type Plan } from "../domain/plans.js";
 import type { SidecarDatabase } from "../storage/port.js";
 import {
   PRICE_GENERATION,
@@ -115,18 +115,12 @@ export function runPricing(input: {
       }
       for (const rev of toPrice) {
         // Latest effective plan version for this provider at message
-        // time (multiple tier plans must not mix denominators).
-        let planVersion: ReturnType<typeof planVersionAt>;
-        for (const p of input.plans ?? []) {
-          if (p.providerId !== rev.providerId) continue;
-          const v = planVersionAt(p, rev.timeCreatedMs);
-          if (
-            v !== undefined &&
-            (planVersion === undefined || v.effectiveFromMs > planVersion.effectiveFromMs)
-          ) {
-            planVersion = v;
-          }
-        }
+        // time (multiple tier plans must not mix denominators); ties
+        // across plans are resolved deterministically, never by order.
+        const planVersion = latestPlanVersionAt(
+          (input.plans ?? []).filter((p) => p.providerId === rev.providerId),
+          rev.timeCreatedMs,
+        )?.version;
         const planFields =
           planVersion !== undefined ? { planVersionId: planVersion.id } : {};
 

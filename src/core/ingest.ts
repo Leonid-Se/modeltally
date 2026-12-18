@@ -458,7 +458,9 @@ export function runIngest(input: {
       dryRun || rawDataRetentionDays === undefined
         ? 0
         : input.database.transaction((tx) =>
-            input.store.evictRawData(tx, Date.now() - rawDataRetentionDays * 86_400_000),
+            // Clamp: a very long retention is "keep everything old",
+            // never a negative cutoff the store must reject.
+            input.store.evictRawData(tx, Math.max(0, Date.now() - rawDataRetentionDays * 86_400_000)),
           );
 
     return {
