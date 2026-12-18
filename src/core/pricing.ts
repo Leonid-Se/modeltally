@@ -52,7 +52,7 @@ import {
  * generations are full-only by construction. See PRICE_GENERATION
  * history note above; this is a generation stamp, not layout.
  */
-export const PRICE_GENERATION = "pricegen-policy2-partial1";
+export const PRICE_GENERATION = "pricegen-policy3-rules1";
 
 export interface PricedLine {
   readonly kind: TokenKind;

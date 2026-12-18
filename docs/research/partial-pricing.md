@@ -346,6 +346,15 @@ Generation comparison is between *labelled* generations — full totals
 compared with full totals, partial-known sums reported in their own
 bucket with unknown kinds named.
 
+- **18.12.2026: `pricegen-policy3-rules1`.** Датированные правила
+  получили точные `rateOverrides` (включая non-token единицы), поэтому
+  факты этого поколения могут отличаться от `pricegen-policy2-partial1`
+  при непустом наборе активных правил. Штампы `msg_cost` и
+  `pricing_attempt` в dev DB переведены разовой конвертацией
+  (backup → проверка копии → dev DB) только при пустом наборе активных
+  правил, поэтому исторические суммы не изменились. Это смена
+  поколения расчёта, не layout-версия и не общий migration path.
+
 ## 6. Quota, pace, residual, reconcile
 
 Settled requirement: **partial sums do not enter quota** — same
