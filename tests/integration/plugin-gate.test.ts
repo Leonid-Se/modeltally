@@ -1019,6 +1019,22 @@ describe("plugin gate wiring (fake ctx)", () => {
     }
   });
 
+  test("a child/subagent session is gated identically", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent("ses_child_subagent"));
+      // The gate is scoped by provider/model, not by the parent
+      // session: the child gets its own entry and warning.
+      assert.ok(fx.entries.has("ses_child_subagent"));
+      assert.match(fx.entries.get("ses_child_subagent") ?? "", /quota warning/);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   test("recovery removes the entry; provider switch exit removes it too", async (t) => {
     const fx = await setupFixture({ mode: "warn" });
     try {
