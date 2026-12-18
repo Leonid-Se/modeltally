@@ -246,8 +246,14 @@ export interface PricingStorePort {
   ): StoredRevision[];
   insertCostRow(tx: StorageTransaction, row: CostRowInput): boolean;
   insertPricingAttempt(tx: StorageTransaction, attempt: PricingAttemptInput): boolean;
-  /** Fact id last retracted by an unknown-result attempt for this revision/basis. */
-  retractedFactId(tx: StorageTransaction, revisionId: string, pricingBasis: string): string | undefined;
+  /** Fact id last retracted by an unknown-result attempt for this revision/basis.
+   * `algoVersion` scopes the answer to one calculation generation. */
+  retractedFactId(
+    tx: StorageTransaction,
+    revisionId: string,
+    pricingBasis: string,
+    algoVersion?: string,
+  ): string | undefined;
   /** "priced" = FULL current-generation rows; "partial" = partial
    * current-generation rows; "unknown" = pricing_attempt rows. */
   countCostRows(tx: StorageTransaction, status?: "priced" | "partial" | "unknown"): number;
@@ -262,6 +268,8 @@ export interface PricingStorePort {
     tx: StorageTransaction,
     revisionId: string,
     pricingBasis: string,
+    /** When given, only a head of that calculation generation counts. */
+    algoVersion?: string,
   ):
     | {
         readonly factId: string;

@@ -1006,14 +1006,16 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     tx: StorageTransaction,
     revisionId: string,
     pricingBasis: string,
+    algoVersion?: string,
   ): string | undefined {
     const row = this.one(
       tx,
       `SELECT pa.supersedes_fact_id FROM pricing_attempt pa
        WHERE pa.revision_id = ? AND pa.pricing_basis = ? AND pa.supersedes_fact_id IS NOT NULL
+         ${algoVersion !== undefined ? "AND pa.algo_version = ?" : ""}
          AND NOT EXISTS (SELECT 1 FROM msg_cost c WHERE c.supersedes_fact_id = pa.supersedes_fact_id)
        ORDER BY pa.rowid DESC LIMIT 1`,
-      [revisionId, pricingBasis],
+      [revisionId, pricingBasis, ...(algoVersion !== undefined ? [algoVersion] : [])],
     );
     return row === undefined ? undefined : String(row["supersedes_fact_id"]);
   }
@@ -1022,6 +1024,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     tx: StorageTransaction,
     revisionId: string,
     pricingBasis: string,
+    algoVersion?: string,
   ):
     | {
         readonly factId: string;
@@ -1036,10 +1039,11 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       `SELECT c.fact_id, c.exact_scaled_usd, c.lines_json, c.snapshot_id, c.plan_version_id
        FROM msg_cost c
        WHERE c.revision_id = ? AND c.pricing_basis = ? AND c.fact_id <> ''
+         ${algoVersion !== undefined ? "AND c.algo_version = ?" : ""}
          AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
          AND NOT EXISTS (SELECT 1 FROM pricing_attempt pa WHERE pa.supersedes_fact_id = c.fact_id)
        ORDER BY c.rowid ASC`,
-      [revisionId, pricingBasis],
+      [revisionId, pricingBasis, ...(algoVersion !== undefined ? [algoVersion] : [])],
     );
     if (rows.length === 0) return undefined;
     if (rows.length > 1) {

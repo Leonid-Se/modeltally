@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
 
-import { asDeviceId, asUlid, createUlid } from "../../src/domain/identity.js";
+import { asDeviceId, asUlid, createUlid, type EntityId } from "../../src/domain/identity.js";
 import { tokenCount } from "../../src/domain/tokens.js";
 import { listPriceUsdMicrosPerMillionTokens } from "../../src/domain/money.js";
 import type { CatalogSnapshot } from "../../src/core/catalog.js";
@@ -17,6 +17,7 @@ import {
   parseCostLinesJson,
   priceMessage,
   serializeCostLines,
+  PRICE_GENERATION,
   type PricedLine,
 } from "../../src/core/pricing.js";
 import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
@@ -1072,11 +1073,11 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       ruleFormat: "future-format", valueJson: "{", effectiveFromMs: FETCHED_AT + 3,
     });
     assert.deepEqual(resolve([original, correction, unsupported]),
-      { status: "resolved", factorScaled: 10_000, ruleId: "base" });
+      { status: "resolved", factorScaled: 10_000, ruleId: "base", factorRuleId: "base" });
     assert.deepEqual(resolve([original, correction], FETCHED_AT + 1),
-      { status: "resolved", factorScaled: 0, ruleId: "new" });
+      { status: "resolved", factorScaled: 0, ruleId: "new", factorRuleId: "new" });
     assert.deepEqual(resolve([original, correction], FETCHED_AT + 2),
-      { status: "resolved", factorScaled: 10_000, ruleId: "base" });
+      { status: "resolved", factorScaled: 10_000, ruleId: "base", factorRuleId: "base" });
     assert.deepEqual(resolve([
       { ...original, supersedes: correction.id },
       { ...correction, effectiveFromMs: FETCHED_AT },
@@ -1091,7 +1092,7 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
     });
     assert.deepEqual(resolve([...irrelevant, ...matching]), {
-      status: "resolved", factorScaled: 0, ruleId: matching[0]?.id,
+      status: "resolved", factorScaled: 0, ruleId: matching[0]?.id, factorRuleId: matching[0]?.id,
     });
     assert.deepEqual(resolve(irrelevant.map((row) => ({ ...row, scopeJson: "{}" }))),
       { status: "unknown", reason: "rule_limit" });
@@ -1258,6 +1259,18 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     // An invalid predicate is rejected at import/approval time even
     // when the rule carries no multiplier.
     assert.throws(() => validateImportedTariffRule(rateOnly({ op: "bogus" })), /predicate/);
+    // A rate-only rule is neutral, not a multiplier claim: it must not
+    // conflict with a separate explicit multiplier.
+    const combined = resolveTariffRuleFactorAt({
+      rules: [rateOnly({ op: "eq", field: "modelId", value: "m1" }), rule("multiplier", 20_000)],
+      atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+    });
+    assert.equal(combined.status, "resolved");
+    if (combined.status === "resolved") {
+      assert.equal(combined.factorScaled, 20_000);
+      assert.equal(combined.factorRuleId, "multiplier");
+      assert.equal(combined.rateOverrides?.[0]?.usdMicrosPerMillionTokens, "1000000");
+    }
   });
 
   test("rate overrides reject a null tier instead of treating it as 0", () => {
@@ -1386,6 +1399,52 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     }
   });
 
+  test("an old-generation active fact never suppresses a current-generation fact", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "generation-boundary.db"), { create: true });
+    try {
+      seedRevision(opened);
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, pricedModelSnapshot("snap-1", FETCHED_AT, true));
+      });
+      const run = () => runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: opened.database.transaction((tx) => opened.store.listSnapshots(tx)),
+      });
+      assert.equal(run().priced, 1);
+      // Replace the current fact with an equivalent one from a previous
+      // calculation generation (identity computed under that stamp).
+      opened.database.transaction((tx) => {
+        const row = tx.queryOne("SELECT * FROM msg_cost", [], (r) => ({ ...r }))!;
+        tx.execute("DELETE FROM msg_cost");
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-1" as unknown as EntityId,
+          normVersion: NORM_GENERATION,
+          algoVersion: "pricegen-old",
+          snapshotId: asUlid(String(row["snapshot_id"])),
+          exactScaledUsd: BigInt(String(row["exact_scaled_usd"])),
+          linesJson: String(row["lines_json"]),
+          pricingBasis: String(row["pricing_basis"]),
+          recordedAtMs: Number(row["priced_at"]),
+          acceptedAtMs: Number(row["accepted_at"]),
+        });
+      });
+      const second = run();
+      assert.equal(second.priced, 1);
+      assert.equal(second.skippedAlreadyPriced, 0);
+      const generations = opened.database.transaction((tx) =>
+        tx.query("SELECT algo_version, COUNT(*) AS c FROM msg_cost GROUP BY algo_version", [], (r) => ({ ...r })),
+      );
+      assert.deepEqual(
+        generations.map((r) => [String(r["algo_version"]), Number(r["c"])]).sort(),
+        [["pricegen-old", 1], [PRICE_GENERATION, 1]],
+      );
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("CLI approval appends an active assertion and leaves the imported row immutable", () => {
     const root = tmpRoot();
     const path = join(root, "approve.db");
@@ -1416,7 +1475,19 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       assert.equal(assertion?.supersedes, "imported");
       assert.deepEqual(resolveTariffRuleFactorAt({
         rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
-      }), { status: "resolved", factorScaled: 20_000, ruleId: approved.assertionId });
+      }), {
+        status: "resolved", factorScaled: 20_000,
+        ruleId: approved.assertionId, factorRuleId: approved.assertionId,
+      });
+      // A pre-epoch --as-of is not a valid acceptance clock.
+      let refusedTime = "";
+      try {
+        execFileSync(process.execPath, [...args, "--as-of", "1969-12-31T23:59:59Z"],
+          { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        refusedTime = String((err as { stderr?: Buffer }).stderr ?? "");
+      }
+      assert.match(refusedTime, /non-negative/);
       // A second approval is refused instead of forking another head.
       let refused = "";
       try {

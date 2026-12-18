@@ -809,7 +809,11 @@ async function main(): Promise<void> {
       if (ruleId === undefined) fail("tariff approve: --rule is required");
       const asOfRaw = flag(args, "as-of");
       const acceptedAtMs = asOfRaw !== undefined ? Date.parse(asOfRaw) : Date.now();
-      if (!Number.isFinite(acceptedAtMs)) fail("tariff approve: --as-of must be an ISO timestamp");
+      // Date.parse accepts pre-epoch dates: the acceptance clock must
+      // stay a non-negative safe integer like every stored fact time.
+      if (!Number.isSafeInteger(acceptedAtMs) || acceptedAtMs < 0) {
+        fail("tariff approve: --as-of must be a non-negative ISO timestamp");
+      }
       const now = Date.now();
       const dryRun = hasFlag(args, "dry-run");
       const result = opened.database.transaction((tx) => {
@@ -842,6 +846,9 @@ async function main(): Promise<void> {
           }]),
           status: "active",
         };
+        // Validate the row this command actually creates, not only the
+        // imported source row.
+        validateImportedTariffRule(assertion);
         if (!dryRun) opened.store.insertRuleAssertion(tx, assertion);
         return {
           approvedRuleId: target.id,

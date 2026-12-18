@@ -420,7 +420,7 @@ export function priceMessage(input: {
         return { status: "unknown", reason: "unknown_tariff_rule", snapshotId: snapshot.id, pricingBasis };
       }
       factorScaled = combined;
-      ruleAssertionId = rule.ruleId;
+      if (rule.factorRuleId !== undefined) ruleAssertionId = rule.factorRuleId;
       rateOverrides = rule.rateOverrides;
     }
   }

@@ -47,6 +47,9 @@ export type TariffRuleFactor =
       readonly status: "resolved";
       readonly factorScaled: number;
       readonly ruleId: string;
+      /** Assertion that explicitly set the multiplier; absent when the
+       * only matched rules were rate-only (factor is the neutral 10,000). */
+      readonly factorRuleId?: string;
       readonly rateOverrides?: readonly TariffRateOverride[];
     }
   | { readonly status: "unknown"; readonly reason: string };
@@ -107,6 +110,10 @@ interface ParsedRateOverride {
 
 interface ParsedRuleValue {
   readonly factorScaled: number;
+  /** Whether the multiplier was written in the rule, as opposed to the
+   * neutral default of a rate-only rule. Only explicit multipliers
+   * participate in multiplier conflicts. */
+  readonly factorExplicit: boolean;
   readonly when?: TariffPredicate;
   readonly rateOverrides?: readonly ParsedRateOverride[];
 }
@@ -178,6 +185,7 @@ function parseValue(text: string | undefined): ParsedRuleValue {
     if (rateOverrides === undefined) throw new Error("rule value has neither factorScaled nor rateOverrides");
     return {
       factorScaled: 10_000,
+      factorExplicit: false,
       ...(when !== undefined ? { when } : {}),
       ...(rateOverrides !== undefined ? { rateOverrides } : {}),
     };
@@ -191,6 +199,7 @@ function parseValue(text: string | undefined): ParsedRuleValue {
   }
   return {
     factorScaled,
+    factorExplicit: true,
     ...(when !== undefined ? { when } : {}),
     ...(rateOverrides !== undefined ? { rateOverrides } : {}),
   };
@@ -236,6 +245,7 @@ export function resolveTariffRuleFactorAt(input: {
   }
   const relevant = new Map<string, RuleAssertionInput>();
   const matched = new Map<string, number>();
+  const explicitFactors = new Map<string, number>();
   const overrides = new Map<string, TariffRateOverride>();
   for (const row of input.rules) {
     if ((row.status !== undefined && row.status !== "active") ||
@@ -297,6 +307,9 @@ export function resolveTariffRuleFactorAt(input: {
       if (!verdict) continue;
     }
     matched.set(row.id, value.factorScaled);
+    // A rate-only rule is neutral, not a multiplier claim: it must not
+    // conflict with a separate explicit multiplier.
+    if (value.factorExplicit) explicitFactors.set(row.id, value.factorScaled);
     for (const override of value.rateOverrides ?? []) {
       const key = `${override.kind}\u0000${override.unit}\u0000${override.tierMinContextTokens}`;
       const existing = overrides.get(key);
@@ -327,10 +340,14 @@ export function resolveTariffRuleFactorAt(input: {
   }
   const heads = [...matched];
   if (heads.length === 0) return { status: "none" };
-  const factors = new Set(heads.map(([, factor]) => factor));
-  if (factors.size !== 1) return { status: "unknown", reason: "conflicting_rules" };
-  // Equal factors agree; retain one actual, deterministic assertion ID.
-  const [id, factor] = heads.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)[0]!;
+  const byId = <T,>(a: [string, T], b: [string, T]): number => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  const factorHeads = [...explicitFactors].sort(byId);
+  const factors = new Set(factorHeads.map(([, factor]) => factor));
+  if (factors.size > 1) return { status: "unknown", reason: "conflicting_rules" };
+  // With no explicit multiplier the neutral factor is not a claim;
+  // provenance then points at the deterministic first matched rule.
+  const factor = factorHeads[0]?.[1] ?? 10_000;
+  const [id] = heads.sort(byId)[0]!;
   const sortedOverrides = [...overrides.values()].sort((a, b) =>
     a.kind !== b.kind ? (a.kind < b.kind ? -1 : 1)
       : a.unit !== b.unit ? (a.unit < b.unit ? -1 : 1)
@@ -339,6 +356,7 @@ export function resolveTariffRuleFactorAt(input: {
     status: "resolved",
     factorScaled: factor,
     ruleId: id,
+    ...(factorHeads.length > 0 ? { factorRuleId: factorHeads[0]![0] } : {}),
     ...(sortedOverrides.length > 0 ? { rateOverrides: sortedOverrides } : {}),
   };
 }

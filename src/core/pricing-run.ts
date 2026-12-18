@@ -106,9 +106,9 @@ export function runPricing(input: {
           ? [basis]
           : [...acceptableBasis, ...(normError ? ["no_usage"] : [])];
         for (const candidate of candidates) {
-          const fact = input.store.activeFact(tx, revisionId, candidate);
+          const fact = input.store.activeFact(tx, revisionId, candidate, PRICE_GENERATION);
           if (fact !== undefined) return { ...fact, basis: candidate as PricingBasis };
-          const retracted = input.store.retractedFactId(tx, revisionId, candidate);
+          const retracted = input.store.retractedFactId(tx, revisionId, candidate, PRICE_GENERATION);
           if (retracted !== undefined) return { basis: candidate as PricingBasis, factId: retracted, retracted: true };
         }
         return undefined;
@@ -136,7 +136,7 @@ export function runPricing(input: {
             : undefined;
           const retractedError = activeError?.factId ??
             (input.reprice === true
-              ? input.store.retractedFactId(tx, rev.revisionId, activeError?.basis ?? runBasis)
+              ? input.store.retractedFactId(tx, rev.revisionId, activeError?.basis ?? runBasis, PRICE_GENERATION)
               : undefined);
           const inserted = input.store.insertPricingAttempt(tx, {
             revisionId: rev.revisionId,
@@ -189,12 +189,12 @@ export function runPricing(input: {
             lines: result.lines,
             unknownLines: [],
           });
-          const active = input.store.activeFact(tx, rev.revisionId, result.pricingBasis);
+          const active = input.store.activeFact(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION);
           // If the previous fact was retracted by an unknown attempt, a
           // restored price supersedes that retracted fact (new identity),
           // so the old retraction cannot keep hiding the calculation.
           const retractedRestored = active === undefined
-            ? input.store.retractedFactId(tx, rev.revisionId, result.pricingBasis)
+            ? input.store.retractedFactId(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION)
             : undefined;
           const supersedesRestored = active?.factId ?? retractedRestored;
           if (
@@ -234,9 +234,9 @@ export function runPricing(input: {
             lines: result.lines,
             unknownLines: result.unknownLines,
           });
-          const active = input.store.activeFact(tx, rev.revisionId, result.pricingBasis);
+          const active = input.store.activeFact(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION);
           const retractedRestored = active === undefined
-            ? input.store.retractedFactId(tx, rev.revisionId, result.pricingBasis)
+            ? input.store.retractedFactId(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION)
             : undefined;
           const supersedesRestored = active?.factId ?? retractedRestored;
           if (
@@ -282,7 +282,7 @@ export function runPricing(input: {
           const unknownBasis = activeUnknown?.basis ?? result.pricingBasis ?? runBasis;
           const retracted = activeUnknown?.factId ??
             (input.reprice === true
-              ? input.store.retractedFactId(tx, rev.revisionId, unknownBasis)
+              ? input.store.retractedFactId(tx, rev.revisionId, unknownBasis, PRICE_GENERATION)
               : undefined);
           const inserted = input.store.insertPricingAttempt(tx, {
             revisionId: rev.revisionId,
