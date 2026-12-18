@@ -1,0 +1,146 @@
+// GUI pill harness for the Psychoscript window half (host 2.6.x):
+// executes gui/init.js against a fake host context, the same way the
+// old plugin-gui test loaded the CJS bundle, and checks what the pill
+// actually shows. No real sidecar, no network.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import vm from "node:vm";
+import { describe, test } from "node:test";
+
+interface PillView {
+  readonly label?: string;
+  readonly title?: string;
+  readonly rows?: Array<{ id: string; label: string; detail?: string }>;
+  readonly tone?: string;
+}
+
+interface PillSpec {
+  readonly id: string;
+  show: (props: unknown) => PillView | null | undefined;
+}
+
+interface HostCall {
+  readonly rpcId: string;
+  readonly method: string;
+  readonly payload: unknown;
+}
+
+interface FakeSignal {
+  Fire: () => void;
+  Version: () => number;
+}
+
+function makeSignal(): FakeSignal {
+  let version = 0;
+  return { Fire: () => { version++; }, Version: () => version };
+}
+
+function loadGui(options: {
+  readonly pluginOptions?: Record<string, unknown>;
+  readonly rpc?: (rpcId: string, method: string) => Promise<unknown>;
+}): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[] } {
+  const source = readFileSync(join(process.cwd(), "packages", "opencode-plugin", "gui", "init.js"), "utf8");
+  const pills: PillSpec[] = [];
+  const calls: HostCall[] = [];
+  const runDelays: number[] = [];
+  let setup: ((ctx: unknown) => void) | undefined;
+  const pluginModule = {
+    defineWindow: (fn: (ctx: unknown) => void) => {
+      setup = fn;
+      return { setup: fn };
+    },
+  };
+  const ctx = {
+    options: options.pluginOptions ?? {},
+    GetService: () => ({
+      RpcAsync: async (rpcId: string, method: string, payload: unknown) => {
+        calls.push({ rpcId, method, payload });
+        const json = options.rpc !== undefined ? await options.rpc(rpcId, method) : undefined;
+        return json === undefined ? { ok: false } : { ok: true, json };
+      },
+    }),
+    CreateSignal: makeSignal,
+    Disposing: { Connect: () => {} },
+    AddComposerPill: (spec: PillSpec) => { pills.push(spec); },
+  };
+  const moduleRecord = { exports: {} as unknown };
+  const sandbox = {
+    require: (id: string) => (id === "@opencode/plugin" ? pluginModule : {}),
+    task: { delay: (_seconds: number, _cb: () => void) => { runDelays.push(_seconds); } },
+    module: moduleRecord,
+    exports: moduleRecord.exports,
+    console,
+  };
+  vm.runInNewContext(source, sandbox, { filename: "gui/init.js" });
+  assert.ok(setup, "gui/init.js did not export a window half");
+  setup(ctx);
+  return { pills, calls, runDelays };
+}
+
+function indicatorState(windows: Array<{ key: string; bound: string }>): Record<string, unknown> {
+  return {
+    v: 1,
+    source: "gate",
+    mode: "observe",
+    decision: "allow",
+    action: "observe",
+    reason: "ok",
+    partialBlind: false,
+    windows: windows.map((w) => ({
+      key: w.key,
+      state: "usable",
+      remainingBoundScaled: w.bound,
+      resetsAtMs: Date.now() + 3_600_000,
+    })),
+    thresholds: { warnRemainingPercent: 20, blockRemainingPercent: 5 },
+    observedAtMs: Date.now(),
+    ttlMs: 300_000,
+    hardStaleMs: 3_600_000,
+    publishedAtMs: Date.now(),
+  };
+}
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+describe("Psychoscript GUI pill", () => {
+  test("hidden until a source answers (D3), then shows 5h/w/m with monthly", async () => {
+    const { pills } = loadGui({
+      rpc: async () => indicatorState([
+        { key: "rolling", bound: "42300000" },
+        { key: "weekly", bound: "9990000" },
+        { key: "monthly", bound: "4000000" },
+      ]),
+    });
+    const pill = pills[0];
+    assert.ok(pill);
+    // First synchronous call: the RPC has not answered yet.
+    assert.equal(pill.show({}), null);
+    await flush();
+    const shown = pill.show({});
+    assert.ok(shown);
+    // Whole percents never show a fake ".0"; tenths only with real precision.
+    assert.equal(shown.label, "5h ≤43% · w ≤10% · m ≤4% · observe");
+    assert.deepEqual(shown.rows?.map((r) => r.label), ["5h", "w", "m"]);
+  });
+
+  test("a failed RPC leaves the pill hidden, never a wrong value", async () => {
+    const { pills } = loadGui({ rpc: async () => { throw new Error("down"); } });
+    await flush();
+    assert.equal(pills[0]?.show({}), null);
+  });
+
+  test("observer RPC only runs when observationEnabled is true", async () => {
+    const off = loadGui({ rpc: async () => indicatorState([{ key: "rolling", bound: "50000000" }]) });
+    await flush();
+    assert.equal(off.calls.some((c) => c.rpcId === "modeltally-observer"), false);
+    const on = loadGui({
+      pluginOptions: { observationEnabled: true },
+      rpc: async (rpcId) => (rpcId === "modeltally-observer" ? { ok: true } : indicatorState([])),
+    });
+    await flush();
+    const launches = on.calls.filter((c) => c.rpcId === "modeltally-observer" && c.method === "launch");
+    assert.equal(launches.length, 1);
+  });
+});
