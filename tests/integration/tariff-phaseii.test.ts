@@ -1296,6 +1296,50 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     }
   });
 
+  test("CLI approval appends an active assertion and leaves the imported row immutable", () => {
+    const root = tmpRoot();
+    const path = join(root, "approve.db");
+    const opened = openSidecar(path, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.insertRuleAssertion(tx, rule("imported", 20_000, { status: "imported_unverified" }));
+      });
+      const cli = join(process.cwd(), "dist", "src", "cli", "main.js");
+      const args = [cli, "tariff", "approve", "--rule", "imported",
+        "--sidecar", path, "--db", join(root, "absent-source.db")];
+      const dry = JSON.parse(execFileSync(process.execPath, [...args, "--dry-run"], { encoding: "utf8" })) as {
+        assertionId: string; dryRun: boolean;
+      };
+      assert.equal(dry.dryRun, true);
+      assert.deepEqual(
+        opened.database.transaction((tx) => opened.store.listRuleAssertions(tx)).map((r) => r.id),
+        ["imported"],
+      );
+      const approved = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" })) as {
+        assertionId: string; approvedRuleId: string;
+      };
+      assert.equal(approved.approvedRuleId, "imported");
+      const rules = opened.database.transaction((tx) => opened.store.listRuleAssertions(tx));
+      assert.equal(rules.find((r) => r.id === "imported")?.status, "imported_unverified");
+      const assertion = rules.find((r) => r.id === approved.assertionId);
+      assert.equal(assertion?.status, "active");
+      assert.equal(assertion?.supersedes, "imported");
+      assert.deepEqual(resolveTariffRuleFactorAt({
+        rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+      }), { status: "resolved", factorScaled: 20_000, ruleId: approved.assertionId });
+      // A second approval is refused instead of forking another head.
+      let refused = "";
+      try {
+        execFileSync(process.execPath, args, { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        refused = String((err as { stderr?: Buffer }).stderr ?? "");
+      }
+      assert.match(refused, /already approved/);
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("reprice to unknown retracts the active fact idempotently", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retract.db"), { create: true });

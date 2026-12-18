@@ -23,6 +23,7 @@ import { runPricing } from "../core/pricing-run.js";
 import { summarizeUnknownLines } from "../core/pricing.js";
 import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
 import { buildTariffReport } from "../core/tariff-report.js";
+import { validateImportedTariffRule } from "../core/tariff-rules.js";
 import {
   policyForProvider,
   CATALOG_PROVIDER_ALIASES,
@@ -563,6 +564,7 @@ Commands:
   catalog fetch --source go|zen|modelsdev | catalog list
   price [--retroactive] [--fallback] [--reprice]
   tariff report --revision ID [--as-of ISO] [--clock accepted|recorded] [--call-time ISO]
+  tariff approve --rule ID [--as-of ISO] [--dry-run]  (locally approve an imported_unverified rule)
   plan set --tier go --monthly-price-usd N --anchor <monthly resetsAt ISO>
              [--provider P] [--kind subscription|free_period]
              [--effective-from <ISO>] [--effective-to <ISO>]
@@ -799,6 +801,58 @@ async function main(): Promise<void> {
         ...(callTimeMs !== undefined ? { callTimeMs } : {}),
       });
       print(report);
+      return;
+    }
+
+    if (command === "tariff" && sub === "approve") {
+      const ruleId = flag(args, "rule");
+      if (ruleId === undefined) fail("tariff approve: --rule is required");
+      const asOfRaw = flag(args, "as-of");
+      const acceptedAtMs = asOfRaw !== undefined ? Date.parse(asOfRaw) : Date.now();
+      if (!Number.isFinite(acceptedAtMs)) fail("tariff approve: --as-of must be an ISO timestamp");
+      const now = Date.now();
+      const dryRun = hasFlag(args, "dry-run");
+      const result = opened.database.transaction((tx) => {
+        const rules = opened.store.listRuleAssertions(tx);
+        const target = rules.find((r) => r.id === ruleId);
+        if (target === undefined) fail(`tariff approve: rule ${ruleId} not found`);
+        if (target.status !== "imported_unverified") {
+          fail(`tariff approve: rule ${ruleId} is ${target.status ?? "active"}, not imported_unverified`);
+        }
+        validateImportedTariffRule(target);
+        const already = rules.find((r) => r.supersedes === target.id && r.status === "active");
+        if (already !== undefined) fail(`tariff approve: rule ${ruleId} is already approved by ${already.id}`);
+        // Rule rows are immutable: approval is a NEW active assertion
+        // that supersedes the imported one, keeping the history.
+        const id = createUlid(now, randomBytes(10));
+        const assertion = {
+          id,
+          category: target.category,
+          ...(target.scopeJson !== undefined ? { scopeJson: target.scopeJson } : {}),
+          ...(target.valueJson !== undefined ? { valueJson: target.valueJson } : {}),
+          ...(target.effectiveFromMs !== undefined ? { effectiveFromMs: target.effectiveFromMs } : {}),
+          ...(target.effectiveToMs !== undefined ? { effectiveToMs: target.effectiveToMs } : {}),
+          recordedAtMs: now,
+          acceptedAtMs,
+          supersedes: target.id,
+          ruleFormat: target.ruleFormat,
+          interpreterStamp: target.interpreterStamp,
+          evidenceJson: JSON.stringify([{
+            kind: "local_approval", approvedRuleId: target.id, approvedAtMs: acceptedAtMs,
+          }]),
+          status: "active",
+        };
+        if (!dryRun) opened.store.insertRuleAssertion(tx, assertion);
+        return {
+          approvedRuleId: target.id,
+          assertionId: id,
+          dryRun,
+          category: target.category,
+          effectiveFromMs: target.effectiveFromMs ?? null,
+          effectiveToMs: target.effectiveToMs ?? null,
+        };
+      });
+      print(result);
       return;
     }
 
