@@ -446,6 +446,147 @@ export function computeFactIdentity(input: {
   };
 }
 
+// ---- Export-boundary projections ----
+// Imported archives are untrusted: JSON/free-text columns are re-emitted
+// only through these allowlists, never as stored. Unknown keys are
+// dropped (export must never leak); known keys keep validated values.
+const EXPORT_WORD_RE = /^[a-z][a-z0-9_.:-]{0,63}$/;
+const EXPORT_ID_RE = /^[A-Za-z0-9._:/+@-]{1,200}$/;
+const EXPORT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EXPORT_TASK_CLASS_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const EXPORT_MAX_ARRAY = 100;
+
+function exportWord(value: unknown): string | undefined {
+  return typeof value === "string" && EXPORT_WORD_RE.test(value) ? value : undefined;
+}
+
+function exportId(value: unknown, max = 200): string | undefined {
+  return typeof value === "string" && value.length <= max && EXPORT_ID_RE.test(value)
+    ? value
+    : undefined;
+}
+
+function exportTime(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function exportIdList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value) || value.length > EXPORT_MAX_ARRAY) return undefined;
+  const out = value.map((v) => exportId(v));
+  return out.every((v): v is string => v !== undefined) ? out : undefined;
+}
+
+function parseExportRecord(text: unknown): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(String(text ?? ""));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function projectBoundaryEvidence(text: unknown): string {
+  const rec = parseExportRecord(text);
+  if (rec === undefined) return "{}";
+  const out: Record<string, unknown> = {};
+  const date = typeof rec["effectiveDate"] === "string" && EXPORT_DATE_RE.test(rec["effectiveDate"])
+    ? rec["effectiveDate"] : undefined;
+  if (date !== undefined) out["effectiveDate"] = date;
+  const ids = exportIdList(rec["observationIds"]);
+  if (ids !== undefined) out["observationIds"] = ids;
+  const kind = exportWord(rec["kind"]);
+  if (kind !== undefined) out["kind"] = kind;
+  for (const key of ["errorType", "modelId", "previousModelId"]) {
+    const value = exportId(rec[key]);
+    if (value !== undefined) out[key] = value;
+  }
+  for (const key of ["timeCreatedMs", "timeUpdatedMs", "completedAtMs", "errorStatus"]) {
+    const value = exportTime(rec[key]);
+    if (value !== undefined) out[key] = value;
+  }
+  return JSON.stringify(out);
+}
+
+function projectRuleEvidence(text: unknown): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(String(text ?? "[]"));
+  } catch {
+    return "[]";
+  }
+  if (!Array.isArray(parsed)) return "[]";
+  const out: Array<Record<string, unknown>> = [];
+  for (const entry of parsed.slice(0, EXPORT_MAX_ARRAY)) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const kept: Record<string, unknown> = {};
+    const kind = exportWord(rec["kind"]);
+    if (kind !== undefined) kept["kind"] = kind;
+    for (const key of ["approvedRuleId", "ruleId"]) {
+      const value = exportId(rec[key], 512);
+      if (value !== undefined) kept[key] = value;
+    }
+    const at = exportTime(rec["approvedAtMs"]);
+    if (at !== undefined) kept["approvedAtMs"] = at;
+    const ids = exportIdList(rec["observationIds"]);
+    if (ids !== undefined) kept["observationIds"] = ids;
+    const date = typeof rec["effectiveDate"] === "string" && EXPORT_DATE_RE.test(rec["effectiveDate"])
+      ? rec["effectiveDate"] : undefined;
+    if (date !== undefined) kept["effectiveDate"] = date;
+    const source = exportWord(rec["source"]);
+    if (source !== undefined) kept["source"] = source;
+    if (Object.keys(kept).length > 0) out.push(kept);
+  }
+  return JSON.stringify(out);
+}
+
+function projectResidualPayload(text: unknown): string {
+  const rec = parseExportRecord(text);
+  if (rec === undefined) return "{}";
+  const out: Record<string, unknown> = {};
+  const captured = exportTime(rec["capturedAtMs"]);
+  if (captured !== undefined) out["capturedAtMs"] = captured;
+  if (Array.isArray(rec["windows"])) {
+    const windows: Array<Record<string, unknown>> = [];
+    for (const entry of rec["windows"].slice(0, 50)) {
+      if (entry === null || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const w = entry as Record<string, unknown>;
+      const key = exportWord(w["key"]);
+      const percent = typeof w["percent"] === "number" && Number.isFinite(w["percent"]) &&
+        w["percent"] >= 0 && w["percent"] <= 100 ? w["percent"] : undefined;
+      if (key === undefined || percent === undefined) continue;
+      const resets = exportTime(w["resetsAtMs"]);
+      const status = exportWord(w["status"]);
+      windows.push({
+        key, percent,
+        ...(resets !== undefined ? { resetsAtMs: resets } : {}),
+        ...(status !== undefined ? { status } : {}),
+      });
+    }
+    if (windows.length > 0) out["windows"] = windows;
+  }
+  return JSON.stringify(out);
+}
+
+function projectRecommendation(text: unknown): string {
+  const rec = parseExportRecord(text);
+  if (rec === undefined) return "{}";
+  const out: Record<string, unknown> = {};
+  for (const key of ["providerId", "modelId", "variant"]) {
+    const value = exportId(rec[key]);
+    if (value !== undefined) out[key] = value;
+  }
+  const taskClass = rec["taskClass"];
+  if (typeof taskClass === "string" && EXPORT_TASK_CLASS_RE.test(taskClass)) {
+    out["taskClass"] = taskClass;
+  }
+  return JSON.stringify(out);
+}
+
 type AnyRow = Record<string, SqlValue>;
 
 export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
@@ -3108,13 +3249,29 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     }
     // Free-text reasons/linkage are local-only: blank them in exports
     // (they can carry secrets pasted by hand); structured ids stay.
-    for (const table of ["model_outcome", "decision_journal"]) {
-      if (Array.isArray(out[table])) {
-        out[table] = (out[table] as Array<Record<string, unknown>>).map((row) => ({
-          ...row,
-          ...("reason" in row ? { reason: "" } : {}),
-        }));
-      }
+    if (Array.isArray(out["model_outcome"])) {
+      out["model_outcome"] = (out["model_outcome"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        ...("reason" in row ? { reason: "" } : {}),
+        reaction: "",
+        ...("task_class" in row
+          ? {
+              task_class:
+                typeof row["task_class"] === "string" &&
+                EXPORT_TASK_CLASS_RE.test(row["task_class"])
+                  ? row["task_class"]
+                  : "",
+            }
+          : {}),
+      }));
+    }
+    if (Array.isArray(out["decision_journal"])) {
+      out["decision_journal"] = (out["decision_journal"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        ...("reason" in row ? { reason: "" } : {}),
+        ...("reaction" in row ? { reaction: "" } : {}),
+        recommendation_json: projectRecommendation(row["recommendation_json"]),
+      }));
     }
     // Payload bytes never export by default: blob metadata and
     // provenance travel, the stored bytes stay local (§4.1).
@@ -3170,6 +3327,31 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
             : {}),
         }),
       );
+    }
+    if (Array.isArray(out["boundary_evidence"])) {
+      out["boundary_evidence"] = (out["boundary_evidence"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        evidence_json: projectBoundaryEvidence(row["evidence_json"]),
+      }));
+    }
+    if (Array.isArray(out["rule_assertion"])) {
+      out["rule_assertion"] = (out["rule_assertion"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        evidence_json: projectRuleEvidence(row["evidence_json"]),
+      }));
+    }
+    if (Array.isArray(out["launch"])) {
+      // No product-written provenance keys exist; imported text never leaves.
+      out["launch"] = (out["launch"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        provenance_json: "{}",
+      }));
+    }
+    if (Array.isArray(out["residual_observation"])) {
+      out["residual_observation"] = (out["residual_observation"] as Array<Record<string, unknown>>).map((row) => ({
+        ...row,
+        payload_json: projectResidualPayload(row["payload_json"]),
+      }));
     }
     return out;
   }

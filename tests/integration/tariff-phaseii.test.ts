@@ -1679,6 +1679,69 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     }
   });
 
+  test("export projects imported JSON and free text through allowlists", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "export-allowlist.db"), { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "ev-1", category: "price", method: "official", recordedAtMs: FETCHED_AT,
+          claimedEffectiveDate: "2026-01-10",
+          evidenceJson: JSON.stringify({ effectiveDate: "2026-01-10", secret: "TOPSECRET" }),
+        });
+        opened.store.insertRuleAssertion(tx, rule("rule-evidence", 10_000, {
+          evidenceJson: JSON.stringify([{
+            kind: "local_approval", approvedRuleId: "rule-evidence",
+            approvedAtMs: 5, secret: "TOPSECRET",
+          }]),
+        }));
+        opened.store.insertLaunch(tx, {
+          id: "launch-1", runId: "run-1", anchor: "window", source: "client",
+          launchedAtMs: FETCHED_AT,
+          provenanceJson: JSON.stringify({ secret: "TOPSECRET" }),
+        });
+        opened.store.saveResidualObservation(tx, {
+          id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+          accountScope: "opencode-go", kind: "observed", observedAtMs: FETCHED_AT,
+          payloadJson: JSON.stringify({
+            capturedAtMs: 1,
+            windows: [{ key: "weekly", percent: 5, resetsAtMs: 2, status: "ok", secret: "TOPSECRET" }],
+            secret: "TOPSECRET",
+          }),
+        });
+        opened.store.insertDecisionEvent(tx, {
+          id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV"), shownAtMs: FETCHED_AT,
+          providerId: "opencode", modelId: "m1", taskClass: "coding",
+          recommendationJson: JSON.stringify({
+            providerId: "opencode", modelId: "m1", variant: null,
+            taskClass: "coding", secret: "TOPSECRET",
+          }),
+          reaction: "TOPSECRET", source: "manual",
+        });
+      });
+      const exported = opened.database.transaction((tx) => opened.store.exportTables(tx));
+      for (const [table, rows] of Object.entries(exported)) {
+        assert.equal(JSON.stringify(rows).includes("TOPSECRET"), false, table);
+      }
+      const boundary = (exported["boundary_evidence"] as Array<Record<string, unknown>>)[0];
+      assert.equal(JSON.parse(String(boundary?.["evidence_json"]))["effectiveDate"], "2026-01-10");
+      const launch = (exported["launch"] as Array<Record<string, unknown>>)[0];
+      assert.equal(launch?.["provenance_json"], "{}");
+      const residual = (exported["residual_observation"] as Array<Record<string, unknown>>)[0];
+      assert.deepEqual(JSON.parse(String(residual?.["payload_json"])), {
+        capturedAtMs: 1,
+        windows: [{ key: "weekly", percent: 5, resetsAtMs: 2, status: "ok" }],
+      });
+      const journal = (exported["decision_journal"] as Array<Record<string, unknown>>)[0];
+      assert.equal(journal?.["reaction"], "");
+      assert.deepEqual(JSON.parse(String(journal?.["recommendation_json"])), {
+        providerId: "opencode", modelId: "m1", taskClass: "coding",
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("reprice to unknown retracts the active fact idempotently", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retract.db"), { create: true });
