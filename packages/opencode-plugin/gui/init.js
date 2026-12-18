@@ -32,6 +32,15 @@ function formatBound(boundScaled) {
   return `${Math.ceil(b / SCALE)}%`;
 }
 
+// Local date and time of a reset, minute precision: the owner needs the
+// instant, not just the day.
+function formatReset(ms) {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function isState(value) {
   return (
     value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -217,9 +226,7 @@ module.exports = plugin.defineWindow((ctx) => {
       icon: "clock",
       detail:
         `≤${formatBound(w.remainingBoundScaled)}` +
-        (w.resetsAtMs !== undefined
-          ? ` · resets ${new Date(w.resetsAtMs).toISOString().slice(0, 10)}`
-          : ""),
+        (w.resetsAtMs !== undefined ? ` · resets ${formatReset(w.resetsAtMs)}` : ""),
     }));
 
     const tightest = live.reduce((a, b) =>

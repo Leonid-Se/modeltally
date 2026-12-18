@@ -136,3 +136,49 @@ separate live approval) is required before using an existing dev DB.
 
 Closed from previous audits: D1/D2, D5/D6, D14/B2/B3, B9, alias-only round-trip
 ambiguity, earlier Terra recovery/cache/GUI-bundle findings.
+
+## 6. Cross-phase audit by Savant 1.4 max (independent pass)
+
+Source: session `ses_d788dbcf1ffepkfqSe6hJj3Ckb`, audited state `6299c67`
+(merge of PR #31), before PRs #32–#35 and the later fixes. Verdict
+**pass-with-findings**: no P1 survived re-checking, 8 P2, 14 P3. Reproduced
+here so it sits next to the Sol review; the status is against current `main`
+(18.12.2026).
+
+### P2 findings
+
+1. **Import accepts untrusted envelope values without validating time/numeric/privacy columns** (`sidecar.ts` `INTEGER_COLS`, `utc_windows` JSON, `toBool`). A malformed `training` value coerced to `false` (permissive, ZDR+ advise), `NaN` timestamps made a snapshot silently ineligible. **Status: closed (#32).**
+2. **Import silently drops rows colliding on a non-primary UNIQUE index** (`msg_cost.fact_id`, `pricing_attempt.attempt_id`, `launch(device_id, run_id)`) because the conflict check queried only the PK after `INSERT OR IGNORE`. **Status: closed (#32).**
+3. **Plugin observer holds the full sidecar write adapter**, owns the transaction and reads `meta` directly, contrary to the narrow append-only port and the no-sidecar-import boundary; no dependency guard. **Status: closed (#34).**
+4. **Recommendations no longer return `UNK/host_allowed_unavailable`** while the host-allowed set was still unavailable; docs asserted the old behaviour. **Status: host-allowed input implemented from the host catalog (`e9e5d5c`); the residual catalog-completeness caveat is classified by the owner as documented behaviour, not an open defect.**
+5. **Launch authority can never be established from production-written launches**: `appendLaunch` wrote `anchor:"setup"`, no `device_id`, `refresh_status:"started"`; nothing wrote `confirmed/completed`; a launch losing the lease was not retried. **Status: closed (#33).**
+6. **Catalog multiplier parsing silently drops or inverts conditions** (`when.context.gte` skipped, negated UTC window ignored, `all` ignoring non-time operands, date-only `Date.parse`). **Status: closed (#33).**
+7. **Official tariff boundary cannot represent date-only precision; clock reliability hardcoded** (`claimed_effective_at` single integer, `clockReliable: true`). **Status: closed (#34).**
+8. **Coverage names only the local device while facts from every device are summed** (`coverage.devicesIncluded` hardcoded). **Status: closed (#33).**
+
+### P3 findings
+
+Numbering follows the source (7–8 were absent there).
+
+1. **§4.4 vs default `warn`**: options default `warn`, while docs say §4.4 closed and plugin `observe`. **Status: open (owner policy).**
+2. **Retention TTL only runs on blob insert/restore**, no sweep on open/timer/CLI. **Status: partial** — limits are now configurable (`09905f4`), no periodic sweep yet.
+3. **No owner-only file permissions** for the sidecar/state/cache/journal (umask only). **Status: open.**
+4. **Export re-emits unvalidated JSON/free text** (`boundary_evidence.evidence_json`, rule evidence/scope/value, launch provenance, residual payload; outcome `reaction`/`task_class`/`recommendation_json`). **Status: open.**
+5. **Unbounded observer bookkeeping in `meta`**: one `observer_attempt:*` key per heartbeat, never pruned, not cleared by `delete-all`. **Status: open.**
+6. **GUI observer half untested and no host-support check** in the GUI. **Status: partial** — the Psychoscript GUI harness now covers pill, observer launch and close-on-dispose; the GUI host-version inert check is still absent.
+7. **Plan version tie**: first plan with max `effectiveFromMs` wins, no version/tier tie-break. **Status: open.**
+8. **Snapshot ordering details**: no id tie-break on equal `fetchedAtMs`; archived-content refetch refusal; `countSnapshots`/`countStaleSnapshots` include archived while `listSnapshots` excludes. **Status: open.**
+9. **Derived percent truncation** in `windowPercentFromMonthlyShare` / `windowPace`: small positive usage can display as 0% used. **Status: open.**
+10. **Catalog fetch has no timeout, size cap or redirect policy.** **Status: open.**
+11. **Dead code / stale contracts** (`readLastUserMessages`, test-only helpers, stale `acceptedAtMs` comment, `@opencode/plugin` pin). **Status: partial / unverified in this pass.**
+12. **Doc drift** (README host version and "writes nothing", `dated-tariff-rules.md` "not started", audit-basis B10 note). **Status: partial** — architecture host-allowed text was updated; other items may remain.
+
+### Verified as correct by that audit
+
+One current layout with no migration path; scaled-integer money and fact identity; supersede/retraction graph rules; tariff `T >= max(L, X)` equality and launch authority rules; bounded data-only rule AST with three-valued logic; explicit ×0 survival; catalog/B10 unit and price-lexeme handling; privacy/retention/304 binding; trust separation for imported snapshots and rules; observer/gate isolation and lease fencing.
+
+### Status delta for §5 of this report
+
+- Host-allowed input: implemented (`e9e5d5c`); residual catalog completeness is documented behaviour.
+- Partial `/usage`: the whole snapshot is no longer dropped on an absent required window (`54c005a`); only malformed or empty payloads remain errors. Reconcile denominators (B7/B8) are still Go-only.
+- Storage/load boundaries: superseded-fact filtering no longer rescans `pricing_attempt` per row (`bd15b43`; `countCostRows` 185 s → 0.28 s on the dev DB); retention is configurable (`09905f4`). The narrow read port and `raw_data` retention policy remain open.

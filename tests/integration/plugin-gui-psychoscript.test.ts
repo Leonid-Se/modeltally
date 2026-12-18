@@ -125,6 +125,10 @@ describe("Psychoscript GUI pill", () => {
     // Whole percents never show a fake ".0"; tenths only with real precision.
     assert.equal(shown.label, "5h ≤43% · w ≤10% · m ≤4% · observe");
     assert.deepEqual(shown.rows?.map((r) => r.label), ["5h", "w", "m"]);
+    // Clicking the pill shows each limit's reset date AND time.
+    for (const row of shown.rows ?? []) {
+      assert.match(String(row.detail), /^≤\d+% · resets \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    }
   });
 
   test("a failed RPC shows explicit unknown, never a wrong value", async () => {
