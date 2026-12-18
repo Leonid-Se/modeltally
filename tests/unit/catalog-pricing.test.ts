@@ -1073,3 +1073,59 @@ describe("pricing engine", () => {
     assert.equal(quotaSharePercentScaled(exactScaled, 15_000_000n), 10_000_000n);
   });
 });
+
+describe("catalog multiplier normalization (audit #37 A1)", () => {
+  const normalize = (multipliers: unknown[]) => parseOpenAiCatalog({
+    payload: {
+      data: [{
+        id: "m1",
+        cost: { text: { input: { price: 1 }, output: { price: 2 } }, multipliers },
+      }],
+    },
+    sourceKind: "zen",
+    providerId: "opencode",
+    sourceUrl: "x",
+    fetchedAtMs: FETCHED_AT,
+    contentHash: "multipliers",
+    snapshotId: SNAPSHOT_ID,
+  }).models[0]!;
+
+  test("a date and UTC window conjunction applies once, not as two multipliers", () => {
+    const model = normalize([{
+      factor: 2,
+      when: {
+        all: [
+          { date: { gte: "2026-01-01" } },
+          { utc_days: { in: ["mon"] } },
+          { utc_hours: { gte: "09:00" } },
+          { utc_hours: { lt: "17:00" } },
+        ],
+      },
+    }]);
+    assert.equal(model.dateMultipliers, undefined);
+    assert.equal(model.timeMultipliers.length, 1);
+    assert.equal(model.timeMultipliers[0]?.fromMs, Date.parse("2026-01-01"));
+    // Monday 2026-01-05 10:00 UTC: exactly one x2, not x4.
+    assert.equal(timeFactorScaledAt(model, Date.UTC(2026, 0, 5, 10)), 20_000);
+    // Same time before the date: no multiplier.
+    assert.equal(timeFactorScaledAt(model, Date.UTC(2025, 11, 29, 10)), 10_000);
+  });
+
+  test("an hour window without utc_days applies every day", () => {
+    const model = normalize([{
+      factor: 2, when: { utc_hours: { gte: "09:00", lt: "17:00" } },
+    }]);
+    assert.deepEqual(model.timeMultipliers[0]?.utcDays, [0, 1, 2, 3, 4, 5, 6]);
+    assert.equal(timeFactorScaledAt(model, Date.UTC(2026, 0, 4, 10)), 20_000); // Sunday
+  });
+
+  test("unrepresentable factors or weekdays fail closed by clearing rates", () => {
+    for (const multipliers of [
+      [{ factor: -1, when: { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } } }],
+      [{ factor: 0.00001, when: { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } } }],
+      [{ factor: 2, when: { utc_days: { in: ["fun"] }, utc_hours: { gte: "09:00", lt: "17:00" } } }],
+    ]) {
+      assert.equal(normalize(multipliers).rates.length, 0, JSON.stringify(multipliers));
+    }
+  });
+});

@@ -81,6 +81,12 @@ export interface TimeMultiplierRule {
   readonly utcDays: readonly number[];
   /** UTC "HH:MM" half-open windows. */
   readonly utcWindows: ReadonlyArray<{ readonly start: string; readonly end: string }>;
+  /**
+   * The rule additionally requires `atMs >= fromMs` (a date and a UTC
+   * window written as one conjunction). Keeping it here avoids applying
+   * the same conjunction twice as two independent multipliers.
+   */
+  readonly fromMs?: number;
 }
 
 export interface DateMultiplierRule {

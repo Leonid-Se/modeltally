@@ -93,6 +93,50 @@ function hasUnsupportedTimeCondition(node: unknown): boolean {
   return false;
 }
 
+/** Whether a `when` tree mentions a UTC day/hour condition at all. */
+function hasUtcCondition(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasUtcCondition);
+  if (!isRecord(node)) return false;
+  if (node["utc_days"] !== undefined || node["utc_hours"] !== undefined) return true;
+  return Object.values(node).some(hasUtcCondition);
+}
+
+/**
+ * The single date lower bound of a `when` tree, `undefined` when none,
+ * or "invalid" when it cannot be represented exactly (several bounds,
+ * malformed date node, unparseable value).
+ */
+function dateGteOf(node: unknown): string | undefined | "invalid" {
+  const gtes: string[] = [];
+  let invalid = false;
+  const visit = (n: unknown): void => {
+    if (Array.isArray(n)) {
+      for (const el of n) visit(el);
+      return;
+    }
+    if (!isRecord(n)) return;
+    if (n["date"] !== undefined) {
+      const date = n["date"];
+      if (
+        !isRecord(date) ||
+        typeof date["gte"] !== "string" ||
+        Object.keys(date).some((k) => k !== "gte") ||
+        !Number.isFinite(Date.parse(date["gte"]))
+      ) {
+        invalid = true;
+      } else {
+        gtes.push(date["gte"]);
+      }
+    }
+    for (const [key, value] of Object.entries(n)) {
+      if (key !== "date") visit(value);
+    }
+  };
+  visit(node);
+  if (invalid || gtes.length > 1) return "invalid";
+  return gtes[0];
+}
+
 function parseDateMultipliers(
   cost: Record<string, unknown>,
 ): DateMultiplierRule[] | undefined {
@@ -102,19 +146,19 @@ function parseDateMultipliers(
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
-    if (typeof factor !== "number" || !Number.isFinite(factor) || factor < 0) continue;
+    if (typeof factor !== "number") continue;
+    // A multiplier we cannot represent must not be silently dropped:
+    // the price would be computed as if the condition did not exist.
+    if (!Number.isFinite(factor) || factor < 0) return undefined;
     const when = entry["when"];
-    if (!isRecord(when) || !isRecord(when["date"])) continue;
-    const date = when["date"];
-    const gte = date["gte"];
-    // A multiplier is a list-price adjustment, not a tariff boundary:
-    // a date-only claim starts at UTC midnight here. Boundary precision
-    // (date known, time unknown) is handled by the tariff boundary path.
-    if (typeof gte !== "string" || Object.keys(date).some((k) => k !== "gte")) {
-      return undefined;
-    }
+    if (!isRecord(when)) continue;
+    // A date together with a UTC condition is one conjunction; the time
+    // rule carries the date as fromMs so the factor is not applied twice.
+    if (hasUtcCondition(when)) continue;
+    const gte = dateGteOf(when);
+    if (gte === undefined) continue;
+    if (gte === "invalid") return undefined;
     const fromMs = Date.parse(gte);
-    if (!Number.isFinite(fromMs)) return undefined;
     const factorScaled = Math.round(factor * 10_000);
     // An explicit 0 is a published free rule and must survive. A
     // positive factor below half a scaled unit rounds to 0 and must
@@ -135,17 +179,28 @@ function parseTimeMultipliers(
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
     // Object factors (e.g. { text: 0.5 } for batch) are not time rules.
-    if (typeof factor !== "number" || !Number.isFinite(factor) || factor < 0) continue;
+    if (typeof factor !== "number") continue;
+    if (!Number.isFinite(factor) || factor < 0) return undefined;
     const when = entry["when"];
     if (!isRecord(when)) continue;
     if (hasUnsupportedTimeCondition(when)) return undefined;
-    const daysRaw = isRecord(when["utc_days"]) ? when["utc_days"]["in"] : undefined;
-    if (!Array.isArray(daysRaw)) continue; // batch/other conditions: not applicable to local messages
-    const utcDays = daysRaw
-      .filter((d): d is string => typeof d === "string")
-      .map((d) => WEEKDAY_INDEX[d.toLowerCase()])
-      .filter((d): d is number => d !== undefined);
-    if (utcDays.length === 0) continue;
+    const dateGte = dateGteOf(when);
+    if (dateGte === "invalid") return undefined;
+    const fromMs = dateGte === undefined ? undefined : Date.parse(dateGte);
+    const daysNode = isRecord(when["utc_days"]) ? when["utc_days"] : undefined;
+    const daysRaw = daysNode?.["in"];
+    let utcDays: number[];
+    if (daysNode === undefined) {
+      // No day restriction: an hour window applies every day.
+      utcDays = [0, 1, 2, 3, 4, 5, 6];
+    } else if (!Array.isArray(daysRaw) || daysRaw.length === 0) {
+      return undefined; // a day condition we cannot represent exactly
+    } else {
+      const mapped = daysRaw.map((d) =>
+        typeof d === "string" ? WEEKDAY_INDEX[d.toLowerCase()] : undefined);
+      if (mapped.some((d) => d === undefined)) return undefined; // unknown weekday
+      utcDays = mapped as number[];
+    }
     const windows: Array<{ start: string; end: string }> = [];
     let unpairedHours = false;
     // Bounds arrive as sibling objects ({utc_hours:{gte}} and
@@ -182,10 +237,19 @@ function parseTimeMultipliers(
       for (const v of Object.values(node)) collect(v);
     };
     collect(when["any"] ?? when["all"] ?? when);
-    if (unpairedHours || windows.length === 0) return undefined;
+    if (unpairedHours) return undefined;
+    if (windows.length === 0) {
+      // A day-only condition is a full-day window we cannot represent;
+      // a date-only entry is not a time rule at all (parsed separately).
+      if (daysNode !== undefined) return undefined;
+      continue;
+    }
     const factorScaled = Math.round(factor * 10_000);
-    if (factor > 0 && factorScaled <= 0) continue;
-    rules.push({ factorScaled, utcDays, utcWindows: windows });
+    if (factor > 0 && factorScaled <= 0) return undefined;
+    rules.push({
+      factorScaled, utcDays, utcWindows: windows,
+      ...(fromMs !== undefined ? { fromMs } : {}),
+    });
   }
   return rules;
 }

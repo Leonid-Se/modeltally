@@ -171,6 +171,7 @@ function parseHhMm(value: string): number {
 }
 
 function timeRuleAppliesAt(rule: TimeMultiplierRule, atMs: number): boolean {
+  if (rule.fromMs !== undefined && atMs < rule.fromMs) return false;
   const dayIdx = new Date(atMs).getUTCDay();
   const day = WEEKDAY[dayIdx] as string;
   const prevDay = WEEKDAY[(dayIdx + 6) % 7] as string;
