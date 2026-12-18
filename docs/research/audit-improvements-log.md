@@ -9,6 +9,15 @@
 
 ## Закрыто
 
+P2 observer boundary: plugin не импортирует SQLite или writable sidecar,
+получает только три метода lifecycle; core управляет транзакционным use-case,
+адаптер связывает его с lease/writer. Guard проверяет plugin source; это не
+изоляция прав процесса. P2 date precision: date-only claim хранится как
+`effectiveDate` в evidence JSON, оценка около границы консервативна с учётом
+возможных поясов; `observationIds` позволяет проверить `clockQuality`.
+При отсутствии ссылок качество часов не установлено, сохраняется прежнее
+допущение; при известном ненадёжном качестве результат unknown.
+
 Частичные исправления cross-phase P2: `coverage.devicesIncluded` выводится из
 выбранных фактов, а неизвестная форма порога `context` не оставляет базовую
 ставку. Это не закрывает другие условия множителей, границу observer или

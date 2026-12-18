@@ -30,7 +30,7 @@ export interface TariffReport {
   readonly boundary: BoundaryResult;
   readonly projection: ProjectionResult;
   /** One date and a short provenance label; absent when no boundary. */
-  readonly label?: { readonly date: string; readonly provenance: string };
+  readonly label?: { readonly date: string; readonly provenance: string; readonly precision?: "date" };
   /** Present when callTimeMs was given and the boundary resolved. */
   readonly newTariffApplies?: boolean;
 }
@@ -59,13 +59,21 @@ export function buildTariffReport(input: TariffReportInput): TariffReport {
   });
   const label =
     boundary.status === "resolved"
-      ? { date: utcDate(boundary.atMs), provenance: PROVENANCE[boundary.method] ?? boundary.method }
+      ? { date: "date" in boundary ? boundary.date : utcDate(boundary.atMs), provenance: PROVENANCE[boundary.method] ?? boundary.method,
+          ...("date" in boundary ? { precision: "date" as const } : {}) }
       : undefined;
   let newTariffApplies: boolean | undefined;
   if (input.callTimeMs !== undefined && boundary.status === "resolved") {
     const launch = input.boundary.launch;
     const launchMs = launch?.covered && launch.refreshConfirmed ? launch.atMs : 0;
-    newTariffApplies = isNewTariffEffective(input.callTimeMs, launchMs, boundary.atMs);
+    if ("date" in boundary) {
+      const dateStart = Date.parse(`${boundary.date}T00:00:00Z`);
+      if (input.callTimeMs < launchMs || input.callTimeMs < dateStart - 14 * 3_600_000) newTariffApplies = false;
+      else if (input.callTimeMs >= dateStart + 36 * 3_600_000) newTariffApplies = true;
+      // The claimed day and possible civil timezone remain unknown.
+    } else {
+      newTariffApplies = isNewTariffEffective(input.callTimeMs, launchMs, boundary.atMs);
+    }
   }
   return {
     boundary,

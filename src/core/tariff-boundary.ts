@@ -4,6 +4,7 @@
 
 export type BoundaryResult =
   | { readonly status: "resolved"; readonly atMs: number; readonly method: "official" | "event" | "launch" | "midpoint" }
+  | { readonly status: "resolved"; readonly date: string; readonly precision: "date"; readonly method: "official" }
   | { readonly status: "unknown"; readonly reason: string };
 
 export interface BoundaryInputs {
@@ -11,6 +12,8 @@ export interface BoundaryInputs {
   readonly observedAfterMs?: number;
   /** Exact timestamps only; date-only claims must not be inserted here. */
   readonly officialExactMs?: readonly number[];
+  /** Calendar dates, not instants; timezone is not inferred. */
+  readonly officialDates?: readonly string[];
   /** Events that establish the exact boundary, not merely state by this time. */
   readonly exactEventBoundaryMs?: readonly number[];
   readonly launch?: { readonly atMs: number; readonly covered: boolean; readonly refreshConfirmed: boolean };
@@ -46,6 +49,23 @@ export function resolveTariffBoundary(input: BoundaryInputs): BoundaryResult {
     return { status: "resolved", atMs, method };
   };
   const official = chooseExact(input.officialExactMs, "official");
+  const dates = [...new Set(input.officialDates ?? [])];
+  if (dates.length > 0) {
+    if (dates.length !== 1 || official !== undefined) return { status: "unknown", reason: "conflicting_evidence" };
+    const date = dates[0]!;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`)) ||
+        new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) {
+      return { status: "unknown", reason: "invalid_time" };
+    }
+    // No timezone accompanies the claim. Cover all civil offsets from
+    // UTC+14 through UTC-12 without asserting a transition instant.
+    const start = Date.parse(`${date}T00:00:00Z`) - 14 * 3_600_000;
+    const end = Date.parse(`${date}T00:00:00Z`) + 36 * 3_600_000;
+    if ((before !== undefined && before >= end) || (after !== undefined && after < start)) {
+      return { status: "unknown", reason: "evidence_outside_interval" };
+    }
+    return { status: "resolved", date, precision: "date", method: "official" };
+  }
   if (official !== undefined) return official;
   const event = chooseExact(input.exactEventBoundaryMs, "event");
   if (event !== undefined) return event;

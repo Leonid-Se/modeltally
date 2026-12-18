@@ -2023,6 +2023,21 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   insertBoundaryEvidence(tx: StorageTransaction, input: BoundaryEvidenceInput): boolean {
+    let evidenceJson = input.evidenceJson ?? "[]";
+    if (input.claimedEffectiveDate !== undefined) {
+      const date = input.claimedEffectiveDate;
+      if (input.claimedEffectiveAtMs !== undefined || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+          Number.isNaN(Date.parse(`${date}T00:00:00Z`)) ||
+          new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) {
+        throw new Error("sidecar: invalid date-only boundary");
+      }
+      const existingEvidence: unknown = JSON.parse(evidenceJson);
+      if (existingEvidence !== null && typeof existingEvidence === "object" && !Array.isArray(existingEvidence)) {
+        evidenceJson = JSON.stringify({ ...existingEvidence, effectiveDate: date });
+      } else if (Array.isArray(existingEvidence) && existingEvidence.length === 0) {
+        evidenceJson = JSON.stringify({ effectiveDate: date });
+      } else throw new Error("sidecar: date-only evidence must be an object");
+    }
     if (
       input.observedBeforeMs !== undefined &&
       input.observedAfterMs !== undefined &&
@@ -2040,7 +2055,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         claimed_effective_at: input.claimedEffectiveAtMs ?? null,
         estimated_effective_at: input.estimatedEffectiveAtMs ?? null,
         method: input.method,
-        evidence_json: input.evidenceJson ?? "[]",
+        evidence_json: evidenceJson,
         recorded_at: input.recordedAtMs,
       });
       if (!same) throw new Error(`sidecar: boundary_evidence ${input.id} already exists with different content`);
@@ -2054,7 +2069,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         input.id, input.category, input.scopeJson ?? "{}",
         input.observedBeforeMs ?? null, input.observedAfterMs ?? null,
         input.claimedEffectiveAtMs ?? null, input.estimatedEffectiveAtMs ?? null,
-        input.method, input.evidenceJson ?? "[]", input.recordedAtMs,
+        input.method, evidenceJson, input.recordedAtMs,
       ],
     );
     return true;
@@ -2821,10 +2836,29 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     const boundary = this.all(
       tx,
       `SELECT category, scope_json, observed_before, observed_after, claimed_effective_at,
-              estimated_effective_at, method
+              estimated_effective_at, method, evidence_json
        FROM boundary_evidence WHERE recorded_at <= ? ORDER BY recorded_at ASC, id ASC`,
       [asOfMs],
-    ).filter((r) => scopeMatches(r["scope_json"])).map((r) => ({
+    ).filter((r) => scopeMatches(r["scope_json"])).map((r) => {
+      let metadata: Record<string, unknown> = {};
+      let legacyReferences: unknown[] = [];
+      try {
+        const parsed: unknown = JSON.parse(String(r["evidence_json"] ?? "[]"));
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) metadata = parsed as Record<string, unknown>;
+        else if (Array.isArray(parsed)) legacyReferences = parsed;
+      } catch { /* malformed metadata is not evidence */ }
+      const references = Array.isArray(metadata["observationIds"]) ? metadata["observationIds"] : legacyReferences;
+      const observationIds = references.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 200);
+      const clockQualities = observationIds.map((id) => {
+        const observation = this.one(tx, "SELECT provenance_json FROM observation WHERE id = ? AND accepted_at <= ?", [id, asOfMs]);
+        try {
+          const provenance = JSON.parse(String(observation?.["provenance_json"] ?? "{}")) as Record<string, unknown>;
+          return typeof provenance["clockQuality"] === "string" ? provenance["clockQuality"] : "unknown";
+        } catch { return "unknown"; }
+      });
+      if (observationIds.length !== references.length) clockQualities.push("unknown");
+      if (metadata["observationIds"] !== undefined && !Array.isArray(metadata["observationIds"])) clockQualities.push("unknown");
+      return {
       category: String(r["category"]),
       ...(r["observed_before"] != null ? { observedBeforeMs: Number(r["observed_before"]) } : {}),
       ...(r["observed_after"] != null ? { observedAfterMs: Number(r["observed_after"]) } : {}),
@@ -2835,7 +2869,10 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         ? { estimatedEffectiveAtMs: Number(r["estimated_effective_at"]) }
         : {}),
       method: String(r["method"]),
-    }));
+      ...(typeof metadata["effectiveDate"] === "string" ? { claimedEffectiveDate: metadata["effectiveDate"] } : {}),
+      clockQualities,
+    };
+    });
     // An unattributed launch cannot establish authority for this revision.
     const launchColumns = "SELECT launched_at, source, refresh_status FROM launch";
     const launchRow = revision?.["device_id"] != null

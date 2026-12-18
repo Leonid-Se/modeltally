@@ -176,6 +176,8 @@ export interface BoundaryEvidenceInput {
   readonly observedBeforeMs?: number;
   readonly observedAfterMs?: number;
   readonly claimedEffectiveAtMs?: number;
+  /** Date-only official claim; no instant or timezone is inferred. */
+  readonly claimedEffectiveDate?: string;
   readonly estimatedEffectiveAtMs?: number;
   readonly method: string;
   readonly evidenceJson?: string;

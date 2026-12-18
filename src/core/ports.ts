@@ -439,6 +439,8 @@ export interface SidecarStorePort
       readonly observedBeforeMs?: number;
       readonly observedAfterMs?: number;
       readonly claimedEffectiveAtMs?: number;
+      readonly claimedEffectiveDate?: string;
+      readonly clockQualities: readonly string[];
       readonly estimatedEffectiveAtMs?: number;
       readonly method: string;
     }>;
