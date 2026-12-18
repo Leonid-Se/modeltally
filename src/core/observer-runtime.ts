@@ -31,7 +31,12 @@ export function createObserverRuntime(port: ObserverRuntimePort): ObserverRuntim
   async function handle(type: "launch" | "heartbeat" | "close", raw: unknown): Promise<{ ok: boolean; reason?: string }> {
     try {
       if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return { ok: false };
-      const r = raw as Record<string, unknown>;
+      // Accept the RPC wire wrapper (`{input: {...}}`) and the bare payload,
+      // however many wrappers the host adds: only `input` is ever unwrapped.
+      let r = raw as Record<string, unknown>;
+      while (Object.keys(r).length === 1 && r["input"] !== null && typeof r["input"] === "object" && !Array.isArray(r["input"])) {
+        r = r["input"] as Record<string, unknown>;
+      }
       const keys = type === "launch" ? ["runId", "launchId", "anchor", "atMs"] : ["launchId", "atMs"];
       if (Object.keys(r).some((key) => !keys.includes(key))) return { ok: false };
       if (typeof r["launchId"] !== "string" || !/^[a-f0-9]{32}$/.test(r["launchId"])) return { ok: false };

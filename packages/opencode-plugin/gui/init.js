@@ -61,7 +61,7 @@ module.exports = plugin.defineWindow((ctx) => {
         queue = queue.then(async () => {
           try {
             const res = await server.RpcAsync("modeltally-observer", "launch", {
-              runId, launchId, anchor: "window", atMs: Date.now(),
+              input: { runId, launchId, anchor: "window", atMs: Date.now() },
             });
             const ok = res && res.json ? res.json.ok !== false : true;
             if (!ok && attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
@@ -75,7 +75,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (disposed) return;
         task.delay(60, () => {
           if (disposed) return;
-          send("heartbeat", { launchId, atMs: Date.now() });
+          send("heartbeat", { input: { launchId, atMs: Date.now() } });
           heartbeat();
         });
       };
@@ -83,7 +83,7 @@ module.exports = plugin.defineWindow((ctx) => {
       ctx.Disposing.Connect(() => {
         if (disposed) return;
         disposed = true;
-        send("close", { launchId, atMs: Date.now() });
+        send("close", { input: { launchId, atMs: Date.now() } });
       });
     } catch { /* observer is independent of the indicator */ }
   }
@@ -113,7 +113,10 @@ module.exports = plugin.defineWindow((ctx) => {
     if (inFlight || stopped) return;
     inFlight = true;
     try {
-      const res = await Server.RpcAsync("modeltally-indicator", "getIndicator", {});
+      // The RPC wire contract takes the payload under `input`; the
+      // indicator method ignores it, so this is also safe if the host
+      // wraps the argument itself.
+      const res = await Server.RpcAsync("modeltally-indicator", "getIndicator", { input: {} });
       if (res && res.ok && res.json) apply(res.json);
     } catch (err) {
       // Collection errors never change the gate; the pill just keeps
