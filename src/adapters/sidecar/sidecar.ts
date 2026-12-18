@@ -763,6 +763,25 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     return basis === "at_time" ? 0 : basis === "retroactive_estimate" ? 1 : 2;
   }
 
+  /**
+   * Fact ids hidden by a later fact or by a retraction attempt.
+   * Computed once per read instead of a correlated NOT EXISTS per row:
+   * `pricing_attempt.supersedes_fact_id` has no index, so the per-row
+   * form scanned the whole attempts table for every cost row.
+   */
+  private supersededFactIds(tx: StorageTransaction): Set<string> {
+    const ids = new Set<string>();
+    for (const row of this.all(
+      tx, "SELECT supersedes_fact_id AS id FROM msg_cost WHERE supersedes_fact_id IS NOT NULL")) {
+      ids.add(String(row["id"]));
+    }
+    for (const row of this.all(
+      tx, "SELECT supersedes_fact_id AS id FROM pricing_attempt WHERE supersedes_fact_id IS NOT NULL")) {
+      ids.add(String(row["id"]));
+    }
+    return ids;
+  }
+
   /** Current-generation cost-row classification scan (JS-side because
    * completeness lives in lines_json, not a column). */
   private currentGenClassification(tx: StorageTransaction): {
@@ -784,12 +803,12 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     // Superseded facts stay stored as history but are not active.
     const rows = this.all(
       tx,
-      `SELECT revision_id, pricing_basis, lines_json, exact_scaled_usd, priced_at, rowid AS cost_rowid
-       FROM msg_cost c WHERE algo_version = ? AND norm_version = ?
-         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
-         AND NOT EXISTS (SELECT 1 FROM pricing_attempt pa WHERE pa.supersedes_fact_id = c.fact_id)`,
+      `SELECT revision_id, pricing_basis, lines_json, exact_scaled_usd, priced_at,
+              rowid AS cost_rowid, fact_id
+       FROM msg_cost c WHERE algo_version = ? AND norm_version = ?`,
       [PRICE_GENERATION, NORM_GENERATION],
     );
+    const superseded = this.supersededFactIds(tx);
     const byRevision = new Map<
       string,
       {
@@ -805,6 +824,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     let fullRows = 0;
     let partialRows = 0;
     for (const row of rows) {
+      if (superseded.has(String(row["fact_id"]))) continue;
       const revisionId = String(row["revision_id"]);
       const parsed = this.classifyCostRow(
         row["lines_json"],
@@ -838,10 +858,8 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     // Only FULL priced rows skip repricing; partial rows are retryable
     // (a later snapshot may complete them), unknown rows likewise.
     const baseSql =
-      `SELECT revision_id, lines_json, exact_scaled_usd FROM msg_cost c
-       WHERE norm_version = ? AND algo_version = ?
-         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
-         AND NOT EXISTS (SELECT 1 FROM pricing_attempt pa WHERE pa.supersedes_fact_id = c.fact_id)`;
+      `SELECT revision_id, lines_json, exact_scaled_usd, fact_id FROM msg_cost c
+       WHERE norm_version = ? AND algo_version = ?`;
     const rows =
       bases !== undefined && bases.length > 0
         ? this.all(
@@ -851,7 +869,9 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
           )
         : this.all(tx, baseSql, [normVersion, algoVersion]);
     const keys = new Set<string>();
+    const superseded = this.supersededFactIds(tx);
     for (const row of rows) {
+      if (superseded.has(String(row["fact_id"]))) continue;
       const parsed = this.classifyCostRow(
         row["lines_json"],
         algoVersion,
@@ -2152,9 +2172,8 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
               c.fact_id, c.supersedes_fact_id
        FROM msg_cost c JOIN src_message_revision r ON r.revision_id = c.revision_id
        WHERE 1 = 1
-         -- Superseded facts remain stored but never count as active.
-         AND NOT EXISTS (SELECT 1 FROM msg_cost s WHERE s.supersedes_fact_id = c.fact_id)
-         AND NOT EXISTS (SELECT 1 FROM pricing_attempt pa WHERE pa.supersedes_fact_id = c.fact_id)
+         -- NOTE: superseded facts are filtered in JS from one set
+         -- (supersededFactIds), not by a correlated scan per row.
          -- NOTE: revoked (deleted-in-source) revisions intentionally
          -- REMAIN in quota facts: the provider already billed them;
          -- revocation marks active-content divergence, not spend.
@@ -2178,7 +2197,10 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       parsedCompleteness: "full" | "partial";
       parsedUnknownLines: readonly UnknownTokenLine[];
     };
-    const rows: CostRow[] = rawRows.map((row) => {
+    const superseded = this.supersededFactIds(tx);
+    const rows: CostRow[] = rawRows
+      .filter((row) => !superseded.has(String(row["fact_id"])))
+      .map((row) => {
       const parsed = this.classifyCostRow(
         row["lines_json"],
         String(row["algo_version"] ?? ""),
