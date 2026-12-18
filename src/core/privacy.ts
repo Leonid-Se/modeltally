@@ -242,6 +242,39 @@ export function privacyAttributesFor(
   };
 }
 
+/**
+ * Privacy classification across every provider that publishes the
+ * model in the loaded catalog (direct id, canonical id or alias).
+ * Deterministic data-driven replacement for a caller-supplied alias
+ * map: agreement wins, disagreement is an explicit unknown (never an
+ * arbitrary pick), and no provider data is unknown. CLI and plugin
+ * both call this, so their answers cannot diverge.
+ */
+export function privacyAttributesConsensus(
+  snapshots: readonly CatalogSnapshot[],
+  providerId: string,
+  modelId: string,
+): PrivacyClassification {
+  const providerIds = new Set<string>([providerId]);
+  for (const s of snapshots) {
+    for (const m of s.models) {
+      if (m.modelId === modelId || m.canonicalId === modelId || m.aliases.includes(modelId)) {
+        providerIds.add(m.providerId);
+      }
+    }
+  }
+  let agreed: PrivacyClassification | undefined;
+  for (const candidate of [...providerIds].sort()) {
+    const classification = privacyAttributesFor(snapshots, candidate, modelId);
+    if (agreed === undefined) {
+      agreed = classification;
+      continue;
+    }
+    if (agreed.group !== classification.group) return unk("alias_ambiguous");
+  }
+  return agreed ?? unk("no_snapshot");
+}
+
 const LEVEL_RANK: Readonly<Record<PrivacyLevel, number>> = { deny: 0, shadow: 1, advise: 2 };
 
 export interface ResolvedPrivacyPolicy {
@@ -338,7 +371,9 @@ export function computeEligibleRecommendations(
     if (!classifications.has(key)) {
       classifications.set(
         key,
-        opts.hostAllowedUnavailable === true ? unk("host_allowed_unavailable") : privacyAttributesFor(opts.snapshots, g.providerId, g.modelId),
+        opts.hostAllowedUnavailable === true
+          ? unk("host_allowed_unavailable")
+          : privacyAttributesConsensus(opts.snapshots, g.providerId, g.modelId),
       );
     }
   }
@@ -402,8 +437,13 @@ export function computeEligibleRecommendations(
   return { groups, deniedGroups, untaggedFailures: ranked.untaggedFailures };
 }
 
-/** Both entry points lack a common authoritative host-allowed set.
- * Do not infer host eligibility from a catalog or a provider alias. */
+/**
+ * Both entry points (CLI and plugin) use this one function, so the
+ * privacy answer is derived only from catalog data through the
+ * provider consensus algorithm. Host eligibility is never inferred
+ * from an alias or a catalog; when the catalog has no answer the
+ * classification is an explicit unknown.
+ */
 export function computeHostRecommendations(
   outcomes: readonly StoredOutcome[],
   nowMs: number,
@@ -414,5 +454,5 @@ export function computeHostRecommendations(
     readonly manualOnly?: boolean;
   },
 ): EligibleRecommendResult {
-  return computeEligibleRecommendations(outcomes, nowMs, { ...opts, hostAllowedUnavailable: true });
+  return computeEligibleRecommendations(outcomes, nowMs, opts);
 }

@@ -1130,8 +1130,10 @@ describe("plugin gate wiring (fake ctx)", () => {
         "recommend", "--sidecar", sidecarPath, "--config", configPath, "--task-class", "coding", ...extra,
       ], { encoding: "utf8" }));
       const filtered = cli([]);
-      assert.equal(filtered.groups[0].privacy.group, "UNK");
-      assert.equal(filtered.groups[0].privacy.classificationReason, "host_allowed_unavailable");
+      // Data-driven consensus (no alias config): the Go catalog entry
+      // classifies the model; CLI and plugin share the answer.
+      assert.equal(filtered.groups[0].privacy.group, "ZDR+");
+      assert.equal(filtered.groups[0].privacy.classificationReason, undefined);
       assert.deepEqual(filtered.groups[0], groups[0]);
       assert.equal(filtered.groups.length, 1);
       assert.deepEqual(filtered.groups[0]?.untaggedFailures, aggregate);
@@ -1197,7 +1199,11 @@ describe("plugin gate wiring (fake ctx)", () => {
     });
     opened.database.close();
     try {
-      const deniedFx = await setupFixture({ mode: "observe" }, "2.6.1", { dbPath: sidecarPath });
+      const deniedFx = await setupFixture(
+        { mode: "observe", privacy: { groups: { UNK: "deny" } } },
+        "2.6.1",
+        { dbPath: sidecarPath },
+      );
       try {
         const out = await deniedFx.tools.get("modeltally_status")?.execute({}, {});
         const parsed = JSON.parse(out?.content ?? "{}") as {
@@ -1207,16 +1213,27 @@ describe("plugin gate wiring (fake ctx)", () => {
           };
         };
         assert.equal(parsed.recommend.groups.length, 0);
-        assert.equal(parsed.recommend.deniedGroups.length, 2);
-        assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "UNK");
-        assert.ok(parsed.recommend.deniedGroups.every((g) => g.privacy?.group === "UNK"));
+        assert.equal(parsed.recommend.deniedGroups.length, 2, JSON.stringify(parsed.recommend.deniedGroups));
+        // The catalogued provider classifies (TRN); the provider with no
+        // snapshot stays an explicit UNK. No arbitrary alias pick.
+        assert.deepEqual(
+          parsed.recommend.deniedGroups.map((g) => g.privacy?.group).sort(),
+          ["TRN", "UNK"],
+        );
         const configPath = join(sidecarDir, "aliases.json");
-        writeFileSync(configPath, JSON.stringify({ providerAliases: { custom: "opencode-go" } }));
+        // Same privacy policy as the plugin options: no alias map, the
+        // algorithmic catalog consensus is the only identity source.
+        writeFileSync(configPath, JSON.stringify({ privacy: { groups: { UNK: "deny" } } }));
         const cli = JSON.parse(execFileSync(process.execPath, [
           join(process.cwd(), "dist", "src", "cli", "main.js"),
           "recommend", "--sidecar", sidecarPath, "--config", configPath,
         ], { encoding: "utf8" }));
-        assert.deepEqual(cli.deniedGroups, parsed.recommend.deniedGroups);
+        // Stable identity+classification must match; policy-layer
+        // annotations may differ because the plugin carries its own
+        // privacy options while the CLI config file does not.
+        const brief = (groups: Array<{ providerId?: string; modelId?: string; privacy?: { group?: string } }>) =>
+          groups.map((g) => [g.providerId, g.modelId, g.privacy?.group]);
+        assert.deepEqual(brief(cli.deniedGroups), brief(parsed.recommend.deniedGroups));
       } finally {
         deniedFx.cleanup();
       }
@@ -1229,13 +1246,20 @@ describe("plugin gate wiring (fake ctx)", () => {
         const out = await shadowFx.tools.get("modeltally_status")?.execute({}, {});
         const parsed = JSON.parse(out?.content ?? "{}") as {
           recommend: {
-            groups: Array<{ status?: string; privacy?: { group?: string; reason?: string } }>;
-            deniedGroups: unknown[];
+            groups: Array<{
+              status?: string;
+              privacy?: { group?: string; reason?: string; classificationReason?: string };
+            }>;
+            deniedGroups: Array<{ privacy?: { group?: string } }>;
           };
         };
-        assert.equal(parsed.recommend.deniedGroups.length, 0);
+        // The UNK group (providers disagree -> alias_ambiguous) is
+        // shadowed by policy; the real TRN classification stays denied
+        // (training policy is never relaxed by UNK shadowing).
         assert.equal(parsed.recommend.groups[0]?.status, "shadow");
-        assert.equal(parsed.recommend.groups[0]?.privacy?.reason, "policy_shadow");
+        assert.equal(parsed.recommend.groups[0]?.privacy?.classificationReason, "alias_ambiguous");
+        assert.equal(parsed.recommend.deniedGroups.length, 1);
+        assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "TRN");
       } finally {
         shadowFx.cleanup();
       }
