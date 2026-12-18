@@ -66,12 +66,39 @@ describe("resolveGoUsageApiKey", () => {
 
   test("custom endpoint identity is sanitised (no userinfo or query)", () => {
     const r = resolveGoUsageApiKey({
-      config: { goUrl: "https://user:secret@example.com/usage?api_key=SECRET" },
+      config: {
+        goUrl: "https://user:secret@example.com/usage?api_key=SECRET",
+        apiKeyEnv: "MODELTALLY_GO_API_KEY",
+      },
       env: { MODELTALLY_GO_API_KEY: "env-token" },
     });
     assert.equal(r.apiKey, "env-token");
     assert.equal(r.identity.endpointUrl, "https://example.com/usage");
     assert.equal(JSON.stringify(r.identity).includes("SECRET"), false);
+  });
+
+  test("custom endpoint only gets a key from an explicitly paired env name", () => {
+    const goUrl = "https://example.com/usage";
+    // The default env is not implicitly paired with a custom origin.
+    const unpaired = resolveGoUsageApiKey({
+      config: { goUrl },
+      env: { MODELTALLY_GO_API_KEY: "env-token" },
+    });
+    assert.equal(unpaired.apiKey, undefined);
+    assert.equal(unpaired.identity.keySource, "none");
+    // Explicit pairing with the same name is allowed.
+    const paired = resolveGoUsageApiKey({
+      config: { goUrl, apiKeyEnv: "MODELTALLY_GO_API_KEY" },
+      env: { MODELTALLY_GO_API_KEY: "env-token" },
+    });
+    assert.equal(paired.apiKey, "env-token");
+    // A dedicated name wins over the default one.
+    const custom = resolveGoUsageApiKey({
+      config: { goUrl, apiKeyEnv: "MY_CUSTOM_KEY" },
+      env: { MY_CUSTOM_KEY: "custom-token", MODELTALLY_GO_API_KEY: "default-token" },
+    });
+    assert.equal(custom.apiKey, "custom-token");
+    assert.equal(custom.identity.keySource, "env:MY_CUSTOM_KEY");
   });
 
   test("empty env value falls through to the store; no key anywhere yields none", () => {
