@@ -490,6 +490,17 @@ function parseExportRecord(text: unknown): Record<string, unknown> | undefined {
 }
 
 function projectBoundaryEvidence(text: unknown): string {
+  // Legacy evidence was an array of reference markers. Preserve the one
+  // known marker: collapsing it to {} would turn an explicit "clock
+  // reference missing" into "no clock concern" on re-import.
+  try {
+    const legacy: unknown = JSON.parse(String(text ?? ""));
+    if (Array.isArray(legacy)) {
+      return JSON.stringify(legacy.filter((entry) => entry === "missing-clock-reference"));
+    }
+  } catch {
+    return "{}";
+  }
   const rec = parseExportRecord(text);
   if (rec === undefined) return "{}";
   const out: Record<string, unknown> = {};
@@ -2821,11 +2832,12 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   heartbeat(tx: StorageTransaction, launchId: string, atMs: number): void {
-    // A live heartbeat from the client half is the refresh confirmation
-    // the report needs; it never downgrades a later state.
+    // A heartbeat proves the window is alive, NOT that the startup refresh
+    // completed. Promoting refresh_status here would also rewrite what a
+    // past as-of report sees. Only an explicit refresh completion may
+    // confirm it.
     const res = tx.execute(
-      `UPDATE launch SET heartbeat_at = ?,
-         refresh_status = CASE WHEN refresh_status IN ('started', 'uncovered') THEN 'confirmed' ELSE refresh_status END
+      `UPDATE launch SET heartbeat_at = ?
        WHERE id = ? AND (heartbeat_at IS NULL OR heartbeat_at < ?)`,
       [atMs, launchId, atMs],
     );
@@ -3329,10 +3341,19 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       );
     }
     if (Array.isArray(out["boundary_evidence"])) {
-      out["boundary_evidence"] = (out["boundary_evidence"] as Array<Record<string, unknown>>).map((row) => ({
-        ...row,
-        evidence_json: projectBoundaryEvidence(row["evidence_json"]),
-      }));
+      out["boundary_evidence"] = (out["boundary_evidence"] as Array<Record<string, unknown>>).map((row) => {
+        const scope = parseExportRecord(row["scope_json"]);
+        const safeScope: Record<string, unknown> = {};
+        for (const key of ["provider", "providerId", "provider_id", "model", "modelId", "model_id", "device", "deviceId", "device_id"]) {
+          const value = exportId(scope?.[key]);
+          if (value !== undefined) safeScope[key] = value;
+        }
+        return {
+          ...row,
+          scope_json: JSON.stringify(safeScope),
+          evidence_json: projectBoundaryEvidence(row["evidence_json"]),
+        };
+      });
     }
     if (Array.isArray(out["rule_assertion"])) {
       out["rule_assertion"] = (out["rule_assertion"] as Array<Record<string, unknown>>).map((row) => ({

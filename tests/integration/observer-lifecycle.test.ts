@@ -57,10 +57,12 @@ test("observer is opt-in and window events are idempotent and bounded", async ()
     const rows = opened.database.transaction((tx) => tx.query("SELECT * FROM launch", [], (r) => r));
     assert.equal(rows.length, 1);
     assert.equal(rows[0]?.["source"], "client");
-    // The validated window anchor is persisted, and the heartbeat
-    // confirms the refresh (what `tariff report` needs for L).
+    // The validated window anchor is persisted. A heartbeat proves
+    // liveness only: it does not confirm that the startup refresh
+    // completed, so `refresh_status` stays "started" (and `tariff report`
+    // cannot use L from it).
     assert.equal(rows[0]?.["anchor"], "window");
-    assert.equal(rows[0]?.["refresh_status"], "confirmed");
+    assert.equal(rows[0]?.["refresh_status"], "started");
     assert.equal(rows[0]?.["heartbeat_at"], now + 1);
     assert.equal(rows[0]?.["closed_at"], now + 2);
     assert.ok(!JSON.stringify(rows).includes("secret"));

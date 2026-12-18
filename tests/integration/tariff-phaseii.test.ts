@@ -1724,6 +1724,11 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
           claimedEffectiveDate: "2026-01-10",
           evidenceJson: JSON.stringify({ effectiveDate: "2026-01-10", secret: "TOPSECRET" }),
         });
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "ev-legacy", category: "price", method: "official", recordedAtMs: FETCHED_AT,
+          scopeJson: JSON.stringify({ providerId: "opencode", secret: "TOPSECRET" }),
+          evidenceJson: JSON.stringify(["missing-clock-reference", "TOPSECRET"]),
+        });
         opened.store.insertRuleAssertion(tx, rule("rule-evidence", 10_000, {
           evidenceJson: JSON.stringify([{
             kind: "local_approval", approvedRuleId: "rule-evidence",
@@ -1758,8 +1763,13 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       for (const [table, rows] of Object.entries(exported)) {
         assert.equal(JSON.stringify(rows).includes("TOPSECRET"), false, table);
       }
-      const boundary = (exported["boundary_evidence"] as Array<Record<string, unknown>>)[0];
+      const boundaryRows = exported["boundary_evidence"] as Array<Record<string, unknown>>;
+      const boundary = boundaryRows.find((r) => r["id"] === "ev-1");
       assert.equal(JSON.parse(String(boundary?.["evidence_json"]))["effectiveDate"], "2026-01-10");
+      // Legacy clock marker survives; unknown scope keys and array text do not.
+      const legacy = boundaryRows.find((r) => r["id"] === "ev-legacy");
+      assert.equal(legacy?.["evidence_json"], JSON.stringify(["missing-clock-reference"]));
+      assert.deepEqual(JSON.parse(String(legacy?.["scope_json"])), { providerId: "opencode" });
       const launch = (exported["launch"] as Array<Record<string, unknown>>)[0];
       assert.equal(launch?.["provenance_json"], "{}");
       const residual = (exported["residual_observation"] as Array<Record<string, unknown>>)[0];
