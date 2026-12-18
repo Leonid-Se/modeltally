@@ -41,6 +41,36 @@ function isState(value) {
 
 module.exports = plugin.defineWindow((ctx) => {
   const raw = ctx.options || {};
+  if (raw.observationEnabled === true) {
+    try {
+      const server = ctx.GetService("Server");
+      const id = () => Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+      const launchId = id();
+      const runId = id();
+      let disposed = false;
+      let queue = Promise.resolve();
+      const send = (method, payload) => {
+        queue = queue.then(async () => {
+          try { await server.RpcAsync("modeltally-observer", method, payload); } catch { /* fail open */ }
+        });
+      };
+      send("launch", { runId, launchId, anchor: "window", atMs: Date.now() });
+      const heartbeat = () => {
+        if (disposed) return;
+        task.delay(60, () => {
+          if (disposed) return;
+          send("heartbeat", { launchId, atMs: Date.now() });
+          heartbeat();
+        });
+      };
+      heartbeat();
+      ctx.Disposing.Connect(() => {
+        if (disposed) return;
+        disposed = true;
+        send("close", { launchId, atMs: Date.now() });
+      });
+    } catch { /* observer is independent of the indicator */ }
+  }
   if (raw.indicatorStyle === "off") return;
   const pollRaw = typeof raw.indicatorPollSeconds === "number" ? raw.indicatorPollSeconds : 30;
   const pollSeconds = pollRaw >= 10 && pollRaw <= 600 ? pollRaw : 30;

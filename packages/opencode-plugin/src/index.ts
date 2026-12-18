@@ -38,6 +38,7 @@ import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
 import { hasShowableIndicatorWindow, indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
+import { ObserverRpc, createObserverHandlers } from "./observer-rpc.js";
 import { validateOptions, SUPPORTED_HOST_VERSION, isSupportedHostVersion, type ResolvedConfig } from "./options.js";
 export { validateOptions, SUPPORTED_HOST_VERSION, isSupportedHostVersion } from "./options.js";
 const ENTRY_KEY = "modeltally-quota";
@@ -579,6 +580,19 @@ export default Plugin.define({
       } catch (err) {
         rpcRegistrationError = { kind: err instanceof Error ? err.name : "Error" };
         console.error(`[modeltally] indicator rpc registration failed: ${rpcRegistrationError.kind}`);
+      }
+    }
+
+    if (inertReason === undefined && config?.observationEnabled === true) {
+      try {
+        const observer = createObserverHandlers(sidecarPath);
+        observer.recover();
+        const registration = await ctx.rpc.register(ObserverRpc, {
+          launch: observer.launch, heartbeat: observer.heartbeat, close: observer.close,
+        });
+        if (registration != null) registrations.push(registration);
+      } catch {
+        // Observation cannot change a quota decision or action.
       }
     }
 
