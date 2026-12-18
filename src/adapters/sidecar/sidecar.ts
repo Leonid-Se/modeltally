@@ -1209,6 +1209,13 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   saveSnapshot(tx: StorageTransaction, snapshot: CatalogSnapshot): boolean {
+    const archived = this.one(tx,
+      `SELECT p.id FROM price_snapshot p JOIN meta m ON m.key = 'snapshot_archive:' || p.id
+       WHERE p.source_kind = ? AND p.content_hash = ?`,
+      [snapshot.sourceKind, snapshot.contentHash]);
+    if (archived !== undefined) {
+      throw new Error("catalog: matching imported snapshot is archived; explicitly trust it first");
+    }
     const res = tx.execute(
       `INSERT OR IGNORE INTO price_snapshot(id, source_kind, source_url, fetched_at, last_seen_at, content_hash)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1293,9 +1300,24 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   listSnapshots(tx: StorageTransaction): CatalogSnapshot[] {
     const snaps = this.all(
       tx,
-      "SELECT id, source_kind, source_url, fetched_at, last_seen_at, content_hash FROM price_snapshot ORDER BY fetched_at ASC",
+      `SELECT id, source_kind, source_url, fetched_at, last_seen_at, content_hash FROM price_snapshot p
+       WHERE NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'snapshot_archive:' || p.id)
+       ORDER BY fetched_at ASC`,
     );
     return this.hydrateSnapshots(tx, snaps);
+  }
+
+  listArchivedSnapshots(tx: StorageTransaction): CatalogSnapshot[] {
+    return this.hydrateSnapshots(tx, this.all(tx,
+      `SELECT p.id, p.source_kind, p.source_url, p.fetched_at, p.last_seen_at, p.content_hash
+       FROM price_snapshot p JOIN meta m ON m.key = 'snapshot_archive:' || p.id ORDER BY p.fetched_at ASC`));
+  }
+
+  trustSnapshot(tx: StorageTransaction, id: string): CatalogSnapshot {
+    const snapshot = this.listArchivedSnapshots(tx).find((s) => s.id === id);
+    if (snapshot === undefined) throw new Error("catalog trust: archived snapshot not found");
+    tx.execute("DELETE FROM meta WHERE key = ?", [`snapshot_archive:${id}`]);
+    return snapshot;
   }
 
   listLatestSnapshots(tx: StorageTransaction): CatalogSnapshot[] {
@@ -1305,7 +1327,8 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
          SELECT id, ROW_NUMBER() OVER (
            PARTITION BY source_kind
            ORDER BY COALESCE(last_seen_at, fetched_at) DESC, fetched_at DESC, id DESC
-         ) AS rn FROM price_snapshot
+          ) AS rn FROM price_snapshot p
+          WHERE NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'snapshot_archive:' || p.id)
        ) WHERE rn = 1`,
     );
     if (picked.length === 0) return [];
@@ -2545,6 +2568,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     tx.execute(
       "DELETE FROM meta WHERE key IN ('user_cursor_rowid', 'user_cursor_source', 'auto_signals_computed_at', 'signal_hmac_secret')",
     );
+    tx.execute("DELETE FROM meta WHERE key LIKE 'snapshot\\_archive:%' ESCAPE '\\'");
     return counts;
   }
 
@@ -3283,6 +3307,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
 
     // 1) Snapshots: remap by (source_kind, content_hash).
     const snapshotMap = new Map<string, string>();
+    const existingSnapshots = new Set<string>();
     {
       let inserted = 0;
       for (const row of asRows("price_snapshot")) {
@@ -3294,18 +3319,13 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         const exportedId = String(row["id"]);
         if (existing !== undefined) {
           snapshotMap.set(exportedId, String(existing["id"]));
-          // Merge observation times: first seen min, last seen max.
-          tx.execute(
-            "UPDATE price_snapshot SET fetched_at = MIN(fetched_at, ?), last_seen_at = MAX(last_seen_at, ?) WHERE id = ?",
-            [
-              Number(row["fetched_at"]),
-              Number(row["last_seen_at"] ?? row["fetched_at"]),
-              String(existing["id"]),
-            ],
-          );
+          existingSnapshots.add(exportedId);
         } else {
-          inserted += insertRow("price_snapshot", row);
+          const added = insertRow("price_snapshot", row);
+          if (added !== 1) throw new Error("import: snapshot id collision");
+          inserted += added;
           snapshotMap.set(exportedId, exportedId);
+          this.setMetaValue(tx, `snapshot_archive:${exportedId}`, "1");
         }
       }
       counts["price_snapshot"] = inserted;
@@ -3451,7 +3471,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
           }
         }
       }
-      insertAll(table, rows, (row) => ({
+      insertAll(table, rows.filter((row) => !existingSnapshots.has(String(row["snapshot_id"]))), (row) => ({
         ...row,
         snapshot_id: snapId(row["snapshot_id"]),
       }));

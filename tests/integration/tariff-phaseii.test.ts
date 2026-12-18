@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -461,11 +462,77 @@ describe("phase ii payload blobs, observations and retention", () => {
     try {
       b.database.transaction((tx) => {
         b.store.importTables(tx, exported);
+        b.store.importTables(tx, {
+          ...exported,
+          price_snapshot: (exported["price_snapshot"] as Record<string, unknown>[]).map((row) => ({ ...row, trusted: true })),
+          meta: [{ key: `snapshot_archive:${SNAPSHOT_ID}`, value: null }],
+        });
       });
+      assert.equal(b.database.transaction((tx) => b.store.listSnapshots(tx)).length, 0);
+      assert.equal(b.database.transaction((tx) => b.store.listLatestSnapshots(tx)).length, 0);
+      const beforeTrust = priceMessage({
+        counts: [tokenCount("input", "tokens", 1000)],
+        timestampMs: FETCHED_AT, providerId: "opencode", modelId: "zero-factor-model",
+        snapshots: b.database.transaction((tx) => b.store.listSnapshots(tx)),
+        options: { reasoningUsesOutputRate: false },
+      });
+      assert.equal(beforeTrust.status, "unknown");
+      assert.equal(b.database.transaction((tx) => b.store.listArchivedSnapshots(tx)).length, 1);
+      const report = JSON.parse(execFileSync(process.execPath, [
+        join(process.cwd(), "dist", "src", "cli", "main.js"), "catalog", "trust",
+        "--snapshot", SNAPSHOT_ID, "--sidecar", join(root, "zf-b.db"), "--db", join(root, "absent.db"),
+      ], { encoding: "utf8" })) as { activated: { id: string } };
+      assert.equal(report.activated.id, SNAPSHOT_ID);
+      const roundTrip = b.database.transaction((tx) => {
+        b.store.importTables(tx, exported);
+        assert.equal(b.store.listArchivedSnapshots(tx).length, 0);
+        assert.equal(b.store.exportTables(tx)["price_rate"]?.length, exported["price_rate"]?.length);
+        return b.store.exportTables(tx);
+      });
+      const c = openSidecar(join(root, "zf-c.db"), { create: true });
+      try {
+        c.database.transaction((tx) => {
+          c.store.importTables(tx, roundTrip);
+          assert.equal(c.store.listSnapshots(tx).length, 0);
+          assert.equal(c.store.listArchivedSnapshots(tx).length, 1);
+        });
+      } finally {
+        c.database.close();
+      }
       const reloaded = b.database.transaction((tx) => b.store.listSnapshots(tx));
       assert.equal(reloaded[0]?.models[0]?.dateMultipliers?.[0]?.factorScaled, 0);
     } finally {
       b.database.close();
+    }
+  });
+
+  test("foreign match cannot change local dates or add snapshot children", () => {
+    const root = tmpRoot();
+    const a = openSidecar(join(root, "match.db"), { create: true });
+    const snapshot = parseOpenAiCatalog({
+      payload: { data: [{ id: "local", cost: { text: { input: { price: 1 } } } }] },
+      sourceKind: "zen", providerId: "opencode", sourceUrl: "https://example.invalid",
+      fetchedAtMs: FETCHED_AT, contentHash: "same", snapshotId: SNAPSHOT_ID,
+    });
+    try {
+      a.database.transaction((tx) => {
+        a.store.saveSnapshot(tx, snapshot);
+        const payload = a.store.exportTables(tx);
+        const rows = payload["price_snapshot"] as Record<string, unknown>[];
+        const rates = payload["price_rate"] as Record<string, unknown>[];
+        const forged = {
+          ...payload,
+          price_snapshot: rows.map((r) => ({ ...r, fetched_at: 1, last_seen_at: FETCHED_AT + 9999 })),
+          price_rate: [...rates, { ...rates[0], model_id: "injected" }],
+        };
+        a.store.importTables(tx, forged);
+        const after = a.store.listSnapshots(tx)[0]!;
+        assert.equal(after.fetchedAtMs, FETCHED_AT);
+        assert.equal(after.lastSeenAtMs, FETCHED_AT);
+        assert.equal(after.models.some((m) => m.modelId === "injected"), false);
+      });
+    } finally {
+      a.database.close();
     }
   });
 });
@@ -670,6 +737,7 @@ describe("phase ii x0 round-trip and open shape gate", () => {
     try {
       b.database.transaction((tx) => {
         b.store.importTables(tx, exported);
+        b.store.trustSnapshot(tx, SNAPSHOT_ID);
       });
       const reloaded = b.database.transaction((tx) => b.store.listSnapshots(tx));
       assert.equal(reloaded.length, 1);

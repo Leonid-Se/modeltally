@@ -277,6 +277,7 @@ async function status(fx: FixtureState) {
   return JSON.parse((await tool.execute({}, {})).content) as {
     armed: boolean;
     mode: string;
+    inertReason?: string;
     registrationError?: string;
     quota: Record<string, unknown>;
     journalSummary: Record<string, unknown>;
@@ -394,7 +395,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     } finally {
       bad.cleanup();
     }
-    const drift = await setupFixture({ mode: "warn" }, "9.9.9");
+    const drift = await setupFixture({ mode: "warn" }, "2.5.9");
     try {
       assert.equal(drift.hooks.length, 0);
       const out = await drift.tools.get("modeltally_status")?.execute({}, {});
@@ -402,6 +403,40 @@ describe("plugin gate wiring (fake ctx)", () => {
       assert.match(String(parsed["inertReason"]), /unsupported host version/);
     } finally {
       drift.cleanup();
+    }
+  });
+
+  test("a patch release on the tested minor line stays supported", async () => {
+    const sameMinor = await setupFixture({ mode: "warn" }, "2.6.3");
+    try {
+      const parsed = await status(sameMinor);
+      assert.equal(parsed["inertReason"], undefined);
+      assert.equal(sameMinor.hooks.length > 0, true);
+    } finally {
+      sameMinor.cleanup();
+    }
+    // Same major, later minor: still supported (additive contract).
+    const nextMinor = await setupFixture({ mode: "warn" }, "2.7.0");
+    try {
+      const parsed = await status(nextMinor);
+      assert.equal(parsed["inertReason"], undefined);
+    } finally {
+      nextMinor.cleanup();
+    }
+    const nextMajor = await setupFixture({ mode: "warn" }, "3.0.0");
+    try {
+      const parsed = await status(nextMajor);
+      assert.equal(parsed["inertReason"], undefined);
+    } finally {
+      nextMajor.cleanup();
+    }
+    const older = await setupFixture({ mode: "warn" }, "2.5.9");
+    try {
+      const out = await older.tools.get("modeltally_status")?.execute({}, {});
+      const parsed = JSON.parse(out?.content ?? "{}") as Record<string, unknown>;
+      assert.match(String(parsed["inertReason"]), /unsupported host version/);
+    } finally {
+      older.cleanup();
     }
   });
 
@@ -883,7 +918,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     } finally {
       off.cleanup();
     }
-    const inert = await setupFixture({ mode: "observe" }, "9.9.9");
+    const inert = await setupFixture({ mode: "observe" }, "2.5.9");
     try {
       // Unsupported host: plugin is inert and registers no RPC at all.
       assert.equal(inert.rpcDef, undefined);
@@ -1056,7 +1091,11 @@ describe("plugin gate wiring (fake ctx)", () => {
       }
     });
     opened.database.close();
-    const fx = await setupFixture({ mode: "observe" }, "2.6.1", { dbPath: sidecarPath });
+    const configPath = join(sidecarDir, "config.json");
+    writeFileSync(configPath, JSON.stringify({
+      providerAliases: { custom: "opencode-go" }, privacy: { groups: { UNK: "advise" } },
+    }));
+    const fx = await setupFixture({ mode: "observe", privacy: { groups: { UNK: "advise" } } }, "2.6.1", { dbPath: sidecarPath });
     try {
       fx.percent = 97;
       const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
@@ -1088,9 +1127,12 @@ describe("plugin gate wiring (fake ctx)", () => {
       assert.deepEqual(groups[0]?.["untaggedFailures"], aggregate);
       const cli = (extra: string[]) => JSON.parse(execFileSync(process.execPath, [
         join(process.cwd(), "dist", "src", "cli", "main.js"),
-        "recommend", "--sidecar", sidecarPath, "--task-class", "coding", ...extra,
+        "recommend", "--sidecar", sidecarPath, "--config", configPath, "--task-class", "coding", ...extra,
       ], { encoding: "utf8" }));
       const filtered = cli([]);
+      assert.equal(filtered.groups[0].privacy.group, "UNK");
+      assert.equal(filtered.groups[0].privacy.classificationReason, "host_allowed_unavailable");
+      assert.deepEqual(filtered.groups[0], groups[0]);
       assert.equal(filtered.groups.length, 1);
       assert.deepEqual(filtered.groups[0]?.untaggedFailures, aggregate);
       assert.equal(filtered.untaggedFailures.length, 2);
@@ -1147,6 +1189,11 @@ describe("plugin gate wiring (fake ctx)", () => {
           taskClass: "coding",
         });
       }
+      opened.store.recordOutcome(tx, {
+        id: createUlid(Date.now(), randomBytes(10)), recordedAtMs: Date.now(),
+        providerId: "custom", modelId: "trainy", verdict: "success",
+        source: "manual", signal: "manual_mark", taskClass: "coding",
+      });
     });
     opened.database.close();
     try {
@@ -1160,13 +1207,21 @@ describe("plugin gate wiring (fake ctx)", () => {
           };
         };
         assert.equal(parsed.recommend.groups.length, 0);
-        assert.equal(parsed.recommend.deniedGroups.length, 1);
-        assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "TRN");
+        assert.equal(parsed.recommend.deniedGroups.length, 2);
+        assert.equal(parsed.recommend.deniedGroups[0]?.privacy?.group, "UNK");
+        assert.ok(parsed.recommend.deniedGroups.every((g) => g.privacy?.group === "UNK"));
+        const configPath = join(sidecarDir, "aliases.json");
+        writeFileSync(configPath, JSON.stringify({ providerAliases: { custom: "opencode-go" } }));
+        const cli = JSON.parse(execFileSync(process.execPath, [
+          join(process.cwd(), "dist", "src", "cli", "main.js"),
+          "recommend", "--sidecar", sidecarPath, "--config", configPath,
+        ], { encoding: "utf8" }));
+        assert.deepEqual(cli.deniedGroups, parsed.recommend.deniedGroups);
       } finally {
         deniedFx.cleanup();
       }
       const shadowFx = await setupFixture(
-        { mode: "observe", privacy: { groups: { TRN: "shadow" } } },
+        { mode: "observe", privacy: { groups: { UNK: "shadow" } } },
         "2.6.1",
         { dbPath: sidecarPath },
       );

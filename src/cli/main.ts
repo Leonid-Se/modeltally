@@ -17,7 +17,7 @@ import { openSidecar, type OpenedSidecar } from "../adapters/sidecar/sidecar.js"
 import { fetchCatalogSnapshot } from "../adapters/catalog/fetch.js";
 import { fetchGoUsage } from "../adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey } from "../adapters/usage/key.js";
-import { computeEligibleRecommendations } from "../core/privacy.js";
+import { computeHostRecommendations } from "../core/privacy.js";
 import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { summarizeUnknownLines } from "../core/pricing.js";
@@ -710,11 +710,20 @@ async function main(): Promise<void> {
         return;
       }
       if (sub === "list" || sub === undefined) {
-        const snapshots = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
-        print(snapshots.map((s) => ({
+        const snapshots = opened.database.transaction((tx) => ({
+          active: opened.store.listSnapshots(tx), archived: opened.store.listArchivedSnapshots(tx),
+        }));
+        print([...snapshots.active.map((s) => ({ s, trust: "active" })), ...snapshots.archived.map((s) => ({ s, trust: "archived" }))].map(({ s, trust }) => ({
           id: s.id, sourceKind: s.sourceKind, fetchedAtMs: s.fetchedAtMs,
-          models: s.models.length, stale: isSnapshotStale(s, Date.now(), staleMs),
+          models: s.models.length, stale: isSnapshotStale(s, Date.now(), staleMs), trust,
         })));
+        return;
+      }
+      if (sub === "trust") {
+        const id = flag(args, "snapshot");
+        if (id === undefined) fail("catalog trust: --snapshot <id> is required");
+        const snapshot = opened.database.transaction((tx) => opened.store.trustSnapshot(tx, id));
+        print({ activated: { id: snapshot.id, sourceKind: snapshot.sourceKind, fetchedAtMs: snapshot.fetchedAtMs, models: snapshot.models.length } });
         return;
       }
       fail(`catalog: unknown subcommand ${sub ?? ""}`);
@@ -1506,9 +1515,8 @@ async function main(): Promise<void> {
       }));
       const outcomesTruncated = outcomes.length > 100_000;
       const taskFilter = flag(args, "task-class");
-      const { groups, deniedGroups, untaggedFailures } = computeEligibleRecommendations(outcomes, Date.now(), {
+      const { groups, deniedGroups, untaggedFailures } = computeHostRecommendations(outcomes, Date.now(), {
         snapshots,
-        ...(config.providerAliases !== undefined ? { providerAliases: config.providerAliases } : {}),
         ...(config.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
         ...(taskFilter !== undefined ? { taskClass: taskFilter } : {}),
         ...(hasFlag(args, "manual-only") ? { manualOnly: true } : {}),

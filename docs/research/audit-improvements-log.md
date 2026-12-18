@@ -9,6 +9,14 @@
 
 ## Закрыто
 
+Дополнение 18.12: новые импортированные снимки по умолчанию архивные;
+локальное `catalog trust --snapshot <id>` включает конкретный снимок.
+Совпадение по ключу не позволяет импорту менять локальные даты или дочерние
+строки. Отметка хранится в `meta` и не экспортируется; происхождение старых
+импортов не определяется задним числом. CLI и plugin используют общий
+консервативный путь рекомендаций с `UNK/host_allowed_unavailable`; настоящий
+host-allowed набор по-прежнему недоступен. Подробнее — audit basis §5.12.
+
 | Находка | Что сделано | Коммиты / проверка |
 |---|---|---|
 | Индикатор N1–N7 (DeepSeek PR6/PR8) | RPC только на поддерживаемом хосте; `rpcRegistrationError` (unavailable/unresolved/throw) в status; тон по action + `· observe`; общий bounded cache-builder (без неограниченного `resolveKey`); per-part валидация GUI, `ring` отклоняется до рендерера; tsx typecheck + свежесть бандла в `verify`; TTL источника C из конфига; единый `SUPPORTED_HOST_VERSION` | PR #10 (`f1fdede`…); Terra follow-up + re-check APPROVE; `verify` exit 0 |

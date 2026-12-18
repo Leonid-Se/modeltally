@@ -12,8 +12,23 @@ import {
   type PrivacyPolicyConfig,
 } from "../../../src/core/privacy.js";
 
-/** Single source for the pinned host version across all parts. */
+/**
+ * Minimum host version the plugin was validated from. Compatibility
+ * is "this version or newer" (owner decision), so 2.6.3, 2.7.0 and
+ * 3.0.0 are supported while 2.5.x is not.
+ */
 export const SUPPORTED_HOST_VERSION = "2.6.1";
+
+/** True when `version` is >= the supported host version. */
+export function isSupportedHostVersion(version: string): boolean {
+  const parse = (v: string): number[] =>
+    v.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const [minMajor = 0, minMinor = 0, minPatch = 0] = parse(SUPPORTED_HOST_VERSION);
+  const [major = 0, minor = 0, patch = 0] = parse(version);
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
 
 /** Ring styles are rejected until a ring renderer exists (D4: digits in v1). */
 export type IndicatorStyle = "digits" | "off";

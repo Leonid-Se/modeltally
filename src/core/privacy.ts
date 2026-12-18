@@ -55,7 +55,8 @@ export type PrivacyPolicySource = "explicit" | "default" | "most_numerous" | "bu
 export type PrivacyClassificationReason =
   | "no_snapshot"
   | "model_absent"
-  | "alias_ambiguous";
+  | "alias_ambiguous"
+  | "host_allowed_unavailable";
 
 export interface PrivacyClassification {
   readonly group: PrivacyGroupKind;
@@ -327,6 +328,7 @@ export function computeEligibleRecommendations(
     readonly taskClass?: string;
     readonly manualOnly?: boolean;
     readonly providerAliases?: Readonly<Record<string, string>>;
+    readonly hostAllowedUnavailable?: boolean;
   },
 ): EligibleRecommendResult {
   const ranked = computeRecommendations(outcomes, nowMs, {
@@ -339,7 +341,7 @@ export function computeEligibleRecommendations(
     if (!classifications.has(key)) {
       classifications.set(
         key,
-        privacyAttributesFor(opts.snapshots, g.providerId, g.modelId, {
+        opts.hostAllowedUnavailable === true ? unk("host_allowed_unavailable") : privacyAttributesFor(opts.snapshots, g.providerId, g.modelId, {
           ...(opts.providerAliases !== undefined ? { providerAliases: opts.providerAliases } : {}),
         }),
       );
@@ -403,4 +405,19 @@ export function computeEligibleRecommendations(
     groups.push({ ...base, status: g.status });
   }
   return { groups, deniedGroups, untaggedFailures: ranked.untaggedFailures };
+}
+
+/** Both entry points lack a common authoritative host-allowed set.
+ * Do not infer host eligibility from a catalog or a provider alias. */
+export function computeHostRecommendations(
+  outcomes: readonly StoredOutcome[],
+  nowMs: number,
+  opts: {
+    readonly snapshots: readonly CatalogSnapshot[];
+    readonly privacyLayers?: readonly PrivacyPolicyConfig[];
+    readonly taskClass?: string;
+    readonly manualOnly?: boolean;
+  },
+): EligibleRecommendResult {
+  return computeEligibleRecommendations(outcomes, nowMs, { ...opts, hostAllowedUnavailable: true });
 }
