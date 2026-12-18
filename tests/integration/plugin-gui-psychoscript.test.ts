@@ -40,11 +40,12 @@ function makeSignal(): FakeSignal {
 function loadGui(options: {
   readonly pluginOptions?: Record<string, unknown>;
   readonly rpc?: (rpcId: string, method: string) => Promise<unknown>;
-}): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[] } {
+}): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[]; dispose: () => void } {
   const source = readFileSync(join(process.cwd(), "packages", "opencode-plugin", "gui", "init.js"), "utf8");
   const pills: PillSpec[] = [];
   const calls: HostCall[] = [];
   const runDelays: number[] = [];
+  const disposing: Array<() => void> = [];
   let setup: ((ctx: unknown) => void) | undefined;
   const pluginModule = {
     defineWindow: (fn: (ctx: unknown) => void) => {
@@ -62,7 +63,7 @@ function loadGui(options: {
       },
     }),
     CreateSignal: makeSignal,
-    Disposing: { Connect: () => {} },
+    Disposing: { Connect: (cb: () => void) => { disposing.push(cb); } },
     AddComposerPill: (spec: PillSpec) => { pills.push(spec); },
   };
   const moduleRecord = { exports: {} as unknown };
@@ -76,7 +77,7 @@ function loadGui(options: {
   vm.runInNewContext(source, sandbox, { filename: "gui/init.js" });
   assert.ok(setup, "gui/init.js did not export a window half");
   setup(ctx);
-  return { pills, calls, runDelays };
+  return { pills, calls, runDelays, dispose: () => { for (const cb of disposing) cb(); } };
 }
 
 function indicatorState(windows: Array<{ key: string; bound: string }>): Record<string, unknown> {
@@ -143,5 +144,22 @@ describe("Psychoscript GUI pill", () => {
     await flush();
     const launches = on.calls.filter((c) => c.rpcId === "modeltally-observer" && c.method === "launch");
     assert.equal(launches.length, 1);
+  });
+
+  test("observer close is sent directly on dispose, not queued", async () => {
+    const gui = loadGui({
+      pluginOptions: { observationEnabled: true },
+      rpc: async (rpcId) => (rpcId === "modeltally-observer" ? { ok: true } : indicatorState([])),
+    });
+    await flush();
+    assert.equal(gui.calls.filter((c) => c.method === "launch").length, 1);
+    gui.dispose();
+    // The close call exists synchronously: it does not wait for the
+    // heartbeat queue to drain before the window disappears.
+    const closes = gui.calls.filter((c) => c.rpcId === "modeltally-observer" && c.method === "close");
+    assert.equal(closes.length, 1);
+    const payload = closes[0]?.payload as { input?: { launchId?: unknown; atMs?: unknown } };
+    assert.equal(typeof payload.input?.launchId, "string");
+    assert.equal(typeof payload.input?.atMs, "number");
   });
 });

@@ -83,7 +83,13 @@ module.exports = plugin.defineWindow((ctx) => {
       ctx.Disposing.Connect(() => {
         if (disposed) return;
         disposed = true;
-        send("close", { input: { launchId, atMs: Date.now() } });
+        // Close must not wait behind a queued heartbeat: the window can
+        // be gone before the queue drains. Best-effort, fail open.
+        try {
+          void server.RpcAsync("modeltally-observer", "close", {
+            input: { launchId, atMs: Date.now() },
+          });
+        } catch { /* observer is independent of the indicator */ }
       });
     } catch { /* observer is independent of the indicator */ }
   }
