@@ -318,9 +318,11 @@ for `peak_multiplier` (separate decision, with partial pricing).
   Policies (https://opencode.ai/docs/policies/), Enterprise
   free-model blocking (https://opencode.ai/docs/enterprise/), and
   config locations/precedence (https://opencode.ai/docs/config/).
-  Today recommend inputs do not carry that host-allowed set
-  explicitly; eligibility relies on upstream host enforcement plus
-  manual application.
+  Today recommend inputs do not carry that host-allowed set.
+  Both CLI and plugin classify recommendations as `UNK` with reason
+  `host_allowed_unavailable` rather than guessing; host eligibility is
+  not verified. The owner's explicit UNK policy still applies, and
+  applying any recommendation is manual.
 - Privacy groups (owner decision, 2026-12-16) classify each model
   by two axes — retention and training use — with our own short
   labels (not industry terms; ZDR alone covers retention only):

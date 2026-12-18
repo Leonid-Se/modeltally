@@ -1640,9 +1640,11 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const root = tmpRoot();
     const sidecarPath = join(root, "journal-sidecar.db");
     const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+    const configPath = join(root, "recommend.json");
+    writeFileSync(configPath, JSON.stringify({ privacy: { groups: { UNK: "advise" } } }));
     const run = (args: string[]) =>
       JSON.parse(
-        execFileSync(process.execPath, [cliPath, ...args, "--sidecar", sidecarPath], {
+        execFileSync(process.execPath, [cliPath, ...args, "--sidecar", sidecarPath, "--config", configPath], {
           encoding: "utf8",
           env: { ...process.env, MODELTALLY_GO_API_KEY: "" },
         }),
@@ -1730,15 +1732,15 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const byDefault = run(["recommend", "--task-class", "coding"]) as unknown as Rec;
     assert.equal(byDefault.groups.length, 0);
     assert.equal(byDefault.deniedGroups.length, 2);
-    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "trainy")?.privacy?.group, "TRN");
+    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "trainy")?.privacy?.group, "UNK");
     assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "mystery")?.privacy?.group, "UNK");
     const configPath = join(root, "modeltally.jsonc");
     writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "shadow", UNK: "advise" } } }));
     const configured = run(["recommend", "--task-class", "coding", "--config", configPath]) as unknown as Rec;
     assert.equal(configured.deniedGroups.length, 0);
     const trainy = configured.groups.find((g) => g.modelId === "trainy");
-    assert.equal(trainy?.status, "shadow");
-    assert.equal(trainy?.privacy?.reason, "policy_shadow");
+    assert.equal(trainy?.status, "advise");
+    assert.equal(trainy?.privacy?.group, "UNK");
     assert.equal(configured.groups.find((g) => g.modelId === "mystery")?.status, "advise");
     writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "allow" } } }));
     assert.throws(
@@ -1997,7 +1999,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const target = openSidecar(targetPath, { create: true });
     try {
       target.database.transaction((tx) => target.store.importTables(tx, payload));
-      const snaps = target.database.transaction((tx) => target.store.listSnapshots(tx));
+      const snaps = target.database.transaction((tx) => target.store.listArchivedSnapshots(tx));
       // Dropped, not guessed: extra must NOT resolve to the ZDR+
       // canonical entry; payload/canonical exact ids still work.
       assert.equal(privacyAttributesFor(snaps, "opencode-go", "extra").group, "UNK");
@@ -2053,7 +2055,7 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const target = openSidecar(join(root, "alias-history-target.db"), { create: true });
     try {
       target.database.transaction((tx) => target.store.importTables(tx, payload));
-      const snaps = target.database.transaction((tx) => target.store.listSnapshots(tx));
+      const snaps = target.database.transaction((tx) => target.store.listArchivedSnapshots(tx));
       assert.equal(snaps.length, 2);
       assert.equal(privacyAttributesFor(snaps, "opencode-go", "second").group, "ZDR-");
       assert.equal(privacyAttributesFor(snaps, "opencode-go", "payload").group, "ZDR-");
@@ -2195,12 +2197,12 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     db.prepare("UPDATE model_outcome SET recorded_at = ?").run(Date.now() - 1100 * 86400_000);
     db.close();
     const rec = run(["recommend", "--task-class", "coding", "--sidecar", sidecarPath]) as {
-      groups: Array<{ status: string; successRatePercentScaled: string; effectiveTotalScaled: string }>;
+      deniedGroups: Array<{ privacy: { rankingStatus: string }; successRatePercentScaled: string; effectiveTotalScaled: string }>;
     };
-    assert.equal(rec.groups.length, 1);
-    assert.equal(rec.groups[0]?.effectiveTotalScaled, "0");
-    assert.equal(rec.groups[0]?.successRatePercentScaled, "0");
-    assert.equal(rec.groups[0]?.status, "shadow");
+    assert.equal(rec.deniedGroups.length, 1);
+    assert.equal(rec.deniedGroups[0]?.effectiveTotalScaled, "0");
+    assert.equal(rec.deniedGroups[0]?.successRatePercentScaled, "0");
+    assert.equal(rec.deniedGroups[0]?.privacy.rankingStatus, "shadow");
   });
 
   test("concurrent first opens of a fresh sidecar do not race schema init", async () => {
@@ -2419,21 +2421,21 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     ]);
     const rec = run(["recommend", "--sidecar", sidecarPath]) as {
       autoSignals: string;
-      groups: Array<{
+      deniedGroups: Array<{
         successes: number; failures: number; status: string;
         sources: { manual: number; automatic: number };
       }>;
     };
     assert.equal(rec.autoSignals, "collected");
-    assert.equal(rec.groups.length, 1);
-    assert.equal(rec.groups[0]?.successes, 1);
-    assert.equal(rec.groups[0]?.failures, 1);
-    assert.deepEqual(rec.groups[0]?.sources, { manual: 1, automatic: 1 });
+    assert.equal(rec.deniedGroups.length, 1);
+    assert.equal(rec.deniedGroups[0]?.successes, 1);
+    assert.equal(rec.deniedGroups[0]?.failures, 1);
+    assert.deepEqual(rec.deniedGroups[0]?.sources, { manual: 1, automatic: 1 });
     const manualOnly = run(["recommend", "--manual-only", "--sidecar", sidecarPath]) as {
-      groups: Array<{ failures: number; sources: { manual: number; automatic: number } }>;
+      deniedGroups: Array<{ failures: number; sources: { manual: number; automatic: number } }>;
     };
-    assert.equal(manualOnly.groups[0]?.failures, 0);
-    assert.deepEqual(manualOnly.groups[0]?.sources, { manual: 1, automatic: 0 });
+    assert.equal(manualOnly.deniedGroups[0]?.failures, 0);
+    assert.deepEqual(manualOnly.deniedGroups[0]?.sources, { manual: 1, automatic: 0 });
     // Retraction: when the error parts later complete successfully,
     // recompute withdraws the tool-error signal (repeat remains).
     const src = new DatabaseSync(sourcePath);

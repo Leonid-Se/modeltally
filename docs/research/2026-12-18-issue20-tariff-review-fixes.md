@@ -126,8 +126,8 @@ separate live approval) is required before using an existing dev DB.
 
 | Priority | Gap | Notes |
 |---|---|---|
-| P1 | Recommendations do not know host-allowed models; CLI passes `providerAliases`, plugin status does not (privacy classification may differ). | Owner must define host-allowed source/behavior. |
-| P1 | Import trust is per data type: imported `price_rate`/`model_privacy` feed active snapshots; archive for viewing vs trusted restore are not separated. | Owner decision needed. |
+| P1 | Recommendations lack a common host-allowed input. | Both entry points now return explicit `UNK/host_allowed_unavailable`; host policy itself remains unverified. |
+| P1 | Imported snapshot children previously fed active snapshots. | New imports are archived locally by default; `catalog trust --snapshot <id>` activates a chosen snapshot. Existing pre-fix imports cannot be distinguished automatically. |
 | P2 | Env Go key not bound to origin for custom HTTPS endpoints (D13). | Owner must define custom endpoint/env policy. |
 | P2 | No measurable decision → outcome → recommendation loop (D9/B1/B4/B6/B14): manual marks without messageId, auto signals lack positive evidence/task class, cold-start ranking. | Needs decision identity/outcome contract first. |
 | P2 | Partial `/usage` is dropped at the adapter boundary when a required window is absent; reconcile uses only Go denominators (B7/B8). | Medium/high cost. |

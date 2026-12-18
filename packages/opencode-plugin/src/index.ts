@@ -27,7 +27,7 @@ import {
   type GateSnapshotResult,
 } from "../../../src/core/quota-gate.js";
 import {
-  computeEligibleRecommendations,
+  computeHostRecommendations,
   type DeniedRecommendGroup,
 } from "../../../src/core/privacy.js";
 import type { RecommendGroup } from "../../../src/core/recommend.js";
@@ -38,8 +38,8 @@ import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
 import { hasShowableIndicatorWindow, indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
-import { validateOptions, SUPPORTED_HOST_VERSION, type ResolvedConfig } from "./options.js";
-export { validateOptions, SUPPORTED_HOST_VERSION } from "./options.js";
+import { validateOptions, SUPPORTED_HOST_VERSION, isSupportedHostVersion, type ResolvedConfig } from "./options.js";
+export { validateOptions, SUPPORTED_HOST_VERSION, isSupportedHostVersion } from "./options.js";
 const ENTRY_KEY = "modeltally-quota";
 const NEGATIVE_CACHE_MS = 60_000;
 const KEY_MEMO_MS = 60_000;
@@ -143,13 +143,14 @@ export default Plugin.define({
     const validated = validateOptions(optionsUnknown);
     const config: ResolvedConfig | undefined = "error" in validated ? undefined : validated;
     const hostVersion = ctx.app.version;
+    const hostSupported = isSupportedHostVersion(hostVersion);
     let inertReason: string | undefined =
-      hostVersion !== SUPPORTED_HOST_VERSION
+      !hostSupported
         ? `unsupported host version ${hostVersion} (tested ${SUPPORTED_HOST_VERSION})`
         : config === undefined
           ? `invalid options: ${"error" in validated ? validated.error : "unknown"}`
           : undefined;
-    let inertKind = hostVersion !== SUPPORTED_HOST_VERSION ? "unsupported_host_version" : "invalid_options";
+    let inertKind = !hostSupported ? "unsupported_host_version" : "invalid_options";
     if (inertReason === undefined && config?.goUrl !== undefined) {
       try {
         assertSafeGoUsageUrl(config.goUrl);
@@ -559,7 +560,7 @@ export default Plugin.define({
     // policy); on a supported host, off/invalid configurations
     // still publish their explicit off/inert payloads (D2).
     let rpcRegistrationError: { kind: string } | undefined;
-    if (hostVersion === SUPPORTED_HOST_VERSION) {
+    if (hostSupported) {
       try {
         const rpc = (ctx as { rpc?: { register?: unknown } }).rpc;
         if (typeof rpc?.register !== "function") {
@@ -683,7 +684,7 @@ export default Plugin.define({
             outcomes: opened.store.listOutcomes(tx, 100_001),
             snapshots: opened.store.listLatestSnapshots(tx),
           }));
-          const r = computeEligibleRecommendations(outcomes, Date.now(), {
+          const r = computeHostRecommendations(outcomes, Date.now(), {
             snapshots,
             ...(config?.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
           });
