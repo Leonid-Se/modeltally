@@ -299,13 +299,15 @@ export default Plugin.define({
       return { evaluation, appended };
     }
 
-    async function writeEntry(sessionID: string, state: EntryState): Promise<void> {
+    async function writeEntry(sessionID: string, state: EntryState): Promise<boolean> {
       const { generation, value } = state;
       state.pending += 1;
+      let written = false;
       try {
         const entry = ctx.session.instructions.entry;
         if (value === undefined) await entry.remove({ sessionID, key: ENTRY_KEY });
         else await entry.put({ sessionID, key: ENTRY_KEY, value });
+        written = true;
       } catch {
         // Entry I/O is best-effort and does not change the gate outcome.
       } finally {
@@ -315,6 +317,7 @@ export default Plugin.define({
         if (state.generation !== generation) void writeEntry(sessionID, state);
         if (state.pending === 0 && state.value === undefined) entries.delete(sessionID);
       }
+      return written;
     }
 
     function boundedEntry(
@@ -343,7 +346,12 @@ export default Plugin.define({
         state.entryKey = dedupeKey;
       }
       entries.set(sessionID, state);
-      return budget.wait(writeEntry(sessionID, state));
+      const written = writeEntry(sessionID, state);
+      // A failed put was not delivered: forget the dedupe key so the
+      // next step retries instead of treating the warning as shown.
+      return budget.wait(written.then((ok) => {
+        if (!ok && state.entryKey === dedupeKey) state.entryKey = undefined;
+      }));
     }
 
     // User-facing surface (§4.4 fallback): a synthetic notice lands in

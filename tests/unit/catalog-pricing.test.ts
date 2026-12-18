@@ -706,6 +706,45 @@ describe("snapshot selection, diff, staleness", () => {
     assert.equal(snapshotInEffectAt([b, a], FETCHED_AT)?.id, b.id);
   });
 
+  test("priceMessage resolves equal fetch times by snapshot id, not input order", () => {
+    const snapshot = (id: string, rate: number): CatalogSnapshot => ({
+      id: asUlid(id),
+      sourceKind: "zen",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: `hash-${id}`,
+      models: [{
+        providerId: "opencode",
+        modelId: "m1",
+        aliases: [],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(rate),
+          tierMinContextTokens: 0,
+        }],
+        timeMultipliers: [],
+      }],
+    });
+    const a = snapshot("01ARZ3NDEKTSV4RRFFQ69G5FAV", 1_000_000);
+    const b = snapshot("01ARZ3NDEKTSV4RRFFQ69G5FBV", 2_000_000);
+    const call = (snapshots: CatalogSnapshot[]) => priceMessage({
+      counts: [tokenCount("input", "tokens", 1n)],
+      timestampMs: FETCHED_AT,
+      providerId: "opencode",
+      modelId: "m1",
+      snapshots,
+      options: { reasoningUsesOutputRate: false },
+    });
+    const ab = call([a, b]);
+    const ba = call([b, a]);
+    assert.equal(ab.status, "priced");
+    assert.equal(ba.status, "priced");
+    if (ab.status === "priced" && ba.status === "priced") {
+      assert.equal(ab.lines[0]?.rateUsdMicrosPerMillionTokens, 2_000_000n);
+      assert.equal(ba.lines[0]?.rateUsdMicrosPerMillionTokens, 2_000_000n);
+    }
+  });
+
   test("diff reports added/removed/changed models", () => {
     const before = loadGoFixture();
     const after: CatalogSnapshot = {

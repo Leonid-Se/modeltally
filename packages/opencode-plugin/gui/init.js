@@ -48,8 +48,25 @@ function isState(value) {
   );
 }
 
+// Same host contract as the server half: 2.6.1 or newer within major 2
+// (a later major is newer, an earlier one is not).
+function supportedHostVersion(version) {
+  const parse = (v) => String(v).split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const [maxMajor = 0, maxMinor = 0, maxPatch = 0] = parse("2.6.1");
+  const [major = 0, minor = 0, patch = 0] = parse(version);
+  if (major !== maxMajor) return major > maxMajor;
+  if (minor !== maxMinor) return minor > maxMinor;
+  return patch >= maxPatch;
+}
+
 module.exports = plugin.defineWindow((ctx) => {
   const raw = ctx.options || {};
+  // The window half must also stay inert on an unsupported host; an
+  // unavailable version is not proof of incompatibility, so it proceeds.
+  try {
+    const hostVersion = String(ctx.GetService("App").Version ?? "");
+    if (hostVersion !== "" && !supportedHostVersion(hostVersion)) return;
+  } catch { /* older host without the App service */ }
   if (raw.observationEnabled === true) {
     try {
       const server = ctx.GetService("Server");

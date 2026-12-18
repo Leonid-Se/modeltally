@@ -382,5 +382,24 @@ describe("catalog URL sanitization", () => {
         text: async () => " ".repeat(CATALOG_MAX_BYTES + 1),
       }),
     }), /exceeded/);
+    // With a streaming body the cap is enforced while reading, never by
+    // buffering the whole text first.
+    let textRead = false;
+    await assert.rejects(fetchCatalogSnapshot({
+      sourceKind: "go",
+      url: "https://example.com/v1/models",
+      fetchedAtMs: 1000,
+      fetchFn: async () => ({
+        ok: true, status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(CATALOG_MAX_BYTES + 1));
+            controller.close();
+          },
+        }),
+        text: async () => { textRead = true; return ""; },
+      }),
+    }), /exceeded/);
+    assert.equal(textRead, false);
   });
 });

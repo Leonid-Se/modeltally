@@ -4463,12 +4463,12 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
     }
     const database = new DatabaseAdapter(db, options.readOnly === true);
     const store = new SqliteSidecar(db, options.retention);
-    if (options.create && options.readOnly !== true) {
+    if (options.readOnly !== true) {
       // Owner-only file mode where the platform has one (Windows keeps
       // inherited ACLs and ignores this).
       if (process.platform !== "win32") chmodSync(path, 0o600);
-      // Retention is enforced on every write-open too, not only when a
-      // new blob happens to be inserted.
+      // Retention is enforced on every write-open, not only when a new
+      // blob happens to be inserted (the observer opens with create:false).
       database.transaction((tx) => store.evictPayloadBlobs(tx, Date.now()));
     }
     const port: SidecarStoragePort = {

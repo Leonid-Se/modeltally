@@ -53,6 +53,7 @@ interface FixtureState {
   readonly hooks: CapturedHook[];
   readonly entries: Map<string, string>;
   entryPuts: number;
+  failEntryPut?: boolean;
   readonly removed: string[];
   readonly synthetics: Array<{ sessionID: string; text: string; description?: string; delivery?: string; resume?: boolean }>;
   readonly tools: Map<string, FakeToolDef>;
@@ -174,6 +175,7 @@ async function setupFixture(
         entry: {
           put: async ({ sessionID, value }: { sessionID: string; key: string; value: string }) => {
             state.entryPuts += 1;
+            if (state.failEntryPut === true) throw new Error("entry down");
             await state.putDelay;
             if (state.hangEntry === true) {
               await new Promise<never>(() => {});
@@ -1035,6 +1037,29 @@ describe("plugin gate wiring (fake ctx)", () => {
       // cause another entry write.
       await scoped.cb(fakeEvent());
       assert.equal(fx.entryPuts, afterFirst);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("a failed entry put is retried instead of treated as delivered", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      fx.failEntryPut = true;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      const first = fx.entryPuts;
+      assert.ok(first >= 1);
+      // Same warning state, but the previous put failed: retry.
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entryPuts, first + 1);
+      fx.failEntryPut = false;
+      await scoped.cb(fakeEvent());
+      const delivered = fx.entryPuts;
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entryPuts, delivered);
     } finally {
       fx.cleanup();
     }

@@ -199,9 +199,11 @@ function openCli(args: Args): {
   const commandName = args.positionals[0] ?? "";
   const subName = args.positionals[1] ?? "";
   const isRecommend = commandName === "recommend";
+  const isApproveDryRun = commandName === "tariff" && subName === "approve" && hasFlag(args, "dry-run");
   const dryRunReadOnly =
     hasFlag(args, "dry-run") &&
-    (commandName === "ingest" || commandName === "sync" || (commandName === "signals" && subName === "compute"));
+    (commandName === "ingest" || commandName === "sync" ||
+      (commandName === "signals" && subName === "compute") || isApproveDryRun);
   const retention = config.retention === undefined
     ? undefined
     : {
@@ -224,7 +226,8 @@ function openCli(args: Args): {
       create: false, readOnly: true, ...(retention !== undefined ? { retention } : {}),
     });
     const existing = opened.database.transaction((tx) => opened.store.deviceId(tx));
-    if (existing === undefined && !isRecommend) {
+    // recommend and a dry-run approval do not need a device identity.
+    if (existing === undefined && !isRecommend && !isApproveDryRun) {
       opened.database.close();
       throw new Error(
         "dry-run: sidecar has no device identity (nothing written; run a normal command first)",

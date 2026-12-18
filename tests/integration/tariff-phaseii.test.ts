@@ -189,7 +189,8 @@ describe("phase ii payload blobs, observations and retention", () => {
       first.database.close();
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
-    const second = openSidecar(path, { create: true, retention: { ttlMs: 1 } });
+    // create:false is still a write-open (the observer's path).
+    const second = openSidecar(path, { create: false, retention: { ttlMs: 1 } });
     try {
       assert.equal(second.database.transaction((tx) =>
         tx.queryOne("SELECT COUNT(*) AS c FROM payload_blob", [], (r) => Number(r["c"]))), 0);
@@ -1666,6 +1667,8 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
         opened.database.transaction((tx) => opened.store.listRuleAssertions(tx)).map((r) => r.id),
         ["imported"],
       );
+      // A dry run is read-only: no device row and no retention write.
+      assert.equal(opened.database.transaction((tx) => opened.store.deviceId(tx)), undefined);
       const approved = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" })) as {
         assertionId: string; approvedRuleId: string;
       };

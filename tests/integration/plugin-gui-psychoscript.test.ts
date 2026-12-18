@@ -40,6 +40,7 @@ function makeSignal(): FakeSignal {
 function loadGui(options: {
   readonly pluginOptions?: Record<string, unknown>;
   readonly rpc?: (rpcId: string, method: string) => Promise<unknown>;
+  readonly hostVersion?: string;
 }): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[]; dispose: () => void } {
   const source = readFileSync(join(process.cwd(), "packages", "opencode-plugin", "gui", "init.js"), "utf8");
   const pills: PillSpec[] = [];
@@ -55,13 +56,15 @@ function loadGui(options: {
   };
   const ctx = {
     options: options.pluginOptions ?? {},
-    GetService: () => ({
-      RpcAsync: async (rpcId: string, method: string, payload: unknown) => {
-        calls.push({ rpcId, method, payload });
-        const json = options.rpc !== undefined ? await options.rpc(rpcId, method) : undefined;
-        return json === undefined ? { ok: false } : { ok: true, json };
-      },
-    }),
+    GetService: (name: string) => (name === "App"
+      ? { Version: options.hostVersion ?? "2.6.4" }
+      : {
+          RpcAsync: async (rpcId: string, method: string, payload: unknown) => {
+            calls.push({ rpcId, method, payload });
+            const json = options.rpc !== undefined ? await options.rpc(rpcId, method) : undefined;
+            return json === undefined ? { ok: false } : { ok: true, json };
+          },
+        }),
     CreateSignal: makeSignal,
     Disposing: { Connect: (cb: () => void) => { disposing.push(cb); } },
     AddComposerPill: (spec: PillSpec) => { pills.push(spec); },
@@ -133,6 +136,16 @@ describe("Psychoscript GUI pill", () => {
     }
     // Icon colour follows the bound against the thresholds.
     assert.deepEqual(shown.rows?.map((r) => r.tone), ["success", "warning", "danger"]);
+  });
+
+  test("the window half stays inert on an unsupported host", async () => {
+    const old = loadGui({ hostVersion: "2.5.9" });
+    await flush();
+    assert.equal(old.pills.length, 0);
+    assert.equal(old.calls.length, 0);
+    const nextMajor = loadGui({ hostVersion: "3.0.0" });
+    await flush();
+    assert.equal(nextMajor.pills.length, 1);
   });
 
   test("a failed RPC shows explicit unknown with a status row, never a wrong value", async () => {

@@ -158,8 +158,36 @@ export type FetchFunction = (
   ok: boolean;
   status: number;
   headers?: { get(name: string): string | null };
+  /** Present on real fetch responses; lets the caller cap while reading. */
+  body?: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
 }>;
+
+/** Read at most CATALOG_MAX_BYTES, streaming when the response allows it. */
+async function readBoundedText(res: Awaited<ReturnType<FetchFunction>>): Promise<string> {
+  const body = res.body;
+  if (body !== undefined && body !== null && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > CATALOG_MAX_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`catalog: response exceeded ${CATALOG_MAX_BYTES} bytes`);
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > CATALOG_MAX_BYTES) {
+    throw new Error(`catalog: response exceeded ${CATALOG_MAX_BYTES} bytes`);
+  }
+  return text;
+}
 
 export async function fetchCatalogSnapshot(input: {
   readonly sourceKind: CatalogSourceKind;
@@ -172,6 +200,8 @@ export async function fetchCatalogSnapshot(input: {
   const recordedUrl = sanitizeRecordedUrl(url);
   const fetchFn = input.fetchFn ?? (fetch as unknown as FetchFunction);
   const origin = new URL(url).origin;
+  // One deadline for the whole fetch, redirects included.
+  const deadlineMs = Date.now() + CATALOG_FETCH_TIMEOUT_MS;
   let current = url;
   let res!: Awaited<ReturnType<FetchFunction>>;
   for (let redirects = 0; ; redirects++) {
@@ -181,7 +211,7 @@ export async function fetchCatalogSnapshot(input: {
     res = await fetchFn(current, {
       headers: { accept: "application/json" },
       redirect: "manual",
-      signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
     });
     if (res.status < 300 || res.status >= 400) break;
     const location = res.headers?.get("location");
@@ -199,10 +229,7 @@ export async function fetchCatalogSnapshot(input: {
   if (!res.ok) {
     throw new Error(`catalog: GET ${recordedUrl} failed with HTTP ${res.status}`);
   }
-  const text = await res.text();
-  if (Buffer.byteLength(text, "utf8") > CATALOG_MAX_BYTES) {
-    throw new Error(`catalog: GET ${recordedUrl} exceeded ${CATALOG_MAX_BYTES} bytes`);
-  }
+  const text = await readBoundedText(res);
   const contentHash = createHash("sha256").update(text).digest("hex");
   let payload: unknown;
   try {

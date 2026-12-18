@@ -348,7 +348,11 @@ export function priceMessage(input: {
   // of borrowing another catalog.
   const eligibleAll = [...input.snapshots]
     .filter((s) => latestMode || s.fetchedAtMs <= input.timestampMs)
-    .sort((a, b) => b.fetchedAtMs - a.fetchedAtMs);
+    // Newest first; equal fetch times resolve by id (higher first), never
+    // by the order the caller happened to pass snapshots in.
+    .sort((a, b) =>
+      b.fetchedAtMs - a.fetchedAtMs ||
+      (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
   const ownSource = sourceKindForProvider(input.providerId);
   const ownGroup = eligibleAll.filter((s) => s.sourceKind === ownSource);
   const otherGroup = eligibleAll.filter((s) => s.sourceKind !== ownSource);
