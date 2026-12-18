@@ -190,13 +190,17 @@ export function runPricing(input: {
             unknownLines: [],
           });
           const active = input.store.activeFact(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION);
+          // A head from an earlier generation is still a head of this
+          // revision/basis: the new fact supersedes it, so generations
+          // never leave two independent heads in one scope.
+          const previousHead = active ?? input.store.activeFact(tx, rev.revisionId, result.pricingBasis);
           // If the previous fact was retracted by an unknown attempt, a
           // restored price supersedes that retracted fact (new identity),
           // so the old retraction cannot keep hiding the calculation.
-          const retractedRestored = active === undefined
+          const retractedRestored = previousHead === undefined
             ? input.store.retractedFactId(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION)
             : undefined;
-          const supersedesRestored = active?.factId ?? retractedRestored;
+          const supersedesRestored = previousHead?.factId ?? retractedRestored;
           if (
             active !== undefined &&
             active.exactScaledUsd === result.exactScaledUsd &&
@@ -221,7 +225,7 @@ export function runPricing(input: {
             });
             if (inserted) {
               priced++;
-              if (active !== undefined) superseded++;
+              if (previousHead !== undefined) superseded++;
               if (planVersion !== undefined) plansPriced++;
             } else {
               skipped++;
@@ -235,10 +239,11 @@ export function runPricing(input: {
             unknownLines: result.unknownLines,
           });
           const active = input.store.activeFact(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION);
-          const retractedRestored = active === undefined
+          const previousHead = active ?? input.store.activeFact(tx, rev.revisionId, result.pricingBasis);
+          const retractedRestored = previousHead === undefined
             ? input.store.retractedFactId(tx, rev.revisionId, result.pricingBasis, PRICE_GENERATION)
             : undefined;
-          const supersedesRestored = active?.factId ?? retractedRestored;
+          const supersedesRestored = previousHead?.factId ?? retractedRestored;
           if (
             active !== undefined &&
             active.exactScaledUsd === result.knownExactScaledUsd &&
@@ -263,7 +268,7 @@ export function runPricing(input: {
             });
             if (inserted) {
               partial++;
-              if (active !== undefined) superseded++;
+              if (previousHead !== undefined) superseded++;
               for (const u of result.unknownLines) {
                 const key = `${u.kind}:${u.unit}`;
                 partialUnknownByKind[key] = (partialUnknownByKind[key] ?? 0) + 1;

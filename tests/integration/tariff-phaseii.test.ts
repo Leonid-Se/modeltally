@@ -1415,6 +1415,7 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       assert.equal(run().priced, 1);
       // Replace the current fact with an equivalent one from a previous
       // calculation generation (identity computed under that stamp).
+      let oldFactId = "";
       opened.database.transaction((tx) => {
         const row = tx.queryOne("SELECT * FROM msg_cost", [], (r) => ({ ...r }))!;
         tx.execute("DELETE FROM msg_cost");
@@ -1429,10 +1430,23 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
           recordedAtMs: Number(row["priced_at"]),
           acceptedAtMs: Number(row["accepted_at"]),
         });
+        oldFactId = String(tx.queryOne(
+          "SELECT fact_id FROM msg_cost WHERE algo_version = 'pricegen-old'", [], (r) => r["fact_id"]));
       });
       const second = run();
       assert.equal(second.priced, 1);
       assert.equal(second.skippedAlreadyPriced, 0);
+      assert.equal(second.superseded, 1);
+      // One head only: the new fact supersedes the old-generation one,
+      // so the report selector cannot see two independent heads.
+      const head = opened.database.transaction((tx) => ({
+        active: opened.store.activeFact(tx, "rev-1", "at_time"),
+        supersedes: tx.queryOne("SELECT supersedes_fact_id FROM msg_cost WHERE algo_version = ?",
+          [PRICE_GENERATION], (r) => r["supersedes_fact_id"]),
+      }));
+      assert.equal(head.supersedes, oldFactId);
+      assert.ok(head.active);
+      assert.notEqual(head.active?.factId, oldFactId);
       const generations = opened.database.transaction((tx) =>
         tx.query("SELECT algo_version, COUNT(*) AS c FROM msg_cost GROUP BY algo_version", [], (r) => ({ ...r })),
       );
