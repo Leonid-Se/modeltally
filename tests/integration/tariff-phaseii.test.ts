@@ -77,6 +77,44 @@ describe("phase ii payload blobs, observations and retention", () => {
     }
   });
 
+  test("owner retention limits override the core defaults", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "retention-config.db"), {
+      create: true,
+      retention: { maxBlobBytes: 4, ttlMs: 1000, budgetBytes: 4 },
+    });
+    try {
+      const now = Date.now();
+      const first = sha("abcd");
+      const second = sha("efgh");
+      opened.database.transaction((tx) => {
+        assert.throws(() => opened.store.insertPayloadBlob(tx, {
+          contentHash: sha("abcde"), mediaType: "application/json",
+          bytes: new TextEncoder().encode("abcde"), createdAtMs: now,
+        }), /exceeds 4 bytes/);
+        assert.equal(opened.store.insertPayloadBlob(tx, {
+          contentHash: first, mediaType: "application/json",
+          bytes: new TextEncoder().encode("abcd"), createdAtMs: now,
+        }), true);
+        const row = tx.queryOne("SELECT retention_expires_at FROM payload_blob WHERE id = ?",
+          [first], (r) => r);
+        assert.equal(Number(row?.["retention_expires_at"]), now + 1000);
+        assert.equal(opened.store.insertPayloadBlob(tx, {
+          contentHash: second, mediaType: "application/json",
+          bytes: new TextEncoder().encode("efgh"), createdAtMs: now + 1,
+        }), true);
+        // The 4-byte budget evicts the oldest blob, not the new one.
+        const ids = tx.query("SELECT id FROM payload_blob ORDER BY id", [], (r) => String(r["id"]));
+        assert.deepEqual(ids, [second]);
+      });
+      assert.throws(() => openSidecar(join(root, "bad-retention.db"), {
+        create: true, retention: { ttlMs: -1 },
+      }), /retention/);
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("observation retry and re-import preserve evicted local availability", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retry.db"), { create: true });

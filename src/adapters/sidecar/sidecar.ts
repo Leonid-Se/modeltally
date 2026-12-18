@@ -40,6 +40,7 @@ import type {
   AssistantSignalFact,
 } from "../../core/ports.js";
 import type {
+  RetentionLimits,
   SidecarDatabase,
   SidecarStorageOptions,
   SidecarStoragePort,
@@ -448,7 +449,16 @@ export function computeFactIdentity(input: {
 type AnyRow = Record<string, SqlValue>;
 
 export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly retention: RetentionLimits = {},
+  ) {
+    for (const [name, value] of Object.entries(retention)) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        throw new RangeError(`sidecar: retention ${name} must be a non-negative safe integer`);
+      }
+    }
+  }
 
   private all(tx: StorageTransaction, sql: string, params: readonly SqlValue[] = []): AnyRow[] {
     return tx.query(sql, params, (row) => ({ ...row }));
@@ -1702,8 +1712,10 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   insertPayloadBlob(tx: StorageTransaction, input: PayloadBlobInput): boolean {
-    if (input.bytes.length > PAYLOAD_BLOB_MAX_BYTES) {
-      throw new Error(`sidecar: payload blob exceeds ${PAYLOAD_BLOB_MAX_BYTES} bytes`);
+    const maxBlobBytes = this.retention.maxBlobBytes ?? PAYLOAD_BLOB_MAX_BYTES;
+    const ttlMs = this.retention.ttlMs ?? PAYLOAD_BLOB_TTL_MS;
+    if (input.bytes.length > maxBlobBytes) {
+      throw new Error(`sidecar: payload blob exceeds ${maxBlobBytes} bytes`);
     }
     const digest = createHash("sha256").update(input.bytes).digest("hex");
     if (digest !== input.contentHash) {
@@ -1723,7 +1735,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         // Metadata-only row (e.g. from import): filling the actual
         // bytes (hash-checked above) makes it validated payload.
         const restoredAt = Date.now();
-        const expiresAt = input.retentionExpiresAtMs ?? restoredAt + PAYLOAD_BLOB_TTL_MS;
+        const expiresAt = input.retentionExpiresAtMs ?? restoredAt + ttlMs;
         if (expiresAt <= restoredAt) return false;
         tx.execute(
           "UPDATE payload_blob SET data = ?, created_at = ?, retention_expires_at = ? WHERE id = ?",
@@ -1738,7 +1750,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       }
       return false;
     }
-    const expiresAt = input.retentionExpiresAtMs ?? input.createdAtMs + PAYLOAD_BLOB_TTL_MS;
+    const expiresAt = input.retentionExpiresAtMs ?? input.createdAtMs + ttlMs;
     tx.execute(
       `INSERT INTO payload_blob(id, content_hash, byte_size, media_type, redacted, data, created_at, retention_expires_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1796,7 +1808,8 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         ? { retentionExpiresAtMs: Number(r["retention_expires_at"]) }
         : {}),
     }));
-    const evict = planPayloadBlobEvictions(metas, nowMs);
+    const evict = planPayloadBlobEvictions(metas, nowMs,
+      this.retention.budgetBytes !== undefined ? { budgetBytes: this.retention.budgetBytes } : undefined);
     for (const id of evict) {
       tx.execute("UPDATE observation SET payload_blob_id = NULL WHERE payload_blob_id = ?", [id]);
       tx.execute("DELETE FROM payload_blob WHERE id = ?", [id]);
@@ -4200,7 +4213,7 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
       throw new Error("sidecar: failed to enable foreign_keys enforcement");
     }
     const database = new DatabaseAdapter(db, options.readOnly === true);
-    const store = new SqliteSidecar(db);
+    const store = new SqliteSidecar(db, options.retention);
     const port: SidecarStoragePort = {
       open: (p, o) => openSidecar(p, o).database,
     };

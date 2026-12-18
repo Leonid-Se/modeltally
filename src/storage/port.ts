@@ -29,11 +29,23 @@ export interface SidecarDatabase {
   close(): void;
 }
 
+/** Owner-tunable payload retention; omitted values use the core defaults. */
+export interface RetentionLimits {
+  /** Maximum stored bytes for one payload blob. */
+  readonly maxBlobBytes?: number;
+  /** Lifetime of a stored payload blob. */
+  readonly ttlMs?: number;
+  /** Total byte budget for live payload blobs. */
+  readonly budgetBytes?: number;
+}
+
 export interface SidecarStorageOptions {
   /** Create the database file and schema tables when missing. */
   readonly create: boolean;
   /** Open read-only where the sidecar is only being inspected. */
   readonly readOnly?: boolean;
+  /** Payload retention limits for writes through this handle. */
+  readonly retention?: RetentionLimits;
 }
 
 export interface SidecarStoragePort {

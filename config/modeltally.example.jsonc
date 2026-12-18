@@ -44,6 +44,15 @@
       // "UNK": "shadow"
     }
   },
+  // Payload-byte retention; omitted fields keep the core defaults.
+  "retention": {
+    // Per-blob maximum (default 4 MiB).
+    // "payloadMaxBytes": 4194304,
+    // Blob lifetime (default 90 days).
+    // "payloadTtlDays": 90,
+    // Total live-blob budget (default 512 MiB).
+    // "payloadBudgetBytes": 536870912
+  },
   "ingest": {
     // Rows per sidecar transaction chunk (default 500).
     "chunkSize": 500,

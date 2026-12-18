@@ -30,6 +30,12 @@ export interface ModeltallyConfig {
   readonly providerAliases?: Readonly<Record<string, string>>;
   /** Privacy eligibility policy for recommend (per-group levels). */
   readonly privacy?: PrivacyPolicyConfig;
+  /** Payload retention; omitted fields keep the core defaults. */
+  readonly retention?: {
+    readonly payloadMaxBytes?: number;
+    readonly payloadTtlDays?: number;
+    readonly payloadBudgetBytes?: number;
+  };
 }
 
 /** Strips // and /* *\/ comments outside string literals. */
@@ -82,6 +88,25 @@ export function loadConfig(path: string | undefined): ModeltallyConfig {
       const validated = validatePrivacyPolicyConfig(parsed.privacy);
       if ("error" in validated) throw new Error(`config: ${validated.error}`);
       parsed.privacy = validated;
+    }
+    if (parsed.retention !== undefined) {
+      const raw: unknown = parsed.retention;
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("config: retention must be an object");
+      }
+      for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+        if (key !== "payloadMaxBytes" && key !== "payloadTtlDays" && key !== "payloadBudgetBytes") {
+          throw new Error(`config: retention: unknown key ${key}`);
+        }
+        if (!Number.isSafeInteger(value) || (value as number) < 0 ||
+            (key !== "payloadBudgetBytes" && (value as number) === 0)) {
+          throw new Error(`config: retention.${key} must be a ${key === "payloadBudgetBytes" ? "non-negative" : "positive"} safe integer`);
+        }
+      }
+      const days = (raw as { payloadTtlDays?: number }).payloadTtlDays;
+      if (days !== undefined && days * 86_400_000 > Number.MAX_SAFE_INTEGER) {
+        throw new Error("config: retention.payloadTtlDays is too large");
+      }
     }
     return parsed;
   } catch (err) {

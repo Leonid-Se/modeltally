@@ -202,6 +202,16 @@ function openCli(args: Args): {
   const dryRunReadOnly =
     hasFlag(args, "dry-run") &&
     (commandName === "ingest" || commandName === "sync" || (commandName === "signals" && subName === "compute"));
+  const retention = config.retention === undefined
+    ? undefined
+    : {
+        ...(config.retention.payloadMaxBytes !== undefined
+          ? { maxBlobBytes: config.retention.payloadMaxBytes } : {}),
+        ...(config.retention.payloadTtlDays !== undefined
+          ? { ttlMs: config.retention.payloadTtlDays * 86_400_000 } : {}),
+        ...(config.retention.payloadBudgetBytes !== undefined
+          ? { budgetBytes: config.retention.payloadBudgetBytes } : {}),
+      };
   let opened: OpenedSidecar;
   let deviceId: DeviceId;
   if (isRecommend || dryRunReadOnly) {
@@ -210,7 +220,9 @@ function openCli(args: Args): {
         `${isRecommend ? "recommend" : "dry-run"}: sidecar does not exist: ${resolved.sidecarDbPath} (nothing written; run ingest first)`,
       );
     }
-    opened = openSidecar(resolved.sidecarDbPath, { create: false, readOnly: true });
+    opened = openSidecar(resolved.sidecarDbPath, {
+      create: false, readOnly: true, ...(retention !== undefined ? { retention } : {}),
+    });
     const existing = opened.database.transaction((tx) => opened.store.deviceId(tx));
     if (existing === undefined && !isRecommend) {
       opened.database.close();
@@ -222,7 +234,9 @@ function openCli(args: Args): {
     // a device row just to satisfy the return type.
     deviceId = existing ?? ("" as DeviceId);
   } else {
-    opened = openSidecar(resolved.sidecarDbPath, { create: true });
+    opened = openSidecar(resolved.sidecarDbPath, {
+      create: true, ...(retention !== undefined ? { retention } : {}),
+    });
     deviceId = ensureDevice(opened);
   }
   const staleHours = config.catalogs?.maxAgeHours ?? 24;
