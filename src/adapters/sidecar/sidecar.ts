@@ -3107,6 +3107,11 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         "interpreted_at", "recorded_at", "claimed_effective_at",
         "estimated_effective_at", "observed_before", "observed_after",
         "launched_at", "heartbeat_at", "closed_at",
+        // Time columns that drove pricing/selection when left unchecked:
+        // a NaN/string timestamp silently made a snapshot or fact
+        // ineligible instead of failing the import.
+        "time_created", "time_updated", "updated_at", "fetched_at", "last_seen_at",
+        "priced_at", "attempted_at", "shown_at", "resets_at", "enqueued_seq",
       ]);
       for (const col of cols) {
         const v = row[col];
@@ -3115,6 +3120,39 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
         }
         if (table === "payload_blob" && col === "data" && v !== null && v !== undefined && String(v) !== "") {
           throw new Error("import: payload_blob bytes are never imported (raw is not exported)");
+        }
+        // Privacy flags are tri-state: absent/null or exactly 0/1.
+        // Anything else must not be coerced (2 -> true would flip a
+        // classification toward "advise").
+        if (
+          table === "model_privacy" &&
+          (col === "training" || col === "zdr" || col === "limited_regions") &&
+          v !== null && v !== undefined &&
+          !(v === 0 || v === 1 || v === "0" || v === "1")
+        ) {
+          throw new Error(`import: model_privacy.${col} must be 0, 1 or null, got ${JSON.stringify(v)}`);
+        }
+        if (
+          table === "peak_multiplier" && col === "utc_windows" &&
+          v !== null && v !== undefined && String(v) !== ""
+        ) {
+          let parsedWindows: unknown;
+          try {
+            parsedWindows = JSON.parse(String(v));
+          } catch {
+            throw new Error("import: peak_multiplier.utc_windows is not valid JSON");
+          }
+          if (
+            !Array.isArray(parsedWindows) ||
+            !parsedWindows.every(
+              (w) =>
+                w !== null && typeof w === "object" &&
+                /^\d{2}:\d{2}$/.test(String((w as Record<string, unknown>)["start"])) &&
+                /^\d{2}:\d{2}$/.test(String((w as Record<string, unknown>)["end"])),
+            )
+          ) {
+            throw new Error("import: peak_multiplier.utc_windows must be [{start:'HH:MM', end:'HH:MM'}]");
+          }
         }
         if (table === "plan_version" && col === "kind" && v !== null && v !== undefined) {
           if (v !== "subscription" && v !== "free_period") {
@@ -3244,49 +3282,73 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
           }))
           .filter((c) => c.pk > 0)
           .map((c) => c.name);
-        if (pkCols.length > 0) {
-          // A PK column absent from the envelope takes its column default
-          // ('' for the text fact/attempt ids), never SQL NULL.
-          const pkValue = (c: string): SqlValue =>
-            row[c] === undefined ? "" : toSqlValue(row[c]);
+        // Unique keys beyond the PK (fact_id, attempt_id, launch
+        // device+run): INSERT OR IGNORE also drops those silently, so
+        // they are checked with the same conflict rule.
+        const uniqueKeys: Array<{ label: string; cols: string[] }> = [];
+        if (pkCols.length > 0) uniqueKeys.push({ label: `PK(${pkCols.join(",")})`, cols: pkCols });
+        for (const ix of tx.query(
+          `PRAGMA index_list(${JSON.stringify(table)})`,
+          [],
+          (r) => ({ name: String(r["name"]), unique: Number(r["unique"] ?? 0) }),
+        )) {
+          if (ix.unique !== 1) continue;
+          const ixCols = tx
+            .query(`PRAGMA index_info(${JSON.stringify(ix.name)})`, [], (r) => ({
+              name: String(r["name"]),
+              seqno: Number(r["seqno"] ?? 0),
+            }))
+            .sort((a, b) => a.seqno - b.seqno)
+            .map((c) => c.name);
+          if (ixCols.length > 0) {
+            uniqueKeys.push({ label: `UNIQUE(${ix.name}:${ixCols.join(",")})`, cols: ixCols });
+          }
+        }
+        const canonicalJsonText = (text: string): string | undefined => {
+          try {
+            const sortDeep = (x: unknown): unknown => {
+              if (Array.isArray(x)) return x.map(sortDeep);
+              if (x !== null && typeof x === "object") {
+                const entries = Object.entries(x as Record<string, unknown>).sort(
+                  ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+                );
+                return Object.fromEntries(entries.map(([k, val]) => [k, sortDeep(val)]));
+              }
+              return x;
+            };
+            return JSON.stringify(sortDeep(JSON.parse(text) as unknown));
+          } catch {
+            return undefined;
+          }
+        };
+        for (const key of uniqueKeys) {
+          // A key column absent from the envelope takes its column
+          // default ('' for the text fact/attempt ids), never SQL NULL.
+          const values = key.cols.map((c): SqlValue =>
+            row[c] === undefined ? "" : toSqlValue(row[c]),
+          );
           const existing = tx.queryOne(
-            `SELECT * FROM "${table}" WHERE ${pkCols.map((c) => `"${c}" = ?`).join(" AND ")}`,
-            pkCols.map((c) => pkValue(c)),
+            `SELECT * FROM "${table}" WHERE ${key.cols.map((c) => `"${c}" IS ?`).join(" AND ")}`,
+            values,
             (r) => r,
           );
-          if (existing !== undefined) {
-            const canonicalJsonText = (text: string): string | undefined => {
-              try {
-                const sortDeep = (x: unknown): unknown => {
-                  if (Array.isArray(x)) return x.map(sortDeep);
-                  if (x !== null && typeof x === "object") {
-                    const entries = Object.entries(x as Record<string, unknown>).sort(
-                      ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
-                    );
-                    return Object.fromEntries(entries.map(([k, val]) => [k, sortDeep(val)]));
-                  }
-                  return x;
-                };
-                return JSON.stringify(sortDeep(JSON.parse(text) as unknown));
-              } catch {
-                return undefined;
-              }
-            };
-            for (const col of cols) {
-              const existingText = String(existing[col] ?? "");
-              const incomingText = String(toSqlValue(row[col]) ?? "");
-              let differs = existingText !== incomingText;
-              if (differs && table === "msg_cost" && col === "lines_json") {
-                // Semantic compare: key order/whitespace alone is not a conflict.
-                const a = canonicalJsonText(existingText);
-                const b = canonicalJsonText(incomingText);
-                if (a !== undefined && b !== undefined) differs = a !== b;
-              }
-              if (differs) {
-                throw new Error(
-                  `import: conflicting ${table} row for key ${pkCols.map((c) => `${c}=${String(row[c])}`).join(", ")}`,
-                );
-              }
+          if (existing === undefined) continue;
+          for (const col of cols) {
+            const existingText = String(existing[col] ?? "");
+            const incomingText = String(toSqlValue(row[col]) ?? "");
+            let differs = existingText !== incomingText;
+            if (differs && table === "msg_cost" && col === "lines_json") {
+              // Semantic compare: key order/whitespace alone is not a conflict.
+              const a = canonicalJsonText(existingText);
+              const b = canonicalJsonText(incomingText);
+              if (a !== undefined && b !== undefined) differs = a !== b;
+            }
+            if (differs) {
+              throw new Error(
+                `import: conflicting ${table} row on ${key.label} (${key.cols
+                  .map((c) => `${c}=${String(row[c])}`)
+                  .join(", ")})`,
+              );
             }
           }
         }

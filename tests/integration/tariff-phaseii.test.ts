@@ -692,6 +692,77 @@ describe("phase iii supersedes foundation", () => {
   });
 });
 
+describe("import boundary validation", () => {
+  test("malformed time/privacy/peak values are rejected, not coerced", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        assert.throws(() => opened.store.importTables(tx, {
+          price_snapshot: [{
+            id: "snap-bad", source_kind: "go", source_url: "x",
+            fetched_at: "abc", last_seen_at: "abc", content_hash: "h-bad",
+          }],
+        }), /must be an integer/);
+        assert.throws(() => opened.store.importTables(tx, {
+          price_snapshot: [{
+            id: "snap-p", source_kind: "go", source_url: "x",
+            fetched_at: FETCHED_AT, last_seen_at: FETCHED_AT, content_hash: "h-p",
+          }],
+          model_privacy: [{
+            snapshot_id: "snap-p", provider_id: "opencode-go", model_id: "m",
+            training: 2, zdr: 1, limited_regions: null,
+          }],
+        }), /model_privacy\.training/);
+        assert.throws(() => opened.store.importTables(tx, {
+          price_snapshot: [{
+            id: "snap-q", source_kind: "go", source_url: "x",
+            fetched_at: FETCHED_AT, last_seen_at: FETCHED_AT, content_hash: "h-q",
+          }],
+          peak_multiplier: [{
+            snapshot_id: "snap-q", provider_id: "p", model_id: "m",
+            factor_scaled: 10_000, utc_days: "1", utc_windows: "not-json",
+            rule_kind: "time", date_from: 0,
+          }],
+        }), /utc_windows/);
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("a non-PK unique collision is a conflict, never a silent drop", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "sidecar.db"), { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        assert.throws(() => opened.store.importTables(tx, {
+          src_message_revision: [{
+            revision_id: "rev-imp", device_id: DEVICE, message_id: "msg-imp",
+            src_rowid: 1, session_id: "s", source_type: "assistant", seq: 0,
+            time_created: FETCHED_AT, time_updated: FETCHED_AT,
+            raw_data: "", raw_hash: "h-imp", created_at: FETCHED_AT,
+          }],
+          msg_cost: [
+            {
+              revision_id: "rev-imp", norm_version: "n", algo_version: "pricegen-test",
+              snapshot_id: "", pricing_basis: "at_time", exact_scaled_usd: "1",
+              priced_at: FETCHED_AT, accepted_at: FETCHED_AT, fact_id: "deadbeef",
+            },
+            {
+              revision_id: "rev-imp", norm_version: "n", algo_version: "pricegen-test",
+              snapshot_id: "", pricing_basis: "retroactive_estimate", exact_scaled_usd: "2",
+              priced_at: FETCHED_AT, accepted_at: FETCHED_AT, fact_id: "deadbeef",
+            },
+          ],
+        }), /conflicting msg_cost row on UNIQUE/);
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+});
+
 describe("phase ii x0 round-trip and open shape gate", () => {
   test("normalize -> price zero -> store -> export/import -> compare", () => {
     const root = tmpRoot();
