@@ -898,6 +898,14 @@ describe("import boundary validation", () => {
             fetched_at: "abc", last_seen_at: "abc", content_hash: "h-bad",
           }],
         }), /must be an integer/);
+        for (const [id, bad] of [["snap-neg", -1], ["snap-big", Number.MAX_SAFE_INTEGER + 1]] as const) {
+          assert.throws(() => opened.store.importTables(tx, {
+            price_snapshot: [{
+              id, source_kind: "go", source_url: "x",
+              fetched_at: bad, last_seen_at: bad, content_hash: `h-${id}`,
+            }],
+          }), /fetched_at/);
+        }
         assert.throws(() => opened.store.importTables(tx, {
           price_snapshot: [{
             id: "snap-p", source_kind: "go", source_url: "x",

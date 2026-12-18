@@ -3564,21 +3564,25 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
             throw new Error(`import: column ${table}.${col} must be an integer, got ${JSON.stringify(s)}`);
           }
           const n = BigInt(s);
-          if (col === "count" && n < 0n) throw new Error(`import: ${table}.count must not be negative`);
-          if ((col === "byte_size" || col === "http_status") && n < 0n) {
-            throw new Error(`import: ${table}.${col} must not be negative`);
-          }
-          if (
-            (col === "usd_micros" ||
-              col === "usd_micros_per_million" ||
-              col === "exact_scaled_usd") &&
-            n < 0n
-          ) {
-            throw new Error(`import: ${table}.${col} must not be negative`);
+          // Every integer column here is a non-negative quantity or a
+          // time: -1 is never a valid "missing" marker.
+          if (n < 0n) throw new Error(`import: ${table}.${col} must not be negative`);
+          // Time columns are consumed as JS numbers: beyond 2^53-1 they
+          // silently lose precision (money/count columns are bigint).
+          const TIME_COLS = new Set([
+            "created_at", "retention_expires_at", "observed_at", "accepted_at",
+            "request_started_at", "request_ended_at", "interpreted_at", "recorded_at",
+            "claimed_effective_at", "estimated_effective_at", "observed_before",
+            "observed_after", "launched_at", "heartbeat_at", "closed_at",
+            "time_created", "time_updated", "updated_at", "fetched_at", "last_seen_at",
+            "priced_at", "attempted_at", "shown_at", "resets_at",
+            "date_from", "effective_to", "effective_from",
+          ]);
+          if (TIME_COLS.has(col) && n > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new Error(`import: ${table}.${col} exceeds the safe time range`);
           }
           // Zero is an explicit published free factor for peak_multiplier.
-          if (col === "factor_scaled" && n < 0n) throw new Error(`import: ${table}.factor_scaled must not be negative`);
-          if (col === "percent_scaled" && (n < 0n || n > 100_000_000n)) {
+          if (col === "percent_scaled" && n > 100_000_000n) {
             throw new Error(`import: ${table}.percent_scaled out of range`);
           }
         }
