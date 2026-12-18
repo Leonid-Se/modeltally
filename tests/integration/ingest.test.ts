@@ -838,8 +838,10 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
         target.store.importTables(tx, payload),
       );
       for (const [table, n] of Object.entries(second)) {
+        if (table.endsWith("_dropped_existing_snapshot")) continue;
         assert.equal(n, 0, `second import inserted into ${table}`);
       }
+      assert.equal(second["price_rate_dropped_existing_snapshot"], payload["price_rate"]?.length);
       const facts = target.database.transaction((tx) => target.store.listPricedFacts(tx));
       assert.equal(facts.length, 1);
     } finally {

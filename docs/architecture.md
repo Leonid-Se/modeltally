@@ -323,6 +323,24 @@ for `peak_multiplier` (separate decision, with partial pricing).
   `host_allowed_unavailable` rather than guessing; host eligibility is
   not verified. The owner's explicit UNK policy still applies, and
   applying any recommendation is manual.
+  Evidence checked in the installed 2.6.1 SDK: `ctx.model.list` is
+  `ModelApi.list` (`@opencode/plugin/dist/promise/model.d.ts`), backed by
+  `GET /api/model` (`@opencode/protocol/dist/groups/model.js`). The
+  endpoint describes a snapshot of available models but explicitly
+  permits a snapshot from before plugin settlement; it does not specify
+  whether account, workspace and enterprise policy are all enforced in
+  that list. `ctx.provider` exposes source definitions, including inactive
+  providers (`promise/provider.d.ts`), not an allowlist. The GUI
+  `Models.List` describes the host catalog, not authorization
+  (`gui-experimental/opencode.d.ts`); the TUI location collection is
+  optional cached data (`dist/tui/context.d.ts`). Config includes
+  `provider.use` policies (`@opencode/schema/dist/config.d.ts`), but
+  independently reconstructing the host's effective policy would be
+  guessing. `ctx.permission.assert` may prompt and requires session
+  context, so it is not a read-only list API. The standalone CLI also
+  has no selected host connection or session. These declarations do not
+  prove that the host has no other authoritative source; a settled
+  policy-aware contract and a shared connection remain unverified.
 - Privacy groups (owner decision, 2026-12-16) classify each model
   by two axes — retention and training use — with our own short
   labels (not industry terms; ZDR alone covers retention only):
