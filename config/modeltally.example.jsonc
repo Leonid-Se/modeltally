@@ -51,7 +51,13 @@
     // Blob lifetime (default 90 days).
     // "payloadTtlDays": 90,
     // Total live-blob budget (default 512 MiB).
-    // "payloadBudgetBytes": 536870912
+    // "payloadBudgetBytes": 536870912,
+    // Drop stored raw message JSON older than this many days (default:
+    // keep forever). Only revisions already normalized at the current
+    // generation are eligible, so renorm-from-stored-raw still works
+    // where it is needed; a future norm generation cannot rebuild
+    // trimmed revisions.
+    // "rawDataDays": 365
   },
   "ingest": {
     // Rows per sidecar transaction chunk (default 500).

@@ -35,6 +35,8 @@ export interface ModeltallyConfig {
     readonly payloadMaxBytes?: number;
     readonly payloadTtlDays?: number;
     readonly payloadBudgetBytes?: number;
+    /** Drop raw message JSON older than this many days (default: keep). */
+    readonly rawDataDays?: number;
   };
 }
 
@@ -95,12 +97,13 @@ export function loadConfig(path: string | undefined): ModeltallyConfig {
         throw new Error("config: retention must be an object");
       }
       for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-        if (key !== "payloadMaxBytes" && key !== "payloadTtlDays" && key !== "payloadBudgetBytes") {
+        if (key !== "payloadMaxBytes" && key !== "payloadTtlDays" && key !== "payloadBudgetBytes" &&
+            key !== "rawDataDays") {
           throw new Error(`config: retention: unknown key ${key}`);
         }
         if (!Number.isSafeInteger(value) || (value as number) < 0 ||
-            (key !== "payloadBudgetBytes" && (value as number) === 0)) {
-          throw new Error(`config: retention.${key} must be a ${key === "payloadBudgetBytes" ? "non-negative" : "positive"} safe integer`);
+            (key !== "payloadBudgetBytes" && key !== "rawDataDays" && (value as number) === 0)) {
+          throw new Error(`config: retention.${key} must be a ${key === "payloadBudgetBytes" || key === "rawDataDays" ? "non-negative" : "positive"} safe integer`);
         }
       }
       const days = (raw as { payloadTtlDays?: number }).payloadTtlDays;

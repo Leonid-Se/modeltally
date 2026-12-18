@@ -77,6 +77,55 @@ describe("phase ii payload blobs, observations and retention", () => {
     }
   });
 
+  test("raw-data retention trims only old revisions with a current norm", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "raw-retention.db"), { create: true });
+    try {
+      const old = FETCHED_AT - 1000;
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-1', ?, 'msg-1', 1, 'sess-1', 'assistant', 0, ?, ?, '{"raw":1}', 'h1', ?)`,
+          [DEVICE, old, old, old],
+        );
+        tx.execute(
+          `INSERT INTO revision_norm(revision_id, norm_version, norm_status, created_at)
+           VALUES ('rev-1', ?, 'ok', ?)`,
+          [NORM_GENERATION, old],
+        );
+        // Old revision without a current norm: raw must survive for renorm.
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-2', ?, 'msg-2', 2, 'sess-1', 'assistant', 0, ?, ?, '{"raw":2}', 'h2', ?)`,
+          [DEVICE, old, old, old],
+        );
+        // Recent revision with a current norm: not old enough.
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('rev-3', ?, 'msg-3', 3, 'sess-1', 'assistant', 0, ?, ?, '{"raw":3}', 'h3', ?)`,
+          [DEVICE, FETCHED_AT, FETCHED_AT, FETCHED_AT],
+        );
+        tx.execute(
+          `INSERT INTO revision_norm(revision_id, norm_version, norm_status, created_at)
+           VALUES ('rev-3', ?, 'ok', ?)`,
+          [NORM_GENERATION, FETCHED_AT],
+        );
+      });
+      const evicted = opened.database.transaction((tx) => opened.store.evictRawData(tx, FETCHED_AT - 500));
+      assert.equal(evicted, 1);
+      const raws = opened.database.transaction((tx) =>
+        tx.query("SELECT revision_id, raw_data FROM src_message_revision ORDER BY revision_id",
+          [], (r) => [String(r["revision_id"]), String(r["raw_data"])]),
+      );
+      assert.deepEqual(raws, [["rev-1", ""], ["rev-2", "{\"raw\":2}"], ["rev-3", "{\"raw\":3}"]]);
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("owner retention limits override the core defaults", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retention-config.db"), {

@@ -20,13 +20,15 @@ describe("retention config validation", () => {
       "retention": {
         "payloadMaxBytes": 1024,
         "payloadTtlDays": 7,
-        "payloadBudgetBytes": 0
+        "payloadBudgetBytes": 0,
+        "rawDataDays": 0
       }
     }`));
     assert.deepEqual(config.retention, {
       payloadMaxBytes: 1024,
       payloadTtlDays: 7,
       payloadBudgetBytes: 0,
+      rawDataDays: 0,
     });
   });
 

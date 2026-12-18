@@ -34,8 +34,10 @@ import type { RecommendGroup } from "../../../src/core/recommend.js";
 import { assertSafeGoUsageUrl, DEFAULT_GO_USAGE_URL, fetchGoUsage, GoUsageError } from "../../../src/adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/adapters/usage/key.js";
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
-import { readRecommendationInputs } from "../../../src/adapters/sidecar/recommend-read.js";
-import { openObserverRuntime } from "../../../src/adapters/sidecar/observer-runtime.js";
+import {
+  openObserverRuntime,
+  readRecommendationInputs,
+} from "../../../src/adapters/sidecar/plugin-runtime.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
 import { hasShowableIndicatorWindow, indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";

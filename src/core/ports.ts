@@ -183,6 +183,13 @@ export interface IngestStorePort {
     readonly timeUpdatedMs: number;
     readonly rawDataJson: string;
   }>;
+  /**
+   * Owner retention: drop stored raw message JSON older than the cutoff,
+   * but only for revisions already normalized at the current generation
+   * (their facts are derived and stored). Rows still missing a current
+   * norm keep raw_data so renorm-from-stored-raw can still work.
+   */
+  evictRawData(tx: StorageTransaction, cutoffMs: number): number;
 }
 
 export interface CostRowInput {

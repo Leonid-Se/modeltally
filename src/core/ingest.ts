@@ -29,6 +29,10 @@ export interface IngestOptions {
   readonly fullResync?: boolean;
   /** Page size for the updated-since tail pass (default 1000). */
   readonly updatedBatchSize?: number;
+  /** Owner retention: drop raw message JSON older than this many days.
+   * Default: keep forever. Only revisions with a current norm row are
+   * eligible, so renorm-from-stored-raw still works where it is needed. */
+  readonly rawDataRetentionDays?: number;
 }
 
 export interface IngestReport {
@@ -41,6 +45,8 @@ export interface IngestReport {
   readonly normErrors: number;
   readonly revokedRevisions: number;
   readonly revocationWarning?: string;
+  /** Stored raw message JSON dropped by the owner's retention setting. */
+  readonly rawDataEvicted: number;
   readonly cursorRowid: number;
   readonly fingerprint: SourceFingerprint;
 }
@@ -185,6 +191,11 @@ export function runIngest(input: {
   const chunkSize = input.options?.chunkSize ?? 500;
   const tailRecheck = input.options?.tailRecheck ?? 300;
   const dryRun = input.options?.dryRun ?? false;
+  const rawDataRetentionDays = input.options?.rawDataRetentionDays;
+  if (rawDataRetentionDays !== undefined &&
+      (!Number.isFinite(rawDataRetentionDays) || rawDataRetentionDays < 0)) {
+    throw new RangeError("ingest: rawDataRetentionDays must be a non-negative finite number");
+  }
 
   return input.reader.withSnapshot((reader) => {
     const fingerprint = reader.fingerprint();
@@ -443,6 +454,13 @@ export function runIngest(input: {
       );
     }
 
+    const rawDataEvicted =
+      dryRun || rawDataRetentionDays === undefined
+        ? 0
+        : input.database.transaction((tx) =>
+            input.store.evictRawData(tx, Date.now() - rawDataRetentionDays * 86_400_000),
+          );
+
     return {
       dryRun,
       fingerprintChanged,
@@ -453,6 +471,7 @@ export function runIngest(input: {
       normErrors: normErrorMessages.size,
       revokedRevisions,
       ...(revocationWarning !== undefined ? { revocationWarning } : {}),
+      rawDataEvicted,
       cursorRowid: after,
       fingerprint,
     };

@@ -680,6 +680,8 @@ async function main(): Promise<void> {
           fullResync: hasFlag(args, "full-audit"),
           chunkSize: Number(flag(args, "chunk") ?? config.ingest?.chunkSize ?? 500),
           tailRecheck: Number(flag(args, "tail") ?? config.ingest?.tailRecheck ?? 300),
+          ...(config.retention?.rawDataDays !== undefined
+            ? { rawDataRetentionDays: config.retention.rawDataDays } : {}),
         },
       });
       print(report);
@@ -1030,6 +1032,8 @@ async function main(): Promise<void> {
         options: {
           dryRun: hasFlag(args, "dry-run"),
           fullResync: hasFlag(args, "full-audit"),
+          ...(config.retention?.rawDataDays !== undefined
+            ? { rawDataRetentionDays: config.retention.rawDataDays } : {}),
         },
       });
       if (ingestReport.revocationWarning !== undefined) {

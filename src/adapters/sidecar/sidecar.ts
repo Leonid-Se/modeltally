@@ -674,6 +674,21 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     }));
   }
 
+  evictRawData(tx: StorageTransaction, cutoffMs: number): number {
+    if (!Number.isSafeInteger(cutoffMs) || cutoffMs < 0) {
+      throw new RangeError("sidecar: raw-data cutoff must be a non-negative safe integer");
+    }
+    const res = tx.execute(
+      `UPDATE src_message_revision SET raw_data = ''
+       WHERE raw_data <> '' AND time_created < ?
+         AND EXISTS (
+           SELECT 1 FROM revision_norm n
+           WHERE n.revision_id = src_message_revision.revision_id AND n.norm_version = ?)`,
+      [cutoffMs, NORM_GENERATION],
+    );
+    return Number(res.changes);
+  }
+
   countRevisions(tx: StorageTransaction): number {
     const row = this.one(tx, "SELECT COUNT(*) AS c FROM src_message_revision");
     return Number(row?.["c"] ?? 0);
