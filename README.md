@@ -16,6 +16,10 @@ reconcile, plan windows/residual, entitlement eras (free period vs
 paid subscription comparison via `compare`), versioned export
 envelope and a CLI
 (`doctor|ingest|catalog|price|plan|reconcile|report|compare|signals|sync|export|import|backup|delete-all|journal|outcome|recommend`).
+Pill diagnostics: `npm run diagnose:pill` executes the Psychoscript GUI
+window half against a fake host and reports whether the composer pill
+registers, stays hidden until a source answers, and which label/rows it
+would show (no sidecar or network access).
 Live `/usage` reconciliation needs a Go API key from an
 environment variable — `MODELTALLY_GO_API_KEY` by default, or the
 name configured as `apiKeyEnv` in config (config supplies the
