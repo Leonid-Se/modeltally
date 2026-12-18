@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -15,12 +15,20 @@ type StateWrite =
   | { kind: "cache"; path: string; entry: UsageCacheEntry }
   | { kind: "journal"; path: string; record: GateEvaluationRecord; rotateBytes: number };
 
+/** Owner-only mode where the platform has one (Windows keeps its ACLs). */
+async function harden(path: string, mode: number): Promise<void> {
+  if (process.platform === "win32") return;
+  await chmod(path, mode).catch(() => {});
+}
+
 // SQLite's OS lock works across processes and is released on process death.
 // The separate, empty lock file holds no data. Even SQLite's synchronous
 // open/lock calls stay on the worker, away from the hook budget.
 async function withStateFileLock<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  await mkdir(dirname(path), { recursive: true });
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await harden(dirname(path), 0o700);
   const db = new DatabaseSync(`${path}.lock.sqlite`);
+  await harden(`${path}.lock.sqlite`, 0o600);
   try {
     const deadline = performance.now() + 1000;
     for (;;) {
@@ -44,7 +52,8 @@ export function writeStateFile(operation: StateWrite): Promise<UsageCacheEntry |
   const { path } = operation;
   return withStateFileLock(path, async () => {
     if (operation.kind === "journal") {
-      await appendFile(path, JSON.stringify(operation.record) + "\n", "utf8");
+      await appendFile(path, JSON.stringify(operation.record) + "\n", { encoding: "utf8", mode: 0o600 });
+      await harden(path, 0o600);
       if ((await stat(path)).size > operation.rotateBytes) {
         await rename(path, `${path}.1`).catch(() => {}); // Appended record still exists.
       }
@@ -57,8 +66,9 @@ export function writeStateFile(operation: StateWrite): Promise<UsageCacheEntry |
     if (current !== undefined && compareUsageCacheEntries(current, entry) > 0) return current;
     const tmp = `${path}.tmp-${randomUUID()}`;
     try {
-      await writeFile(tmp, JSON.stringify(entry), "utf8");
+      await writeFile(tmp, JSON.stringify(entry), { encoding: "utf8", mode: 0o600 });
       await rename(tmp, path);
+      await harden(path, 0o600);
     } finally {
       await unlink(tmp).catch(() => {});
     }
