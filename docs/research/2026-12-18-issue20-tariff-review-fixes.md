@@ -1,5 +1,7 @@
 # Issue #20 tariff phases ii–iv — review fixes and verification report
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Date: 2026-12-18. Scope: review of the dated-tariff-rules implementation in
 `main` (`1e1eb61`) and the fixes applied afterwards. The known Phase iv
 plugin-lifecycle blocker is intentionally left to the owner (see §4).

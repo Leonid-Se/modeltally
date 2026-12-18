@@ -7,6 +7,10 @@
 работ. Этот файл — единый реестр: что закрыто, чем и где проверить;
 что сознательно отложено и почему.
 
+Датированные аудиты, ревью и аналитические отчёты в `docs/research/` помечены
+баннером «Снимок»: их утверждения о статусе относятся к дате снимка, а не к
+текущему коду. Актуальный статус — только этот реестр.
+
 ## Закрыто
 
 P2 observer boundary: plugin не импортирует SQLite или writable sidecar,
@@ -33,9 +37,26 @@ models зафиксировано в `architecture.md`; авторитетнос
 локальное `catalog trust --snapshot <id>` включает конкретный снимок.
 Совпадение по ключу не позволяет импорту менять локальные даты или дочерние
 строки. Отметка хранится в `meta` и не экспортируется; происхождение старых
-импортов не определяется задним числом. CLI и plugin используют общий
-консервативный путь рекомендаций с `UNK/host_allowed_unavailable`; настоящий
-host-allowed набор по-прежнему недоступен. Подробнее — audit basis §5.12.
+импортов не определяется задним числом. Host-allowed вход теперь есть: плагин
+передаёт каталог хоста (`ctx.model.list`), CLI принимает `--host-models`;
+остаточная оговорка о полноте policy хоста классифицирована владельцем как
+особенность функционирования. Подробнее — audit basis §5.12 и строка P2-4.
+
+### Решения 18.12.2026, принятые по делегированию владельца
+
+Владелец делегировал технические вопросы, поэтому зафиксированы и реализованы:
+экспорт проецирует JSON/free text по allowlist (неизвестные ключи
+отбрасываются, экспорт не падает); catalog fetch ограничен таймаутом 20 с,
+16 MiB и ручными same-origin redirect'ами; retention sweep выполняется при
+открытии на запись (а не по таймеру); `observer_attempt:*` чистится только для
+committed и ограничен 256, in-progress не трогается; `chmod 0600` применён
+только к sidecar-файлу на POSIX. Для цен rate-only правило нейтрально к
+множителю, reasoning override приоритетнее output-fallback, активный факт и
+retraction поколенческие, новый факт суперсидит голову старого поколения,
+использованная доля округляется вверх, при равном времени снимка выбирается
+больший id. Конвертация dev DB выполнена вариантом A (перештамповка поколения
+и согласованная замена поколения внутри legacy identity при пустом наборе
+активных правил), backup сохранён.
 
 | Находка | Что сделано | Коммиты / проверка |
 |---|---|---|
@@ -73,17 +94,23 @@ host-allowed набор по-прежнему недоступен. Подроб
 | ID | Суть | Почему не закрыто |
 |---|---|---|
 | D14 conversion (dev DB) | Разовая конвертация dev DB: `normgen-2` → `normgen-3`, `pricegen-policy2` → текущий partial-формат, старая 4-колоночная `model_alias` → owner-stamped; сохранить snapshots/plans/effective periods и исторические цены; backup → проверочная копия → dev DB | **выполнено 17.12.2026: копия и живая dev DB сконвертированы и приняты** (`Temp/opencode/mt-d14-conversion/verification-copy.db`, отчёт `report.md`; скрипт `.local/never-export/scripts/convert-dev-db-d14.mjs`; backup `.local/never-export/backups/modeltally-dev-history-2026-12-16-pre-d14-conversion.db`; live-отчёт `.local/never-export/d14-live-conversion-20261217.md`): 30 017 ревизий (30 008 ok / 9 error), 109 958 token rows совпали; 29 729 msg_cost strict-parse full, exact sum `2540936700660000000` сохранён, 22 030 reasoning lines → rateKind output; 24 771 attempt re-stamped; 7 230 alias rows сохранены (6 938 self + 2 extra alias + 290 alias-only shells); 16 нетронутых таблиц совпали по SHA-256; независимый acceptance главного агента `ACCEPTANCE_OK` (на копии и на живой dev DB) |
-| Terra PR #11 — privacy host-allowed / per-class / region | host-allowed set не входит в recommend input; доки честно фиксируют опору на upstream host enforcement и ручное применение; missing атрибуты остаются denied by default, явный owner override (`default`/`groups`) — намеренное поведение; per-task-class policy и region eligibility отложены с классификатором B1/B6/B14 | host-allowed input — отдельный дизайн с плагином (после §4.4), не блокирует conversion/redesign; contradictions in docs закрыты в `d1da814` |
-| Terra PR #11 — индикатор (P2) | recovery для снимка с истёкшими окнами (в пределах hard-stale); общий deadline на весь cache-path RPC/status; GUI-строки при `warn` не должны быть `danger`; актуальные комментарии про recovery-fetch и runtime-проверка GUI bundle (если заявляется) | приняты как follow-up PR #10, редизайном не отменяются; отдельный фикс после приоритетного conversion/next design; §4.4 остаётся закрыт, плагин `observe` |
+| Terra PR #11 — privacy host-allowed / per-class / region | host-allowed input **реализован** 18.12 (`ctx.model.list` в плагине, `--host-models` в CLI, `e9e5d5c`); missing атрибуты остаются denied by default, явный owner override (`default`/`groups`) — намеренное поведение; per-task-class policy и region eligibility по-прежнему отложены с классификатором B1/B6/B14 | host-allowed больше не блокирует; per-class/region требуют классификатора и отдельного дизайна |
+| Terra PR #11 — индикатор (P2) | recovery для снимка с истёкшими окнами (в пределах hard-stale); общий deadline на весь cache-path RPC/status; GUI-строки при `warn` не должны быть `danger`; актуальные комментарии про recovery-fetch и runtime-проверка GUI bundle (если заявляется) | частично: строки/тон пилюли и меню исправлены (`2fe43ab`, `e85346a`, `ed19ecb`); recovery и общий deadline остаются; §4.4 закрыт, плагин `observe` |
 | B1, B6, B14 | классификатор task class; кандидаты/приоры/неиспользованные модели | advise пока только среди использованных; кандидаты — отдельный механизм (privacy-фундамент заложен) |
 | D9 | петля decision journal → outcome → recommend | требует писателя в sidecar из плагина (отдельная угроза-модель v1) |
 | B8 | бюджеты Zen/BYOK, per-model квоты | нет источника usage-данных вне Go |
 | B10 | закрытые формы каталогов, ×0-множители, сырые payload | смена CHECK = пересборка базы; отдельное решение |
-| B11, B13, B15, B16 | конфиг плагина, report monthly, производительность чтений, монолиты CLI/sidecar | гигиена по боли; часть смягчена (`listLatestSnapshots`) |
-| D11, D13 | термин enforce в двух смыслах; `apiKeyEnv` vs «только MODELTALLY_*» в AGENTS | слова владельца: ограничить кодом или править AGENTS |
+| B11, B13, B15, B16 | конфиг плагина, report monthly, производительность чтений, монолиты CLI/sidecar | гигиена по боли; часть смягчена (`listLatestSnapshots`); чтения ускорены `bd15b43` |
+| D11 | термин enforce в двух смыслах | D13 решён 18.12 вариантом B (`11623d7`); D11 остаётся: слова владельца — ограничить кодом или править AGENTS |
 | §4.4 | предпосылки активации warn/block (TUI-презентация block-ошибки и др.) | гейт активации: плагин у владельца остаётся в `observe` |
 | GUI SDK 2.6.4 | При следующей переделке GUI поднять `@opencode/plugin` (сейчас 2.6.1) и использовать новые возможности: `renderMenu` с `ui.canvas`/`ui.chart`/виджетами для меню пилюли, WGSL-шейдеры и цветовые фильтры, cross-plugin реестры, scoped command permissions. После подъёма перепроверить контракт `plugin.toml` и типы window-half | Отложено по решению владельца 18.12.2026: «не проблема поднять версию», делать при следующей переделке GUI. Changelog: https://opencode.ai/changelog/v2.6.4 |
 | `provider.quota` evidence | Рассмотреть структурированные usage-window детали из `provider.quota` (появились в 2.6.4) как дополнительный источник evidence для резолвера тарифной границы | Отложено: нужен отдельный дизайн источника и проверка, что данные действительно приходят от хоста |
+| Owner-only режимы state/cache/journal | Sidecar-файл уже `0600` на POSIX; state-каталог, usage-cache и gate-journal пишутся по umask | Отложено: нужно решить, менять ли режим существующих файлов и каталогов, не задевая домашний каталог |
+| Подтверждение `close` на реальном хосте | Код отправляет `close` напрямую при dispose (`3711557`), GUI-тест зелёный; строка `launch` от прошлого замера остаётся открытой до recovery | Нужен реальный прогон с включённой observation (реальная запись) |
+| GUI-проверка поддержки версии хоста | Server-half проверяет `isSupportedHostVersion`; window-half делает `GetService("Server")` без inert-проверки | Отложено: малый приоритет, GUI-харнесс уже есть |
+| Мёртвый код и doc drift | Savant P3-13/14: неиспользуемые экспорты, устаревшие комментарии, README-версия/«writes nothing», `dated-tariff-rules` статус | Частично обновлено; провести отдельным проходом |
+| Draft PR #36 и ветки ревью | `review/base`, `review/self-check` существуют только как артефакт self-check | Удалить, когда ревью больше не нужно |
+| Descriptor V2 для missing unit | Новый профиль источника с другим контрактом единиц | Сейчас все источники (`go`/`zen`/`modelsdev`) исторические: нечего различать, кроме явно неизвестного unit, который уже отбрасывается |
 
 Дизайн D14/B2/B3 принят владельцем 2026-12-16; код реализован в ветке `feat/generation-package` (`08614ea`), главный агент проверил diff и `npm.cmd run verify` (exit 0, 381 тест). Разовая конвертация живой dev sidecar в текущие форматы выполнена и принята 17.12.2026 (подробности в строке D14 conversion и ниже). Постоянный fallback гидратации после конвертации не предполагается; инвентаризация веток совместимости — отдельный следующий пункт.
 

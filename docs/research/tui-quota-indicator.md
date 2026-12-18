@@ -1,5 +1,7 @@
 # TUI/GUI quota indicator — spike + design
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Status: **analysis + plan, partially implemented** — Phase 2 (desktop
 GUI pill) shipped in PR #8 (`4213bc8`); DeepSeek/audit follow-ups
 (handler policy, toned icon, privacy eligibility) are on PR #10

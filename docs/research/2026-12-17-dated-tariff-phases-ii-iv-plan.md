@@ -1,5 +1,7 @@
 # План реализации dated tariff rules: Phase ii–iv
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Дата: 17.12.2026. Источники: [issue #20 и решения в комментариях](https://github.com/denII-sudo/modeltally/issues/20),
 `dated-tariff-rules.md`, [Phase i](opencode-v2-startup-lifecycle-evidence.md).
 Это шаг 0: дизайн фикстур и threat model, **не реализация**, тесты и фикстуры

@@ -1,5 +1,7 @@
 # Table architecture: what links to what (2026-12-15)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 > **Historical.** Written against the v1-era design. Where this
 > document mentions transactional migrations, `schema_version`
 > bumps or planned tables, `AGENTS.md` and `docs/architecture.md`

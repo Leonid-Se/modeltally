@@ -1,5 +1,7 @@
 # Plugin / enforce — spike + design (session 4)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Status: implemented and merged (PR #2/#4 fix rounds, synthetic notice PR #5, quota indicator PR #8/#10); the §4.4 activation stop-point remains open.
 Written against HEAD `c65b9c7`. Spike ran 2026-12-15 in a throwaway
 worktree under `Temp/opencode/`; no spike code lands in `main`.

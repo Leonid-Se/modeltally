@@ -1,5 +1,7 @@
 # Поколенческий пакет D14/B2/B3: строгая форма токенов, сигналы, отзыв
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Статус: **пересмотренный подход принят владельцем 2026-12-16; дизайн обновлён, кода ещё нет**. До пересмотра дизайна отдельно создана резервная копия dev DB в личном `.local/never-export` (не коммитится). Воспроизведение находок — read-only пробами по живой source DB и sidecar; временные скрипты лежали в `Temp/opencode/mt-genprobe-20261216/`. Компаньоны: `docs/research/2026-12-16-deep-audit-deepseek-v4.1-flash-updated.md` (строки D14/B2/B3), `docs/research/auto-signals-design.md`, `docs/research/partial-pricing.md` (§5 поколения), `docs/architecture.md`.
 
 ## 0. Принцип владельца и границы

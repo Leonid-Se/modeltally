@@ -1,5 +1,7 @@
 # Partial pricing — design (session 2) + implementation (session 3)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Status: IMPLEMENTED. Design written against HEAD `011a53a`; Savant gate
 **APPROVE WITH CHANGES** (nine findings incorporated: §4.1 stamp-keyed
 strict parsing, §5.1 basis-primary composite rank at both selection

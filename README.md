@@ -152,8 +152,9 @@ to your global OpenCode config (`~/.config/opencode/opencode.jsonc`):
 
 Verify with `opencode plugin list` (shows `modeltally`); disable by
 removing the entry or adding `"-modeltally"`. Tested host:
-OpenCode **2.5.1** — on any other version the plugin loads inert
-(status tool reports the drift, calls are unaffected).
+OpenCode **2.6.1**; newer 2.x hosts are accepted, older or incompatible
+versions load the plugin inert (status tool reports the drift, calls are
+unaffected).
 
 Modes: `warn` (default; keyed session entry + model-facing note +
 one synthetic transcript notice per distinct warning state),
@@ -167,10 +168,13 @@ pass or the owner accepts the limits in writing. An observe smoke
 does not satisfy §4.4. Plugin state lives in the XDG state dir
 (`~/.local/state/modeltally/`): `usage-cache.json` and the
 `gate-evaluations.jsonl` journal — deletable, never sidecar data.
-The plugin writes nothing to the sidecar; its `modeltally_status`
-tool reports the cache-only `wouldDecision`, the mode's `decision`,
-the last recorded hypothetical decision in observe mode, the journal
-summary and recommend groups read-only.
+By default the plugin writes nothing to the sidecar. With
+`observationEnabled: true` it writes only through the narrow observer
+port (launches, heartbeats, structural events); it never writes prices,
+plans or gate decisions. Its `modeltally_status` tool reports the
+cache-only `wouldDecision`, the mode's `decision`, the last recorded
+hypothetical decision in observe mode, the journal summary and recommend
+groups read-only.
 
 On OpenCode Desktop the plugin also shows a quota pill above the
 composer (5h and weekly remaining bounds as digits; register the

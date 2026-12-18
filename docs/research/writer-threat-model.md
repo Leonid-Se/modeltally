@@ -1,5 +1,7 @@
 # Модель угроз: opt-in observation writer B
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Дата: 17.12.2026. **Проект**, не реализация и не разрешение записи.
 Связанные документы: [план ii–iv](2026-12-17-dated-tariff-phases-ii-iv-plan.md),
 `dated-tariff-rules.md` §4.1/§7 и решения [issue #20](https://github.com/denII-sudo/modeltally/issues/20).

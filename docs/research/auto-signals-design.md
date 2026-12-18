@@ -1,5 +1,7 @@
 # Auto-signals ingestion — design v1 (Savant: APPROVE WITH CHANGES, implemented)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Status: IMPLEMENTED as v1 with the gate changes: HMAC-SHA256 with a
 device-local secret instead of bare sha256; shingles dropped;
 tool-part stats aggregated in memory at compute time (no

@@ -1,5 +1,7 @@
 # How provider tariff systems change over time (researched 2026-12-15)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Providers change not only price levels but the *calculation system
 itself* several times a year. Evidence from live catalogs
 (models.dev 10 109 models, Zen 128, Go 37), OpenCode upstream

@@ -1,5 +1,7 @@
 # Обновлённый глубокий аудит ModelTally (замена аудита от 2026-12-15 для PR №9)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Дата обновления: **2026-12-16**. Базовая строка: **`origin/main` @ `a2929c9`** (`Merge pull request #5 from denII-sudo/feat/plugin-synthetic-notice`; проверено `git fetch origin`; worktree `Temp/opencode/modeltally-audit-update-20261216` detached на `origin/main`, основное дерево не переключалось). Это обновлённая версия аудита от 2026-12-15 (файл `.local/ops-ready/2026-12-15-deep-audit-deepseek-v4.1-flash.md`, он же в PR №9). **Объём: ядро/CLI/docs по актуальному `main` + актуальный код плагина в `main` + план PR №6; открытые PR №8 и индикаторная реализация отдельно не аудируются.** Плагин: только смерженный в main код, без открытых индикаторных PR (PR №6 — только дизайн-план, PR №8 не аудируется).
 
 Метод: статическое чтение актуального `main`, сравнение с `366f6ad` (HEAD исходного аудита), чтение PR №6 (`docs/tui-quota-indicator.md` @ `cc06669`, ветка `docs/tui-quota-indicator`) в отдельном worktree `Temp/opencode/modeltally-pr6-review`. Живая БД, токены и живой OpenCode не трогались; `npm.cmd run verify` в этом обновлении не перезапускался (в main влиты PR №2/#4 с заявленным `verify` 284/284 и PR №5 с исправлениями; в `tests/**` статически 290 объявлений `test(`, но независимого прогона ниже нет). Код не правился.

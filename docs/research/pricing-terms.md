@@ -1,5 +1,7 @@
 # Pricing terms heterogeneity (researched 2026-12-15)
 
+> **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
+
 Providers publish tariff conditions in different shapes, and the
 terms differ per model within one provider. Catalog snapshots are
 the only reliable source: terms are data per model, not constants
