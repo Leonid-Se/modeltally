@@ -27,6 +27,21 @@ function fact(id: string, overrides?: Partial<ProjectionFact>): ProjectionFact {
 }
 
 describe("tariff report composition", () => {
+  test("date-only official boundary preserves precision and never guesses inside the day", () => {
+    const base = {
+      revisionId: "rev-1", asOfMs: T0 + 1000, clock: "recorded" as const,
+      facts: [fact("f1")], usage: "positive" as const,
+      boundary: { officialDates: ["2026-01-10"], modelUsedInInterval: true, hiddenChangesPossible: false, clockReliable: true },
+    };
+    const during = buildTariffReport({ ...base, callTimeMs: BOUNDARY });
+    assert.deepEqual(during.label, { date: "2026-01-10", provenance: "official", precision: "date" });
+    assert.equal(during.newTariffApplies, undefined);
+    assert.equal(buildTariffReport({ ...base, callTimeMs: Date.UTC(2026, 0, 9, 9) }).newTariffApplies, false);
+    assert.equal(buildTariffReport({ ...base, callTimeMs: Date.UTC(2026, 0, 11) }).newTariffApplies, undefined);
+    assert.equal(buildTariffReport({ ...base, callTimeMs: Date.UTC(2026, 0, 11, 12) }).newTariffApplies, true);
+    const unreliable = buildTariffReport({ ...base, boundary: { ...base.boundary, clockReliable: false } });
+    assert.deepEqual(unreliable.boundary, { status: "unknown", reason: "clock_or_interval" });
+  });
   test("official exact boundary gives one date + provenance, projection selected", () => {
     const report = buildTariffReport({
       revisionId: "rev-1",
@@ -113,6 +128,67 @@ describe("tariff report composition", () => {
 });
 
 describe("tariff report from the sidecar and CLI", () => {
+  test("CLI displays a stored date-only claim without an invented timestamp", () => {
+    const root = mkdtempSync(join(tmpdir(), "modeltally-date-only-"));
+    const path = join(root, "sidecar.db");
+    const opened = openSidecar(path, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('date-rev', ?, 'msg', 1, 'sess', 'assistant', 0, ?, ?, '{}', 'h', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "date-evidence", category: "price", method: "official", recordedAtMs: T0,
+          claimedEffectiveDate: "2026-01-10",
+        });
+      });
+      const report = JSON.parse(execFileSync(process.execPath, [
+        join(process.cwd(), "dist", "src", "cli", "main.js"), "tariff", "report",
+        "--revision", "date-rev", "--sidecar", path, "--db", join(root, "absent-source.db"),
+        "--as-of", new Date(T0 + 1000).toISOString(), "--call-time", new Date(BOUNDARY).toISOString(),
+      ], { encoding: "utf8" })) as { boundary: Record<string, unknown>; label: Record<string, unknown>; newTariffApplies?: boolean };
+      assert.deepEqual(report.boundary, { status: "resolved", date: "2026-01-10", precision: "date", method: "official" });
+      assert.equal(report.label["precision"], "date");
+      assert.equal(report.newTariffApplies, undefined);
+    } finally { opened.database.close(); }
+  });
+  test("date-only evidence round-trips and referenced bad clock makes boundary unknown", () => {
+    const root = mkdtempSync(join(tmpdir(), "modeltally-date-boundary-"));
+    const path = join(root, "sidecar.db");
+    const opened = openSidecar(path, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, raw_data, raw_hash, created_at)
+           VALUES ('date-rev', ?, 'msg', 1, 'sess', 'assistant', 0, ?, ?, '{}', 'h', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        opened.store.insertObservation(tx, {
+          id: "clock-observation", kind: "catalog_fetch", sourceKind: "zen",
+          sourceUrl: "https://example.invalid", observedAtMs: T0, acceptedAtMs: T0,
+          status: "unavailable", provenanceJson: '{"clockQuality":"unreliable"}',
+        });
+        opened.store.insertBoundaryEvidence(tx, {
+          id: "date-evidence", category: "price", method: "official", recordedAtMs: T0,
+          claimedEffectiveDate: "2026-01-10", evidenceJson: '{"observationIds":["clock-observation"]}',
+        });
+      });
+      const inputs = opened.database.transaction((tx) => opened.store.tariffReportInputs(tx, "date-rev", T0 + 1));
+      assert.equal(inputs.boundary[0]?.claimedEffectiveDate, "2026-01-10");
+      assert.equal(inputs.boundary[0]?.claimedEffectiveAtMs, undefined);
+      assert.deepEqual(inputs.boundary[0]?.clockQualities, ["unreliable"]);
+      const cli = join(process.cwd(), "dist", "src", "cli", "main.js");
+      const report = JSON.parse(execFileSync(process.execPath, [
+        cli, "tariff", "report", "--revision", "date-rev", "--sidecar", path,
+        "--db", join(root, "absent-source.db"), "--as-of", new Date(T0 + 1000).toISOString(),
+      ], { encoding: "utf8" })) as { boundary: { status: string; reason?: string } };
+      assert.deepEqual(report.boundary, { status: "unknown", reason: "clock_or_interval" });
+    } finally { opened.database.close(); }
+  });
   test("stored boundary, launch and fact chain feed the CLI report", () => {
     const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
     const path = join(root, "sidecar.db");

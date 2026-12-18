@@ -34,11 +34,12 @@ import type { RecommendGroup } from "../../../src/core/recommend.js";
 import { assertSafeGoUsageUrl, DEFAULT_GO_USAGE_URL, fetchGoUsage, GoUsageError } from "../../../src/adapters/usage/go-usage.js";
 import { resolveGoUsageApiKey, type GoUsageKeyResolution } from "../../../src/adapters/usage/key.js";
 import { resolvePaths, resolveStateDir } from "../../../src/adapters/fs/path.js";
-import { openSidecar } from "../../../src/adapters/sidecar/sidecar.js";
+import { readRecommendationInputs } from "../../../src/adapters/sidecar/recommend-read.js";
+import { openObserverRuntime } from "../../../src/adapters/sidecar/observer-runtime.js";
 import { FileUsageCache, GateJournal } from "./file-cache.js";
 import { hasShowableIndicatorWindow, indicatorFromEvaluation, type QuotaIndicatorState } from "../../../src/core/quota-indicator.js";
 import { QuotaIndicatorRpc } from "./rpc-contract.js";
-import { ObserverRpc, createObserverHandlers } from "./observer-rpc.js";
+import { ObserverRpc } from "./observer-rpc.js";
 import { validateOptions, SUPPORTED_HOST_VERSION, isSupportedHostVersion, type ResolvedConfig } from "./options.js";
 export { validateOptions, SUPPORTED_HOST_VERSION, isSupportedHostVersion } from "./options.js";
 const ENTRY_KEY = "modeltally-quota";
@@ -585,8 +586,7 @@ export default Plugin.define({
 
     if (inertReason === undefined && config?.observationEnabled === true) {
       try {
-        const observer = createObserverHandlers(sidecarPath);
-        observer.recover();
+        const observer = openObserverRuntime(sidecarPath);
         const registration = await ctx.rpc.register(ObserverRpc, {
           launch: observer.launch, heartbeat: observer.heartbeat, close: observer.close,
         });
@@ -692,12 +692,7 @@ export default Plugin.define({
     function readRecommend(): Record<string, unknown> {
       try {
         if (!existsSync(sidecarPath)) return { sidecarUnavailable: true };
-        const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
-        try {
-          const { outcomes, snapshots } = opened.database.transaction((tx) => ({
-            outcomes: opened.store.listOutcomes(tx, 100_001),
-            snapshots: opened.store.listLatestSnapshots(tx),
-          }));
+          const { outcomes, snapshots } = readRecommendationInputs(sidecarPath);
           const r = computeHostRecommendations(outcomes, Date.now(), {
             snapshots,
             ...(config?.privacy !== undefined ? { privacyLayers: [config.privacy] } : {}),
@@ -714,9 +709,6 @@ export default Plugin.define({
             untaggedFailures: r.untaggedFailures,
             outcomesTruncated: outcomes.length > 100_000,
           };
-        } finally {
-          opened.database.close();
-        }
       } catch (err) {
         console.error(`[modeltally] recommend status failed: ${err instanceof Error ? err.name : "Error"}`);
         return { sidecarUnavailable: true };

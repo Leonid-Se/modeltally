@@ -97,6 +97,19 @@ npm.cmd run verify   # typecheck + lint + tests + build + GUI + compiled plugin
 
 ## 5. Явно не закрыто / ограничения (для аудита)
 
+Дополнение: серверный плагин получает только узкий observer runtime
+(`launch`/`heartbeat`/`close`), а транзакция, lease и sidecar wiring
+вынесены за его поверхность; dependency guard запрещает прямые импорты
+sidecar и `node:sqlite` в plugin source. Это архитектурное ограничение,
+не sandbox процесса. Date-only official boundary сохраняется в
+`boundary_evidence.evidence_json` как `effectiveDate`, без точного времени;
+применимость внутри возможного дня и диапазона гражданских часовых поясов
+остаётся неизвестной. Ссылки `observationIds` в evidence связывают проверку
+с provenance `clockQuality`: явное нерелевантное/ненадёжное значение или
+недоступная ссылка дают unknown. При отсутствии ссылок подтверждённое
+качество часов отсутствует; сохраняется прежнее допущение о надёжности,
+не доказательство синхронизации. Нет DDL-конвертации.
+
 1. **Phase iv не подключён к реальному lifecycle хоста**: реализован core-контракт
    и sidecar-примитивы (исправлены fence при повторном захвате и immutable
    committed-attempt), но плагинные хуки OpenCode (launch/setup/refresh/dispatch/

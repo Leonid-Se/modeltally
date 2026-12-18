@@ -773,6 +773,9 @@ async function main(): Promise<void> {
       const after = nums(data.boundary.map((b) => b.observedAfterMs));
       const official = nums(data.boundary.filter((b) => b.method === "official")
         .map((b) => b.claimedEffectiveAtMs));
+      const officialDates = nums(data.boundary.filter((b) => b.method === "official")
+        .map((b) => b.claimedEffectiveDate));
+      const clockQualities = data.boundary.flatMap((b) => b.clockQualities);
       const report = buildTariffReport({
         revisionId: revisionId as string,
         asOfMs,
@@ -782,13 +785,14 @@ async function main(): Promise<void> {
           ...(before.length > 0 ? { observedBeforeMs: Math.max(...before) } : {}),
           ...(after.length > 0 ? { observedAfterMs: Math.min(...after) } : {}),
           ...(official.length > 0 ? { officialExactMs: official } : {}),
+          ...(officialDates.length > 0 ? { officialDates } : {}),
           ...(data.launch !== undefined ? { launch: data.launch } : {}),
           modelUsedInInterval: usage === "positive",
           // A confirmed client refresh supplies a scoped launch fallback.
           // Without it or an official date, local brackets alone are insufficient.
-          hiddenChangesPossible: official.length === 0 &&
+          hiddenChangesPossible: official.length === 0 && officialDates.length === 0 &&
             !(data.launch?.covered && data.launch.refreshConfirmed),
-          clockReliable: true,
+          clockReliable: clockQualities.every((quality) => quality === "reliable"),
           allowMidpoint: false,
         },
         usage,

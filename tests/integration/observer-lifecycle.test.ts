@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { createObserverHandlers } from "../../packages/opencode-plugin/src/observer-rpc.js";
+import { openObserverRuntime } from "../../src/adapters/sidecar/observer-runtime.js";
 import plugin from "../../packages/opencode-plugin/src/index.js";
 
 test("observer is opt-in and window events are idempotent and bounded", async () => {
@@ -75,7 +75,8 @@ test("observer is opt-in and window events are idempotent and bounded", async ()
 });
 
 test("observer failures stay local", async () => {
-  const handler = createObserverHandlers(join(tmpdir(), "nonexistent-observer-sidecar.db"));
+  const handler = openObserverRuntime(join(tmpdir(), "nonexistent-observer-sidecar.db"));
+  assert.deepEqual(Object.keys(handler).sort(), ["close", "heartbeat", "launch"]);
   const before = { decision: "allow", action: "observe" };
   assert.deepEqual(await handler.launch({ runId: "c".repeat(32), launchId: "d".repeat(32), anchor: "window", atMs: Date.now() }), { ok: false });
   assert.deepEqual(before, { decision: "allow", action: "observe" });

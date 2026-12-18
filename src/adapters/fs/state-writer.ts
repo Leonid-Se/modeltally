@@ -9,7 +9,7 @@ import {
   validatedUsageCacheEntry,
   type GateEvaluationRecord,
   type UsageCacheEntry,
-} from "../../../src/core/quota-gate.js";
+} from "../../core/quota-gate.js";
 
 type StateWrite =
   | { kind: "cache"; path: string; entry: UsageCacheEntry }
