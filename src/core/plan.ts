@@ -46,7 +46,12 @@ export function windowPace(input: {
     }
   }
   const capScaled = BigInt(Math.round(input.spec.capPercent * 1_000_000));
-  const capUsed = capScaled === 0n ? 0n : (used * 100_000_000n) / capScaled;
+  // Round UP: a positive usage never reads as 0% of the cap.
+  const usedNumerator = used * 100_000_000n;
+  const capUsed =
+    capScaled === 0n || usedNumerator === 0n
+      ? 0n
+      : (usedNumerator + capScaled - 1n) / capScaled;
   const minutesToReset = Math.max(0, Math.round((interval.endMs - input.atMs) / 60_000));
   const elapsedMs = Math.max(1, input.atMs - interval.startMs);
   let minutesToExhaustionAtPace: number | undefined;

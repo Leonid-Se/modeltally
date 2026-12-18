@@ -698,6 +698,14 @@ describe("snapshot selection, diff, staleness", () => {
     assert.equal(snapshotInEffectAt([snap], FETCHED_AT + 1000)?.id, SNAPSHOT_ID);
   });
 
+  test("equal fetchedAt resolves by snapshot id, not input order", () => {
+    const base = loadGoFixture();
+    const a: CatalogSnapshot = { ...base, id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV") };
+    const b: CatalogSnapshot = { ...base, id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FBV") };
+    assert.equal(snapshotInEffectAt([a, b], FETCHED_AT)?.id, b.id);
+    assert.equal(snapshotInEffectAt([b, a], FETCHED_AT)?.id, b.id);
+  });
+
   test("diff reports added/removed/changed models", () => {
     const before = loadGoFixture();
     const after: CatalogSnapshot = {

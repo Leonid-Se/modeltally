@@ -177,6 +177,20 @@ describe("pace and residual", () => {
     assert.equal(overridden.usedPercentScaled, 30_000_000n);
   });
 
+  test("positive usage never truncates to 0% of the cap", () => {
+    const spec: WindowSpec = {
+      key: "rolling", kind: "fixed", lengthMs: 3600_000, anchorMs: 0, capPercent: 3,
+    };
+    const pace = windowPace({
+      spec, atMs: 1000, usage: [{ timestampMs: 500, sharePercentScaled: 1n }],
+    });
+    // 1e8 / 3e6 rounds up to 34, not down to 33.
+    assert.equal(pace.capUsedPercentScaled, 34n);
+    assert.equal(windowPercentFromMonthlyShare(1n, 3), 34n);
+    // Exact divisions are unchanged.
+    assert.equal(windowPercentFromMonthlyShare(48_000_000n, 50), 96_000_000n);
+  });
+
   test("fallback_assumption facts never contribute to quota share", () => {
     const snapshot: CatalogSnapshot = {
       id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),

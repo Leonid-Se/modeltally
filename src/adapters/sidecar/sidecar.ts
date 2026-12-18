@@ -1543,7 +1543,12 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   countSnapshots(tx: StorageTransaction): number {
-    const row = this.one(tx, "SELECT COUNT(*) AS c FROM price_snapshot");
+    // Same set as listSnapshots: archived snapshots are history.
+    const row = this.one(
+      tx,
+      `SELECT COUNT(*) AS c FROM price_snapshot p
+       WHERE NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'snapshot_archive:' || p.id)`,
+    );
     return Number(row?.["c"] ?? 0);
   }
 
@@ -2611,7 +2616,9 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   countStaleSnapshots(tx: StorageTransaction, cutoffMs: number): number {
     const row = this.one(
       tx,
-      "SELECT COUNT(*) AS c FROM price_snapshot WHERE COALESCE(last_seen_at, fetched_at) < ?",
+      `SELECT COUNT(*) AS c FROM price_snapshot p
+       WHERE COALESCE(last_seen_at, fetched_at) < ?
+         AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'snapshot_archive:' || p.id)`,
       [cutoffMs],
     );
     return Number(row?.["c"] ?? 0);

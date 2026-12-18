@@ -158,7 +158,10 @@ export function resolveCatalogModel(
   return byAlias;
 }
 
-/** The last snapshot fetched no later than `atMs`, if any. */
+/**
+ * The last snapshot fetched no later than `atMs`, if any. Equal fetch
+ * times resolve by snapshot id (higher wins), never by input order.
+ */
 export function snapshotInEffectAt(
   snapshots: readonly CatalogSnapshot[],
   atMs: number,
@@ -167,7 +170,9 @@ export function snapshotInEffectAt(
   for (const snapshot of snapshots) {
     if (
       snapshot.fetchedAtMs <= atMs &&
-      (best === undefined || snapshot.fetchedAtMs > best.fetchedAtMs)
+      (best === undefined ||
+        snapshot.fetchedAtMs > best.fetchedAtMs ||
+        (snapshot.fetchedAtMs === best.fetchedAtMs && snapshot.id > best.id))
     ) {
       best = snapshot;
     }

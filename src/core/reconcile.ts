@@ -275,7 +275,10 @@ export function windowPercentFromMonthlyShare(
 ): bigint {
   const capScaled = BigInt(Math.round(capPercent * 1_000_000));
   if (capScaled <= 0n) throw new RangeError("reconcile: capPercent must be positive");
-  return (monthlySharePercentScaled * 100_000_000n) / capScaled;
+  // Round UP: any positive usage must never become 0% used (that would
+  // overstate the remaining quota). Exact divisions are unchanged.
+  const numerator = monthlySharePercentScaled * 100_000_000n;
+  return numerator === 0n ? 0n : (numerator + capScaled - 1n) / capScaled;
 }
 
 /** Per-model computed quota shares from priced facts in a window. */
