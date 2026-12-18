@@ -179,7 +179,7 @@ export default Plugin.define({
 
     const cache = new FileUsageCache(join(stateDir, "usage-cache.json"));
     const journal = new GateJournal(join(stateDir, "gate-evaluations.jsonl"));
-    type EntryState = { generation: number; value: string | undefined; pending: number; warned: boolean; notifiedKey: string | undefined };
+    type EntryState = { generation: number; value: string | undefined; pending: number; warned: boolean; notifiedKey: string | undefined; entryKey?: string };
     const entries = new Map<string, EntryState>();
     let disposed = false;
 
@@ -317,12 +317,31 @@ export default Plugin.define({
       }
     }
 
-    function boundedEntry(sessionID: string, value: string | undefined, budget: HookDeadline, warned = false) {
+    function boundedEntry(
+      sessionID: string,
+      value: string | undefined,
+      budget: HookDeadline,
+      warned = false,
+      dedupeKey?: string,
+    ) {
       const state = entries.get(sessionID) ?? { generation: 0, value: undefined, pending: 0, warned: false, notifiedKey: undefined };
+      // Same warning state: the entry already carries it. Rewriting it
+      // would only churn the model context with a new observed-at time.
+      if (value !== undefined && dedupeKey !== undefined &&
+          state.entryKey === dedupeKey && state.value !== undefined) {
+        state.warned = warned || state.warned;
+        entries.set(sessionID, state);
+        return Promise.resolve();
+      }
       state.generation += 1;
       state.value = value;
       state.warned = value !== undefined && (warned || state.warned);
-      if (value === undefined) state.notifiedKey = undefined;
+      if (value === undefined) {
+        state.notifiedKey = undefined;
+        state.entryKey = undefined;
+      } else if (dedupeKey !== undefined) {
+        state.entryKey = dedupeKey;
+      }
       entries.set(sessionID, state);
       return budget.wait(writeEntry(sessionID, state));
     }
@@ -631,7 +650,7 @@ export default Plugin.define({
                 }
                 if (action === "warn") {
                   const text = warnText(evaluation, config);
-                  const entryWait = boundedEntry(event.sessionID, text, budget, true);
+                  const entryWait = boundedEntry(event.sessionID, text, budget, true, noticeKeyFor(evaluation));
                   const generation = entries.get(event.sessionID)?.generation ?? -1;
                   await entryWait;
                   await notifyOnce(event.sessionID, evaluation, text, budget, generation);
@@ -645,7 +664,7 @@ export default Plugin.define({
                 if (evaluation.reason === "partial_blind" ||
                     (evaluation.reason === "quota_unknown" && (config.mode === "block" || marked?.warned))) {
                   const text = blindText(evaluation, config.hardStaleMs);
-                  const entryWait = boundedEntry(event.sessionID, text, budget);
+                  const entryWait = boundedEntry(event.sessionID, text, budget, false, noticeKeyFor(evaluation));
                   const generation = entries.get(event.sessionID)?.generation ?? -1;
                   await entryWait;
                   await notifyOnce(event.sessionID, evaluation, text, budget, generation);

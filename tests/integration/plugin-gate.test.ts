@@ -52,6 +52,7 @@ interface FixtureState {
   readonly stateDir: string;
   readonly hooks: CapturedHook[];
   readonly entries: Map<string, string>;
+  entryPuts: number;
   readonly removed: string[];
   readonly synthetics: Array<{ sessionID: string; text: string; description?: string; delivery?: string; resume?: boolean }>;
   readonly tools: Map<string, FakeToolDef>;
@@ -91,6 +92,7 @@ async function setupFixture(
     stateDir,
     hooks,
     entries,
+    entryPuts: 0,
     removed,
     synthetics,
     rpcEmitted,
@@ -171,6 +173,7 @@ async function setupFixture(
       instructions: {
         entry: {
           put: async ({ sessionID, value }: { sessionID: string; key: string; value: string }) => {
+            state.entryPuts += 1;
             await state.putDelay;
             if (state.hangEntry === true) {
               await new Promise<never>(() => {});
@@ -1014,6 +1017,24 @@ describe("plugin gate wiring (fake ctx)", () => {
       const records = journalRecords(fx.stateDir);
       assert.equal(records[0]?.["decision"], "block");
       assert.equal(records[0]?.["mode"], "block");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("an unchanged warn state rewrites the entry only once", async () => {
+    const fx = await setupFixture({ mode: "warn" });
+    try {
+      fx.percent = 90;
+      const scoped = fx.hooks.find((h) => h.opts?.["providerID"] === "opencode-go");
+      assert.ok(scoped);
+      await scoped.cb(fakeEvent());
+      const afterFirst = fx.entryPuts;
+      assert.ok(afterFirst >= 1);
+      // Same bound and reset: the volatile observed-at time must not
+      // cause another entry write.
+      await scoped.cb(fakeEvent());
+      assert.equal(fx.entryPuts, afterFirst);
     } finally {
       fx.cleanup();
     }
