@@ -126,7 +126,7 @@ separate live approval) is required before using an existing dev DB.
 
 | Priority | Gap | Notes |
 |---|---|---|
-| P1 | Recommendations lack a common host-allowed input. | Both entry points now return explicit `UNK/host_allowed_unavailable`; host policy itself remains unverified. |
+| P1 | Recommendations lack a common host-allowed input. | Both entry points return `UNK/host_allowed_unavailable`; SDK `model.list` returns available-model snapshots but its policy completeness and settlement are not established. See architecture for checked interfaces. |
 | P1 | Imported snapshot children previously fed active snapshots. | New imports are archived locally by default; `catalog trust --snapshot <id>` activates a chosen snapshot. Existing pre-fix imports cannot be distinguished automatically. |
 | P2 | Env Go key not bound to origin for custom HTTPS endpoints (D13). | Owner must define custom endpoint/env policy. |
 | P2 | No measurable decision → outcome → recommendation loop (D9/B1/B4/B6/B14): manual marks without messageId, auto signals lack positive evidence/task class, cold-start ranking. | Needs decision identity/outcome contract first. |

@@ -524,8 +524,16 @@ describe("phase ii payload blobs, observations and retention", () => {
           ...payload,
           price_snapshot: rows.map((r) => ({ ...r, fetched_at: 1, last_seen_at: FETCHED_AT + 9999 })),
           price_rate: [...rates, { ...rates[0], model_id: "injected" }],
+          model_alias: [{ snapshot_id: SNAPSHOT_ID, provider_id: "opencode", owner_model_id: "injected", alias: "a", canonical_model_id: "injected" }],
+          go_monthly_usage: [{ snapshot_id: SNAPSHOT_ID }],
+          peak_multiplier: [{ snapshot_id: SNAPSHOT_ID }],
+          model_privacy: [{ snapshot_id: SNAPSHOT_ID }],
         };
-        a.store.importTables(tx, forged);
+        const counts = a.store.importTables(tx, forged);
+        assert.equal(counts["price_rate_dropped_existing_snapshot"], rates.length + 1);
+        for (const table of ["model_alias", "go_monthly_usage", "peak_multiplier", "model_privacy"]) {
+          assert.equal(counts[`${table}_dropped_existing_snapshot`], 1);
+        }
         const after = a.store.listSnapshots(tx)[0]!;
         assert.equal(after.fetchedAtMs, FETCHED_AT);
         assert.equal(after.lastSeenAtMs, FETCHED_AT);

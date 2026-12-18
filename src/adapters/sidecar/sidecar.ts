@@ -3435,6 +3435,12 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     // 4) Snapshot children (snapshot_id remapped).
     for (const table of ["price_rate", "model_alias", "go_monthly_usage", "peak_multiplier", "model_privacy"]) {
       let rows = asRows(table);
+      // These rows are deliberately not merged into an existing local
+      // snapshot, even if they are identical. Report every omitted row,
+      // including aliases without an owner stamp, separately from inserts.
+      counts[`${table}_dropped_existing_snapshot`] = rows.filter(
+        (row) => existingSnapshots.has(String(row["snapshot_id"])),
+      ).length;
       if (table === "model_alias") {
         // Pre-owner-stamp rows carry no provenance: guessing an
         // owner can resurrect the unsafe alias-to-canonical

@@ -476,7 +476,8 @@ export interface SidecarStorePort
   /** Retained rule assertions for bounded dated-rule resolution in pricing. */
   listRuleAssertions(tx: StorageTransaction): readonly RuleAssertionInput[];
   exportTables(tx: StorageTransaction): Record<string, unknown[]>;
-  /** Idempotent import of an exported payload; returns inserted counts per table. */
+  /** Insert counts per table plus `<table>_dropped_existing_snapshot` counts
+   * for imported snapshot children deliberately not merged into existing rows. */
   importTables(
     tx: StorageTransaction,
     payload: Record<string, unknown[]>,

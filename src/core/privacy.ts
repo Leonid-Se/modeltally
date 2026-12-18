@@ -211,11 +211,9 @@ export function privacyAttributesFor(
   snapshots: readonly CatalogSnapshot[],
   providerId: string,
   modelId: string,
-  opts?: { readonly providerAliases?: Readonly<Record<string, string>> },
 ): PrivacyClassification {
-  const effectiveProviderId = opts?.providerAliases?.[providerId] ?? providerId;
-  const policy = policyForProvider(effectiveProviderId);
-  const sourceKind = sourceKindForProvider(effectiveProviderId);
+  const policy = policyForProvider(providerId);
+  const sourceKind = sourceKindForProvider(providerId);
   const seenOf = (s: CatalogSnapshot) => s.lastSeenAtMs ?? s.fetchedAtMs;
   let best: CatalogSnapshot | undefined;
   for (const s of snapshots) {
@@ -327,7 +325,6 @@ export function computeEligibleRecommendations(
     readonly privacyLayers?: readonly PrivacyPolicyConfig[];
     readonly taskClass?: string;
     readonly manualOnly?: boolean;
-    readonly providerAliases?: Readonly<Record<string, string>>;
     readonly hostAllowedUnavailable?: boolean;
   },
 ): EligibleRecommendResult {
@@ -341,9 +338,7 @@ export function computeEligibleRecommendations(
     if (!classifications.has(key)) {
       classifications.set(
         key,
-        opts.hostAllowedUnavailable === true ? unk("host_allowed_unavailable") : privacyAttributesFor(opts.snapshots, g.providerId, g.modelId, {
-          ...(opts.providerAliases !== undefined ? { providerAliases: opts.providerAliases } : {}),
-        }),
+        opts.hostAllowedUnavailable === true ? unk("host_allowed_unavailable") : privacyAttributesFor(opts.snapshots, g.providerId, g.modelId),
       );
     }
   }
