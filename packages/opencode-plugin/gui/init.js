@@ -194,6 +194,35 @@ module.exports = plugin.defineWindow((ctx) => {
     return "success";
   };
 
+  // The menu always has content: every known window with its reset date
+  // and time, or a single status row while there is no answer yet. An
+  // empty menu on click told the owner nothing.
+  const menuRows = () => {
+    const windows =
+      answered && state !== null && Array.isArray(state.windows) ? state.windows : [];
+    const rows = windows.filter(Boolean).map((w) => ({
+      id: String(w.key),
+      label: shortLabel(w.key),
+      icon: "clock",
+      detail:
+        (w.remainingBoundScaled !== undefined ? `≤${formatBound(w.remainingBoundScaled)}` : "?") +
+        (w.resetsAtMs !== undefined ? ` · resets ${formatReset(w.resetsAtMs)}` : "") +
+        (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : ""),
+    }));
+    if (rows.length > 0) return rows;
+    return [{
+      id: "status",
+      label: "quota",
+      icon: "clock",
+      detail:
+        !hasRpc && !hasRequest
+          ? "RPC unavailable"
+          : lastStatus === ""
+            ? "waiting for an answer"
+            : lastStatus,
+    }];
+  };
+
   const viewNow = () => {
     void changed.Version();
     void clock.Version();
@@ -201,15 +230,16 @@ module.exports = plugin.defineWindow((ctx) => {
     // shows the explicit unknown text plus a short stage word instead
     // of disappearing (no payload, path or error text).
     if (!answered || state === null) {
-      if (!hasRpc && !hasRequest) return { label: "quota no-rpc", icon: "clock" };
-      return { label: lastStatus === "" ? "quota ?" : `quota ${lastStatus}`, icon: "clock" };
+      const label =
+        !hasRpc && !hasRequest ? "quota no-rpc" : lastStatus === "" ? "quota ?" : `quota ${lastStatus}`;
+      return { label, icon: "clock", rows: menuRows() };
     }
     const now = Date.now();
     const observed = state.observedAtMs;
     const ageMs = observed === undefined ? undefined : now - observed;
     const hardDead =
       ageMs !== undefined && Number.isFinite(state.hardStaleMs) && ageMs > state.hardStaleMs;
-    if (hardDead) return { label: "quota ?", icon: "clock" };
+    if (hardDead) return { label: "quota ?", icon: "clock", rows: menuRows() };
 
     const live = (state.windows || []).filter(
       (w) =>
@@ -218,16 +248,9 @@ module.exports = plugin.defineWindow((ctx) => {
         (w.resetsAtMs === undefined || w.resetsAtMs > now) &&
         !(w.state === "fresh_no_reset" && ageMs !== undefined && ageMs >= state.ttlMs),
     );
-    if (live.length === 0) return { label: "quota ?", icon: "clock" };
+    if (live.length === 0) return { label: "quota ?", icon: "clock", rows: menuRows() };
 
-    const rows = live.map((w) => ({
-      id: w.key,
-      label: shortLabel(w.key),
-      icon: "clock",
-      detail:
-        `≤${formatBound(w.remainingBoundScaled)}` +
-        (w.resetsAtMs !== undefined ? ` · resets ${formatReset(w.resetsAtMs)}` : ""),
-    }));
+    const rows = menuRows();
 
     const tightest = live.reduce((a, b) =>
       Number(b.remainingBoundScaled) < Number(a.remainingBoundScaled) ? b : a,

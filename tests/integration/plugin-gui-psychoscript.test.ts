@@ -131,10 +131,14 @@ describe("Psychoscript GUI pill", () => {
     }
   });
 
-  test("a failed RPC shows explicit unknown, never a wrong value", async () => {
+  test("a failed RPC shows explicit unknown with a status row, never a wrong value", async () => {
     const { pills } = loadGui({ rpc: async () => { throw new Error("down"); } });
     await flush();
-    assert.equal(pills[0]?.show({})?.label, "quota error");
+    const view = pills[0]?.show({});
+    assert.equal(view?.label, "quota error");
+    // Clicking must never open an empty menu.
+    assert.equal(view?.rows?.[0]?.id, "status");
+    assert.equal(view?.rows?.[0]?.detail, "error");
   });
 
   test("observer RPC only runs when observationEnabled is true", async () => {
