@@ -158,7 +158,9 @@ here so it sits next to the Sol review; the status is against current `main`
 
 ### P3 findings
 
-Numbering follows the source (7–8 were absent there).
+The verdict says 14 P3, but the recovered text lists 12 numbered items
+(1–6 and 9–14); 7–8 are absent from the source text itself. The items below
+keep the source order.
 
 1. **§4.4 vs default `warn`**: options default `warn`, while docs say §4.4 closed and plugin `observe`. **Status: open (owner policy).**
 2. **Retention TTL only runs on blob insert/restore**, no sweep on open/timer/CLI. **Status: partial** — limits are now configurable (`09905f4`), no periodic sweep yet.
