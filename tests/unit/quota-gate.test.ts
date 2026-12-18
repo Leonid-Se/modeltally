@@ -231,6 +231,7 @@ describe("gateActionFor mode mapping", () => {
 
 const identity: CacheIdentity = {
   endpointUrl: "https://opencode.ai/inference/go/v1/usage",
+  endpointFingerprint: "879160450bc0ee51",
   keySource: "env:MODELTALLY_GO_API_KEY",
 };
 

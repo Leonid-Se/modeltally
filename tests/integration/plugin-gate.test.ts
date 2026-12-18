@@ -252,6 +252,8 @@ function seedUsageCache(stateDir: string, opts: { weeklyPercent: number; resetsA
   const entry = {
     identity: {
       endpointUrl: "https://opencode.ai/inference/go/v1/usage",
+      // sha256(default URL).slice(0, 16)
+      endpointFingerprint: "879160450bc0ee51",
       keySource: "env:MODELTALLY_GO_API_KEY",
     },
     snapshot: {
@@ -837,6 +839,7 @@ describe("plugin gate wiring (fake ctx)", () => {
       const entry = {
         identity: {
           endpointUrl: "https://opencode.ai/inference/go/v1/usage",
+          endpointFingerprint: "879160450bc0ee51",
           keySource: "env:MODELTALLY_GO_API_KEY",
         },
         snapshot: {

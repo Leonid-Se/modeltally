@@ -96,7 +96,11 @@ describe("GateJournal", () => {
 });
 
 describe("FileUsageCache", () => {
-  const identity = { endpointUrl: "https://opencode.ai/inference/go/v1/usage", keySource: "env:K" };
+  const identity = {
+    endpointUrl: "https://opencode.ai/inference/go/v1/usage",
+    endpointFingerprint: "879160450bc0ee51",
+    keySource: "env:K",
+  };
   const entry = (fetchedAtMs: number, percent: number): UsageCacheEntry => ({
     identity,
     snapshot: {
