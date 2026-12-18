@@ -435,8 +435,9 @@ export interface SidecarStorePort
   /**
    * Inputs for the dated-tariff report of one revision: its immutable
    * fact chain (as-of metadata), recorded boundary evidence and the
-   * latest launch. `acceptedAtMs` equals `pricedAtMs` today: the store
-   * keeps one local time per fact (documented limitation).
+   * latest launch. `acceptedAtMs` is the separate local acceptance time
+   * (`msg_cost.accepted_at`); legacy rows without a fact id fall back to
+   * `pricedAtMs`.
    */
   tariffReportInputs(tx: StorageTransaction, revisionId: string): {
     readonly facts: ReadonlyArray<{
