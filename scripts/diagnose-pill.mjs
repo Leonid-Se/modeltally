@@ -122,7 +122,8 @@ const shown = pill?.show({});
 report.gui.label = shown?.label;
 report.gui.rows = shown?.rows?.map((r) => r.label);
 check("pill registered", () => assert.ok(pill));
-check("hidden until a source answers (D3)", () => assert.equal(report.gui.hiddenBeforeAnswer, null));
+check("visible with explicit unknown before a source answers", () =>
+  assert.equal(report.gui.hiddenBeforeAnswer?.label, "quota ?"));
 check("label shows 5h/w/m with monthly", () =>
   assert.equal(shown?.label, "5h ≤43% · w ≤10% · m ≤4% · observe"));
 check("rows are 5h/w/m", () =>
@@ -131,8 +132,8 @@ check("rows are 5h/w/m", () =>
 const failing = loadGui({ rpc: async () => { throw new Error("rpc down"); } });
 await flush();
 report.gui.hiddenOnRpcFailure = failing.pills[0]?.show({}) ?? null;
-check("failed RPC leaves the pill hidden", () =>
-  assert.equal(report.gui.hiddenOnRpcFailure, null));
+check("failed RPC shows explicit unknown", () =>
+  assert.match(String(report.gui.hiddenOnRpcFailure?.label), /^quota (error|\?|http-\d+)$/));
 
 const optIn = loadGui({
   pluginOptions: { observationEnabled: true },

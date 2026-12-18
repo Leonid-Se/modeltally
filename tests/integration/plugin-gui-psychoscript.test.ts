@@ -68,7 +68,7 @@ function loadGui(options: {
   const moduleRecord = { exports: {} as unknown };
   const sandbox = {
     require: (id: string) => (id === "@opencode/plugin" ? pluginModule : {}),
-    task: { delay: (_seconds: number, _cb: () => void) => { runDelays.push(_seconds); } },
+    task: { delay: (seconds: number) => { runDelays.push(seconds); } },
     module: moduleRecord,
     exports: moduleRecord.exports,
     console,
@@ -105,7 +105,7 @@ function indicatorState(windows: Array<{ key: string; bound: string }>): Record<
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe("Psychoscript GUI pill", () => {
-  test("hidden until a source answers (D3), then shows 5h/w/m with monthly", async () => {
+  test("visible with explicit unknown before an answer, then shows 5h/w/m with monthly", async () => {
     const { pills } = loadGui({
       rpc: async () => indicatorState([
         { key: "rolling", bound: "42300000" },
@@ -115,8 +115,9 @@ describe("Psychoscript GUI pill", () => {
     });
     const pill = pills[0];
     assert.ok(pill);
-    // First synchronous call: the RPC has not answered yet.
-    assert.equal(pill.show({}), null);
+    // First synchronous call: the RPC has not answered yet, but the
+    // pill is visible with explicit unknown text (never hidden).
+    assert.match(String(pill.show({})?.label), /^quota (error|\?|http-\d+|no-rpc)$/);
     await flush();
     const shown = pill.show({});
     assert.ok(shown);
@@ -125,10 +126,10 @@ describe("Psychoscript GUI pill", () => {
     assert.deepEqual(shown.rows?.map((r) => r.label), ["5h", "w", "m"]);
   });
 
-  test("a failed RPC leaves the pill hidden, never a wrong value", async () => {
+  test("a failed RPC shows explicit unknown, never a wrong value", async () => {
     const { pills } = loadGui({ rpc: async () => { throw new Error("down"); } });
     await flush();
-    assert.equal(pills[0]?.show({}), null);
+    assert.equal(pills[0]?.show({})?.label, "quota error");
   });
 
   test("observer RPC only runs when observationEnabled is true", async () => {

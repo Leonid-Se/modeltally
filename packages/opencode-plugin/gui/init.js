@@ -109,18 +109,33 @@ module.exports = plugin.defineWindow((ctx) => {
     changed.Fire();
   };
 
+  const hasRpc = typeof Server.RpcAsync === "function";
+  const hasRequest = typeof Server.RequestAsync === "function";
+  let lastStatus = "";
   const refresh = async () => {
     if (inFlight || stopped) return;
     inFlight = true;
     try {
-      // The RPC wire contract takes the payload under `input`; the
-      // indicator method ignores it, so this is also safe if the host
-      // wraps the argument itself.
-      const res = await Server.RpcAsync("modeltally-indicator", "getIndicator", { input: {} });
-      if (res && res.ok && res.json) apply(res.json);
-    } catch (err) {
-      // Collection errors never change the gate; the pill just keeps
-      // the last answer (or stays hidden when nothing ever answered).
+      // The RPC wire contract takes the payload under `input`.
+      // RequestAsync is the documented generic path; RpcAsync is the
+      // typed shortcut kept as a fallback.
+      let res;
+      if (hasRequest) {
+        res = await Server.RequestAsync("POST", "/api/rpc/modeltally-indicator/getIndicator", { input: {} });
+      } else if (hasRpc) {
+        res = await Server.RpcAsync("modeltally-indicator", "getIndicator", { input: {} });
+      } else {
+        lastStatus = "no-rpc";
+        return;
+      }
+      lastStatus = res && res.ok ? "ok" : res ? `http-${res.status}` : "no-response";
+      const json = res && res.json ? res.json : undefined;
+      const payload = json && json.output ? json.output : json;
+      if (payload) apply(payload);
+    } catch {
+      // Collection errors never change the gate; the short status
+      // word below is the only thing shown (no error text, no paths).
+      lastStatus = "error";
     } finally {
       inFlight = false;
     }
@@ -167,7 +182,13 @@ module.exports = plugin.defineWindow((ctx) => {
   const viewNow = () => {
     void changed.Version();
     void clock.Version();
-    if (!answered || state === null) return null; // never answered: hidden
+    // Always visible: before any answer (or after a failure) the pill
+    // shows the explicit unknown text plus a short stage word instead
+    // of disappearing (no payload, path or error text).
+    if (!answered || state === null) {
+      if (!hasRpc && !hasRequest) return { label: "quota no-rpc", icon: "clock" };
+      return { label: lastStatus === "" ? "quota ?" : `quota ${lastStatus}`, icon: "clock" };
+    }
     const now = Date.now();
     const observed = state.observedAtMs;
     const ageMs = observed === undefined ? undefined : now - observed;
