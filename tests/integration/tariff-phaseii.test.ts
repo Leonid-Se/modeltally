@@ -1193,6 +1193,109 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     }
   });
 
+  function rateRule(
+    id: string,
+    overrides: readonly Record<string, unknown>[],
+    factorScaled?: number,
+    extra?: Partial<RuleAssertionInput>,
+  ): RuleAssertionInput {
+    return rule(id, factorScaled ?? 10_000, {
+      valueJson: JSON.stringify({
+        ...(factorScaled !== undefined ? { factorScaled } : {}),
+        rateOverrides: overrides,
+      }),
+      ...extra,
+    });
+  }
+
+  test("rate overrides resolve deterministically and conflicts stay unknown", () => {
+    const resolve = (rules: RuleAssertionInput[]) => resolveTariffRuleFactorAt({
+      rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+    });
+    const override = { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "2000000" };
+    const single = resolve([rateRule("b-rule", [override])]);
+    assert.equal(single.status, "resolved");
+    if (single.status === "resolved") {
+      assert.equal(single.factorScaled, 10_000);
+      assert.deepEqual(single.rateOverrides?.map((o) => [o.ruleId, o.kind, o.unit, o.usdMicrosPerMillionTokens]),
+        [["b-rule", "input", "tokens", "2000000"]]);
+    }
+    // Same dimension and rate agree; the smaller assertion ID is kept.
+    const agreeing = resolve([rateRule("b-rule", [override]), rateRule("a-rule", [override])]);
+    assert.equal(agreeing.status === "resolved" ? agreeing.rateOverrides?.[0]?.ruleId : undefined, "a-rule");
+    // Different exact rates for the same dimension never pick a winner.
+    assert.deepEqual(
+      resolve([rateRule("b-rule", [override]),
+        rateRule("c-rule", [{ ...override, usdMicrosPerMillionTokens: "3000000" }])]),
+      { status: "unknown", reason: "conflicting_rules" },
+    );
+    // A superseded assertion no longer contributes its rate.
+    const superseded = resolve([
+      rateRule("old", [{ ...override, usdMicrosPerMillionTokens: "9000000" }]),
+      rateRule("new", [override], undefined, { supersedes: "old", effectiveFromMs: FETCHED_AT }),
+    ]);
+    assert.equal(superseded.status === "resolved" ? superseded.rateOverrides?.[0]?.ruleId : undefined, "new");
+  });
+
+  test("a dated rate override prices a dimension the catalog lacks, with provenance", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "rate-override.db"), { create: true });
+    try {
+      seedRevision(opened);
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO token_count(revision_id, norm_version, kind, unit, count)
+           VALUES ('rev-1', ?, 'image', 'image', 2)`,
+          [NORM_GENERATION],
+        );
+        opened.store.saveSnapshot(tx, pricedModelSnapshot("snap-1", FETCHED_AT, true));
+        // Context is 1000 input tokens: the tier-100 rate applies, the
+        // tier-5000 one does not, and the base one is less specific.
+        opened.store.insertRuleAssertion(tx, rateRule("image-rate", [
+          { kind: "image", unit: "image", usdMicrosPerMillionTokens: "400000" },
+          { kind: "image", unit: "image", usdMicrosPerMillionTokens: "500000", tierMinContextTokens: 100 },
+          { kind: "image", unit: "image", usdMicrosPerMillionTokens: "600000", tierMinContextTokens: 5000 },
+        ]));
+      });
+      const result = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: opened.database.transaction((tx) => opened.store.listSnapshots(tx)),
+      });
+      assert.equal(result.priced, 1);
+      const fact = opened.database.transaction((tx) => opened.store.listPricedFacts(tx))[0];
+      assert.equal(fact?.completeness, "full");
+      const linesJson = opened.database.transaction((tx) =>
+        tx.queryOne("SELECT lines_json FROM msg_cost WHERE revision_id = 'rev-1'", [], (r) => r),
+      );
+      const parsed = parseCostLinesJson(String(linesJson?.["lines_json"]));
+      const image = parsed.lines.find((line) => line.kind === "image");
+      assert.equal(image?.rateUsdMicrosPerMillionTokens, 500_000n);
+      assert.equal(image?.rateRuleAssertionId, "image-rate");
+      assert.equal(image?.exactScaledUsd, 500_000n * 2n * 10_000n);
+      // The serialized fact round-trips the new provenance field.
+      assert.equal(parseCostLinesJson(serializeCostLines(parsed)).lines
+        .find((line) => line.kind === "image")?.rateRuleAssertionId, "image-rate");
+    } finally {
+      opened.database.close();
+    }
+  });
+
+  test("all override tiers are carried deterministically for the pricing layer", () => {
+    const resolved = resolveTariffRuleFactorAt({
+      rules: [rateRule("base", [
+        { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "1000000" },
+        { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "2000000", tierMinContextTokens: 100 },
+        { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "3000000", tierMinContextTokens: 500 },
+      ])],
+      atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+    });
+    assert.equal(resolved.status, "resolved");
+    if (resolved.status === "resolved") {
+      assert.deepEqual(resolved.rateOverrides?.map((o) => o.tierMinContextTokens), [0, 100, 500]);
+    }
+  });
+
   test("reprice to unknown retracts the active fact idempotently", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retract.db"), { create: true });

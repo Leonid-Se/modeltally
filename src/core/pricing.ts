@@ -9,7 +9,10 @@
 // derived view presents micros/dollars/share.
 
 import type { EntityId } from "../domain/identity.js";
-import type { UnknownPriceReason } from "../domain/money.js";
+import {
+  listPriceUsdMicrosPerMillionTokens,
+  type UnknownPriceReason,
+} from "../domain/money.js";
 import {
   TOKEN_KINDS,
   TOKEN_UNITS,
@@ -27,7 +30,11 @@ import {
 } from "./catalog.js";
 import { sourceKindForProvider, type PolicyStatus } from "./policy.js";
 import type { RuleAssertionInput } from "./observations.js";
-import { combineScaledFactors, resolveTariffRuleFactorAt } from "./tariff-rules.js";
+import {
+  combineScaledFactors,
+  resolveTariffRuleFactorAt,
+  type TariffRateOverride,
+} from "./tariff-rules.js";
 
 /**
  * Generation stamp, NOT a schema version. Price rows are immutable
@@ -65,6 +72,8 @@ export interface PricedLine {
   readonly reasoningStatus?: PolicyStatus;
   /** Dated rule assertion(s) whose multiplier produced factorScaled. */
   readonly ruleAssertionId?: string;
+  /** Dated rule assertion that supplied this line's exact rate. */
+  readonly rateRuleAssertionId?: string;
 }
 
 /** One token kind (positive count) that could not be priced. */
@@ -279,6 +288,26 @@ function pickRate(
   return best;
 }
 
+/** Highest applicable tier wins; equal tiers resolve by rule ID. */
+function pickRateOverride(
+  overrides: readonly TariffRateOverride[] | undefined,
+  kind: TokenKind,
+  unit: TokenCount["unit"],
+  contextTokens: bigint,
+): TariffRateOverride | undefined {
+  let best: TariffRateOverride | undefined;
+  for (const override of overrides ?? []) {
+    if (override.kind !== kind || override.unit !== unit) continue;
+    if (BigInt(override.tierMinContextTokens) > contextTokens) continue;
+    if (best === undefined ||
+        override.tierMinContextTokens > best.tierMinContextTokens ||
+        (override.tierMinContextTokens === best.tierMinContextTokens && override.ruleId < best.ruleId)) {
+      best = override;
+    }
+  }
+  return best;
+}
+
 export function priceMessage(input: {
   readonly counts: readonly TokenCount[];
   readonly timestampMs: number;
@@ -368,6 +397,7 @@ export function priceMessage(input: {
   }
   let factorScaled = catalogFactorScaled;
   let ruleAssertionId: string | undefined;
+  let rateOverrides: readonly TariffRateOverride[] | undefined;
   if (input.options.ruleAssertions !== undefined && input.options.ruleAssertions.length > 0) {
     const rule = resolveTariffRuleFactorAt({
       rules: input.options.ruleAssertions,
@@ -391,6 +421,7 @@ export function priceMessage(input: {
       }
       factorScaled = combined;
       ruleAssertionId = rule.ruleId;
+      rateOverrides = rule.rateOverrides;
     }
   }
   const lines: PricedLine[] = [];
@@ -406,6 +437,22 @@ export function priceMessage(input: {
         rateKind = "output";
         viaOutputFallback = true;
       }
+    }
+    // A dated rate override is an explicit exact assertion for this
+    // dimension: it prices even when the catalog has no rate (this is
+    // how a non-token unit gets a proven per-million denominator).
+    let rateRuleAssertionId: string | undefined;
+    const override = pickRateOverride(rateOverrides, rateKind, count.unit, contextTokens);
+    if (override !== undefined) {
+      rate = {
+        kind: override.kind,
+        unit: override.unit,
+        usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(
+          BigInt(override.usdMicrosPerMillionTokens),
+        ),
+        tierMinContextTokens: override.tierMinContextTokens,
+      };
+      rateRuleAssertionId = override.ruleId;
     }
     if (rate === undefined) {
       // Partial pricing: record this (kind, unit) as unknown and keep
@@ -444,6 +491,7 @@ export function priceMessage(input: {
         ? { reasoningStatus: input.options.reasoningStatus }
         : {}),
       ...(ruleAssertionId !== undefined ? { ruleAssertionId } : {}),
+      ...(rateRuleAssertionId !== undefined ? { rateRuleAssertionId } : {}),
     });
     total += exact;
   }
@@ -564,12 +612,14 @@ function parsePricedLineRecord(value: unknown, index: number): PricedLine {
   const rateKindRaw = value["rateKind"];
   const reasoningStatusRaw = value["reasoningStatus"];
   const ruleAssertionIdRaw = value["ruleAssertionId"];
-  if (
-    ruleAssertionIdRaw !== undefined &&
-    (typeof ruleAssertionIdRaw !== "string" || ruleAssertionIdRaw.length === 0 ||
-      ruleAssertionIdRaw.length > 4096)
-  ) {
-    throw linesJsonError(`lines[${index}].ruleAssertionId must be a bounded non-empty string`);
+  const rateRuleAssertionIdRaw = value["rateRuleAssertionId"];
+  for (const [field, raw] of [["ruleAssertionId", ruleAssertionIdRaw], ["rateRuleAssertionId", rateRuleAssertionIdRaw]] as const) {
+    if (
+      raw !== undefined &&
+      (typeof raw !== "string" || raw.length === 0 || raw.length > 4096)
+    ) {
+      throw linesJsonError(`lines[${index}].${field} must be a bounded non-empty string`);
+    }
   }
   const parsedRateKind = rateKindRaw !== undefined
     ? parseKindField(rateKindRaw, `lines[${index}].rateKind`)
@@ -596,6 +646,7 @@ function parsePricedLineRecord(value: unknown, index: number): PricedLine {
       ? { reasoningStatus: parseReasoningStatusField(reasoningStatusRaw, `lines[${index}].reasoningStatus`) }
       : {}),
     ...(ruleAssertionIdRaw !== undefined ? { ruleAssertionId: String(ruleAssertionIdRaw) } : {}),
+    ...(rateRuleAssertionIdRaw !== undefined ? { rateRuleAssertionId: String(rateRuleAssertionIdRaw) } : {}),
   };
 }
 

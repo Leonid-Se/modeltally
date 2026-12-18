@@ -1,15 +1,26 @@
 // Minimal, bounded execution of dated tariff rules stored as immutable
-// rule_assertion rows. Only the documented multiplier contract is
+// rule_assertion rows. Only the documented multiplier/rate contract is
 // interpreted here; unknown formats or conflicts stay unknown.
 //
 // Rule contract (category = "multiplier", ruleFormat = TARIFF_RULE_FORMAT):
 //   scope_json: { providerId?, modelId?, sourceKind? }
-//   value_json: { factorScaled: non-negative safe integer, when?: TariffPredicate }
-//   effective_from / effective_to on the row bound the application window.
+//   value_json: {
+//     factorScaled?: non-negative safe integer,
+//     when?: TariffPredicate,
+//     rateOverrides?: [{ kind, unit, usdMicrosPerMillionTokens,
+//                        tierMinContextTokens? }]
+//   }
+//   effective_from / effective_to on the row bound the application window
+//   (several rows with adjacent windows form a schedule).
 // An applicable rule multiplies the catalog time/date multiplier once,
 // with the same half-up x10,000 rounding; factorScaled 0 is an explicit
-// free rule. Conflicting applicable rules never pick a winner.
+// free rule. A rate override supplies the exact list price for one
+// (kind, unit) dimension, which is also how a non-token unit gets a
+// proven per-million denominator. Conflicting applicable rules never
+// pick a winner.
 
+import type { TokenKind, TokenUnit } from "../domain/tokens.js";
+import { TOKEN_KINDS, TOKEN_UNITS } from "../domain/tokens.js";
 import type { RuleAssertionInput } from "./observations.js";
 import {
   evaluateTariffPredicate,
@@ -20,14 +31,30 @@ import {
 
 export const TARIFF_RULE_FORMAT = "modeltally.tariff-rule.v1";
 
+/** One exact rate supplied by a dated rule for a (kind, unit, tier). */
+export interface TariffRateOverride {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  /** Exact list price per million `unit`, canonical decimal string. */
+  readonly usdMicrosPerMillionTokens: string;
+  readonly tierMinContextTokens: number;
+  readonly ruleId: string;
+}
+
 export type TariffRuleFactor =
   | { readonly status: "none" }
-  | { readonly status: "resolved"; readonly factorScaled: number; readonly ruleId: string }
+  | {
+      readonly status: "resolved";
+      readonly factorScaled: number;
+      readonly ruleId: string;
+      readonly rateOverrides?: readonly TariffRateOverride[];
+    }
   | { readonly status: "unknown"; readonly reason: string };
 
 const MAX_RULES = 2048;
 const MAX_RULE_JSON = 64 * 1024;
 const MAX_RULE_ID = 4096;
+const MAX_RATE_OVERRIDES = 256;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -71,14 +98,79 @@ function parseScope(text: string | undefined): {
   return out;
 }
 
-function parseValue(text: string | undefined): { factorScaled: number; when?: TariffPredicate } {
+interface ParsedRateOverride {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  readonly usdMicros: string;
+  readonly tierMinContextTokens: number;
+}
+
+interface ParsedRuleValue {
+  readonly factorScaled: number;
+  readonly when?: TariffPredicate;
+  readonly rateOverrides?: readonly ParsedRateOverride[];
+}
+
+function parseRateAmount(value: unknown): string {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error("rule rate must be a non-negative safe integer");
+    }
+    return BigInt(value).toString();
+  }
+  if (typeof value === "string" && /^\d{1,40}$/.test(value)) {
+    return BigInt(value).toString();
+  }
+  throw new Error("rule rate must be a non-negative integer or decimal string");
+}
+
+function parseRateOverrides(value: unknown): readonly ParsedRateOverride[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_RATE_OVERRIDES) {
+    throw new Error("rule rateOverrides must be a non-empty bounded array");
+  }
+  const seen = new Set<string>();
+  return value.map((entry, index) => {
+    if (!isRecord(entry)) throw new Error(`rule rateOverrides[${index}] must be an object`);
+    for (const key of Object.keys(entry)) {
+      if (key !== "kind" && key !== "unit" && key !== "usdMicrosPerMillionTokens" &&
+          key !== "tierMinContextTokens") {
+        throw new Error(`rule rateOverrides[${index}] has unsupported field ${key}`);
+      }
+    }
+    const kind = entry["kind"];
+    const unit = entry["unit"];
+    if (typeof kind !== "string" || !(TOKEN_KINDS as readonly string[]).includes(kind)) {
+      throw new Error(`rule rateOverrides[${index}].kind is not a known token kind`);
+    }
+    if (typeof unit !== "string" || !(TOKEN_UNITS as readonly string[]).includes(unit)) {
+      throw new Error(`rule rateOverrides[${index}].unit is not a known token unit`);
+    }
+    const tier = entry["tierMinContextTokens"] ?? 0;
+    if (typeof tier !== "number" || !Number.isSafeInteger(tier) || tier < 0) {
+      throw new Error(`rule rateOverrides[${index}].tierMinContextTokens must be a non-negative safe integer`);
+    }
+    const usdMicros = parseRateAmount(entry["usdMicrosPerMillionTokens"]);
+    const key = `${kind}\u0000${unit}\u0000${tier}`;
+    if (seen.has(key)) throw new Error(`rule rateOverrides[${index}] duplicates ${kind}/${unit}/${tier}`);
+    seen.add(key);
+    return { kind: kind as TokenKind, unit: unit as TokenUnit, usdMicros, tierMinContextTokens: tier };
+  });
+}
+
+function parseValue(text: string | undefined): ParsedRuleValue {
   const raw = parseJsonValue(text, "rule value");
   if (!isRecord(raw)) throw new Error("rule value must be an object");
   const keys = Object.keys(raw);
-  if (keys.some((key) => key !== "factorScaled" && key !== "when")) {
+  if (keys.some((key) => key !== "factorScaled" && key !== "when" && key !== "rateOverrides")) {
     throw new Error("rule value has unsupported fields");
   }
+  const rateOverrides =
+    raw["rateOverrides"] === undefined ? undefined : parseRateOverrides(raw["rateOverrides"]);
   const factorScaled = raw["factorScaled"];
+  if (factorScaled === undefined) {
+    if (rateOverrides === undefined) throw new Error("rule value has neither factorScaled nor rateOverrides");
+    return { factorScaled: 10_000, ...(rateOverrides !== undefined ? { rateOverrides } : {}) };
+  }
   if (
     typeof factorScaled !== "number" ||
     !Number.isSafeInteger(factorScaled) ||
@@ -87,7 +179,11 @@ function parseValue(text: string | undefined): { factorScaled: number; when?: Ta
     throw new Error("rule factorScaled must be a non-negative safe integer");
   }
   const when = raw["when"] === undefined ? undefined : parseTariffPredicate(raw["when"]);
-  return { factorScaled, ...(when !== undefined ? { when } : {}) };
+  return {
+    factorScaled,
+    ...(when !== undefined ? { when } : {}),
+    ...(rateOverrides !== undefined ? { rateOverrides } : {}),
+  };
 }
 
 function applicable(rule: RuleAssertionInput, atMs: number): boolean {
@@ -130,6 +226,7 @@ export function resolveTariffRuleFactorAt(input: {
   }
   const relevant = new Map<string, RuleAssertionInput>();
   const matched = new Map<string, number>();
+  const overrides = new Map<string, TariffRateOverride>();
   for (const row of input.rules) {
     if ((row.status !== undefined && row.status !== "active") ||
         row.category !== "multiplier" || !applicable(row, input.atMs)) continue;
@@ -190,6 +287,29 @@ export function resolveTariffRuleFactorAt(input: {
       if (!verdict) continue;
     }
     matched.set(row.id, value.factorScaled);
+    for (const override of value.rateOverrides ?? []) {
+      const key = `${override.kind}\u0000${override.unit}\u0000${override.tierMinContextTokens}`;
+      const existing = overrides.get(key);
+      if (existing !== undefined) {
+        // Same dimension and tier: equal rates agree (keep the
+        // deterministic smaller assertion ID), different rates never
+        // pick a winner.
+        if (existing.usdMicrosPerMillionTokens !== override.usdMicros) {
+          return { status: "unknown", reason: "conflicting_rules" };
+        }
+        if (row.id < existing.ruleId) {
+          overrides.set(key, { ...existing, ruleId: row.id });
+        }
+      } else {
+        overrides.set(key, {
+          kind: override.kind,
+          unit: override.unit,
+          usdMicrosPerMillionTokens: override.usdMicros,
+          tierMinContextTokens: override.tierMinContextTokens,
+          ruleId: row.id,
+        });
+      }
+    }
     if (row.supersedes !== undefined) {
       if (superseded.has(row.supersedes)) return { status: "unknown", reason: "conflicting_rules" };
       superseded.add(row.supersedes);
@@ -201,10 +321,15 @@ export function resolveTariffRuleFactorAt(input: {
   if (factors.size !== 1) return { status: "unknown", reason: "conflicting_rules" };
   // Equal factors agree; retain one actual, deterministic assertion ID.
   const [id, factor] = heads.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)[0]!;
+  const sortedOverrides = [...overrides.values()].sort((a, b) =>
+    a.kind !== b.kind ? (a.kind < b.kind ? -1 : 1)
+      : a.unit !== b.unit ? (a.unit < b.unit ? -1 : 1)
+        : a.tierMinContextTokens - b.tierMinContextTokens);
   return {
     status: "resolved",
     factorScaled: factor,
     ruleId: id,
+    ...(sortedOverrides.length > 0 ? { rateOverrides: sortedOverrides } : {}),
   };
 }
 
