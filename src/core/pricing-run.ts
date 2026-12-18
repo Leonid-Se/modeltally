@@ -106,9 +106,13 @@ export function runPricing(input: {
           ? [basis]
           : [...acceptableBasis, ...(normError ? ["no_usage"] : [])];
         for (const candidate of candidates) {
-          const fact = input.store.activeFact(tx, revisionId, candidate, PRICE_GENERATION);
+          // A --reprice unknown must retract the head it replaces even
+          // when that head is from an earlier calculation generation;
+          // the retraction stays append-only and historical as-of views
+          // still see the old fact up to the retraction time.
+          const fact = input.store.activeFact(tx, revisionId, candidate);
           if (fact !== undefined) return { ...fact, basis: candidate as PricingBasis };
-          const retracted = input.store.retractedFactId(tx, revisionId, candidate, PRICE_GENERATION);
+          const retracted = input.store.retractedFactId(tx, revisionId, candidate);
           if (retracted !== undefined) return { basis: candidate as PricingBasis, factId: retracted, retracted: true };
         }
         return undefined;

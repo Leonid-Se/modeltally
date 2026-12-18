@@ -1787,6 +1787,39 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     }
   });
 
+  test("reprice unknown retracts a head from an earlier generation", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "unknown-retract.db"), { create: true });
+    try {
+      seedRevision(opened);
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, pricedModelSnapshot("snap-1", FETCHED_AT, true));
+      });
+      const run = (reprice = false) => runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: opened.database.transaction((tx) => opened.store.listSnapshots(tx)),
+        ...(reprice ? { reprice: true } : {}),
+      });
+      assert.equal(run().priced, 1);
+      opened.database.transaction((tx) => {
+        // Simulate the head left by an earlier calculation generation.
+        tx.execute("UPDATE msg_cost SET algo_version = 'pricegen-old'");
+        opened.store.insertRuleAssertion(tx, rule("rule-a", 10_000));
+        opened.store.insertRuleAssertion(tx, rule("rule-b", 20_000));
+      });
+      const conflict = run(true);
+      assert.equal(conflict.unknown, 1);
+      assert.equal(conflict.superseded, 1);
+      assert.deepEqual(
+        opened.database.transaction((tx) => opened.store.listPricedFacts(tx)),
+        [],
+      );
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("reprice to unknown retracts the active fact idempotently", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retract.db"), { create: true });
