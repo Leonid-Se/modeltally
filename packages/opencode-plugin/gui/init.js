@@ -214,15 +214,18 @@ module.exports = plugin.defineWindow((ctx) => {
         hardDead ||
         (w.state === "fresh_no_reset" && ageMs !== undefined &&
           Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs);
+      // The reset date/time goes in the wide label column: the muted
+      // detail column truncates it. Detail keeps only the short facts.
+      const reset = w.resetsAtMs !== undefined ? formatReset(w.resetsAtMs) : undefined;
+      const label = reset !== undefined ? `${shortLabel(w.key)} · ${reset}` : shortLabel(w.key);
       // A value past its reset (or from a hard-stale snapshot) is never
       // shown as if it were current.
       const detail = expired
-        ? `expired · resets ${formatReset(w.resetsAtMs)}`
+        ? "expired"
         : (w.remainingBoundScaled !== undefined ? `≤${formatBound(w.remainingBoundScaled)}` : "?") +
-          (w.resetsAtMs !== undefined ? ` · resets ${formatReset(w.resetsAtMs)}` : "") +
           (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : "") +
           (stale ? " · stale" : "");
-      return { id: String(w.key), label: shortLabel(w.key), icon: "clock", detail };
+      return { id: String(w.key), label, icon: "clock", detail };
     });
     if (rows.length > 0) return rows;
     return [{

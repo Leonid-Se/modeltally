@@ -120,14 +120,19 @@ report.gui.hiddenBeforeAnswer = pill?.show({}) ?? null;
 await flush();
 const shown = pill?.show({});
 report.gui.label = shown?.label;
-report.gui.rows = shown?.rows?.map((r) => r.label);
+report.gui.rows = shown?.rows?.map((r) => ({ id: r.id, label: r.label, detail: r.detail }));
 check("pill registered", () => assert.ok(pill));
 check("visible with explicit unknown before a source answers", () =>
   assert.equal(report.gui.hiddenBeforeAnswer?.label, "quota ?"));
 check("label shows 5h/w/m with monthly", () =>
   assert.equal(shown?.label, "5h ≤43% · w ≤10% · m ≤4% · observe"));
-check("rows are 5h/w/m", () =>
-  assert.deepEqual(report.gui.rows, ["5h", "w", "m"]));
+check("rows are 5h/w/m with reset date and time in the label", () => {
+  assert.deepEqual(report.gui.rows?.map((r) => r.id), ["rolling", "weekly", "monthly"]);
+  for (const row of report.gui.rows ?? []) {
+    assert.match(String(row.label), /^(5h|w|m) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.match(String(row.detail), /^≤\d+%$/);
+  }
+});
 
 const failing = loadGui({ rpc: async () => { throw new Error("rpc down"); } });
 await flush();

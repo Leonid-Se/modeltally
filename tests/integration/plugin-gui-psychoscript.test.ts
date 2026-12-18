@@ -124,10 +124,12 @@ describe("Psychoscript GUI pill", () => {
     assert.ok(shown);
     // Whole percents never show a fake ".0"; tenths only with real precision.
     assert.equal(shown.label, "5h ≤43% · w ≤10% · m ≤4% · observe");
-    assert.deepEqual(shown.rows?.map((r) => r.label), ["5h", "w", "m"]);
-    // Clicking the pill shows each limit's reset date AND time.
+    assert.deepEqual(shown.rows?.map((r) => r.id), ["rolling", "weekly", "monthly"]);
+    // Clicking the pill shows each limit's reset date AND time in the
+    // wide label column (the detail column truncates it).
     for (const row of shown.rows ?? []) {
-      assert.match(String(row.detail), /^≤\d+% · resets \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+      assert.match(String(row.label), /^(5h|w|m) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+      assert.match(String(row.detail), /^≤\d+%$/);
     }
   });
 
@@ -161,7 +163,8 @@ describe("Psychoscript GUI pill", () => {
     expiredState.windows[0]!.resetsAtMs = Date.now() - 1000;
     const expired = loadGui({ rpc: async () => expiredState });
     await flush();
-    assert.match(String(expired.pills[0]?.show({})?.rows?.[0]?.detail), /^expired · resets /);
+    assert.match(String(expired.pills[0]?.show({})?.rows?.[0]?.label), /^5h · /);
+    assert.equal(expired.pills[0]?.show({})?.rows?.[0]?.detail, "expired");
 
     const staleState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
       observedAtMs: number;
