@@ -282,6 +282,85 @@ describe("Go catalog normalization (golden fixture)", () => {
     }
   });
 
+  test("unrepresentable multiplier conditions fail closed instead of applying partially", () => {
+    const snap = parseOpenAiCatalog({
+      payload: {
+        data: [
+          {
+            id: "negated-window",
+            cost: {
+              text: { input: { price: 1 } },
+              multipliers: [{
+                when: { utc_days: { in: ["mon"] }, not: { utc_hours: { gte: "09:00", lt: "17:00" } } },
+                factor: 2,
+              }],
+            },
+          },
+          {
+            id: "mixed-all",
+            cost: {
+              text: { input: { price: 1 } },
+              multipliers: [{
+                when: { all: [{ utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } }, { batch: true }] },
+                factor: 0.5,
+              }],
+            },
+          },
+          {
+            id: "date-only",
+            cost: {
+              text: { input: { price: 1 } },
+              multipliers: [{ when: { date: { gte: "2026-01-01" } }, factor: 2 }],
+            },
+          },
+          {
+            id: "valid-window",
+            cost: {
+              text: { input: { price: 1 } },
+              multipliers: [{
+                when: { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } },
+                factor: 2,
+              }],
+            },
+          },
+        ],
+      },
+      sourceKind: "zen",
+      providerId: "opencode",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: "multiplier-conditions",
+      snapshotId: SNAPSHOT_ID,
+    });
+    for (const modelId of ["negated-window", "mixed-all"]) {
+      const model = resolveCatalogModel(snap, "opencode", modelId);
+      // Unknown condition: no price at all, never a partially applied one.
+      assert.equal(model?.rates.length, 0, modelId);
+    }
+    // A date-only multiplier is a list-price adjustment (midnight), not a
+    // tariff boundary, and is still represented.
+    const dateOnly = resolveCatalogModel(snap, "opencode", "date-only");
+    assert.equal(dateOnly?.rates.length, 1);
+    assert.equal(dateOnly?.dateMultipliers?.length, 1);
+    const valid = resolveCatalogModel(snap, "opencode", "valid-window");
+    assert.equal(valid?.rates.length, 1);
+    assert.equal(valid?.timeMultipliers.length, 1);
+  });
+
+  test("unsupported inclusive context override never falls back to the base rate", () => {
+    const snapshot = parseOpenAiCatalog({
+      payload: { data: [{ id: "inclusive", cost: { text: {
+        input: { price: 1, overrides: [{ when: { context: { gte: 5 } }, price: 2 }] },
+        output: { price: 2 },
+      } } }] },
+      sourceKind: "zen", providerId: "opencode",
+      sourceUrl: "https://example.invalid", fetchedAtMs: FETCHED_AT,
+      contentHash: "inclusive", snapshotId: SNAPSHOT_ID,
+    });
+    assert.equal(snapshot.models[0]?.rates.some((rate) => rate.kind === "input"), false);
+    assert.equal(snapshot.models[0]?.rates.some((rate) => rate.kind === "output"), true);
+  });
+
   test("scalar-invalid tier prices drop their direction/kind, never fall back", () => {
     const snap = parseOpenAiCatalog({
       payload: {

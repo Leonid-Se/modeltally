@@ -2580,10 +2580,15 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   // ---- Observer write port (Phase iv): typed, append-only ----
 
   appendLaunch(tx: StorageTransaction, launch: ObserverLaunch): string {
+    // The local device is what makes launch authority comparable with
+    // the facts' device later; it comes from the sidecar's own meta.
+    const deviceId = this.deviceId(tx);
     this.insertLaunch(tx, {
       id: launch.launchId,
+      ...(deviceId !== undefined ? { deviceId } : {}),
       runId: launch.runId,
-      anchor: "setup",
+      // The validated anchor is persisted (not replaced by "setup").
+      anchor: launch.anchor,
       source: launch.source,
       launchedAtMs: launch.atMs,
       // Server setup is server lifecycle only: it never declares a
@@ -2594,8 +2599,12 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   heartbeat(tx: StorageTransaction, launchId: string, atMs: number): void {
+    // A live heartbeat from the client half is the refresh confirmation
+    // the report needs; it never downgrades a later state.
     const res = tx.execute(
-      "UPDATE launch SET heartbeat_at = ? WHERE id = ? AND (heartbeat_at IS NULL OR heartbeat_at < ?)",
+      `UPDATE launch SET heartbeat_at = ?,
+         refresh_status = CASE WHEN refresh_status IN ('started', 'uncovered') THEN 'confirmed' ELSE refresh_status END
+       WHERE id = ? AND (heartbeat_at IS NULL OR heartbeat_at < ?)`,
       [atMs, launchId, atMs],
     );
     if (Number(res.changes) === 0) {
@@ -2644,8 +2653,12 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     atMs: number,
     state: "closed" | "interrupted",
   ): void {
+    // Close keeps the refresh confirmation: only an interrupted run
+    // replaces it, a normal close just records the end.
     tx.execute(
-      "UPDATE launch SET closed_at = ?, refresh_status = ? WHERE id = ? AND closed_at IS NULL",
+      `UPDATE launch SET closed_at = ?,
+         refresh_status = CASE WHEN ? = 'interrupted' THEN 'interrupted' ELSE refresh_status END
+       WHERE id = ? AND closed_at IS NULL`,
       [atMs, state, launchId],
     );
   }

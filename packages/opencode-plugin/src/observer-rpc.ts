@@ -55,7 +55,13 @@ export function createObserverHandlers(path: string) {
       const launchId = r["launchId"];
       const attemptId = createHash("sha256").update(JSON.stringify([type, launchId, at, r["runId"] ?? ""])).digest("hex");
       const op: ObserverOperation = type === "launch"
-        ? { type, attemptId, launch: { launchId, runId: r["runId"] as string, source: "client", atMs: at } }
+        ? {
+            type, attemptId,
+            launch: {
+              launchId, runId: r["runId"] as string, source: "client",
+              anchor: "window", atMs: at,
+            },
+          }
         : type === "heartbeat" ? { type, attemptId, launchId, atMs: at }
           : { type, attemptId, launchId, atMs: at, state: "closed" };
       return withStore((opened) => opened.database.transaction((tx) => {

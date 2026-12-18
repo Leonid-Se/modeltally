@@ -1051,7 +1051,7 @@ async function main(): Promise<void> {
       const tierAssumed = flag(args, "tier") === undefined && version === undefined;
       const tier = flag(args, "tier") ?? version?.tierKey ?? "go";
       const coverage: Coverage = {
-        devicesIncluded: [deviceId],
+        devicesIncluded: [...new Set(data.facts.map((fact) => fact.deviceId))].sort(),
         complete: hasFlag(args, "coverage-complete"),
       };
       let provider: ProviderUsageSnapshot | undefined;

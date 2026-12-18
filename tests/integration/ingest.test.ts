@@ -844,6 +844,13 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
       assert.equal(second["price_rate_dropped_existing_snapshot"], payload["price_rate"]?.length);
       const facts = target.database.transaction((tx) => target.store.listPricedFacts(tx));
       assert.equal(facts.length, 1);
+      const report = JSON.parse(execFileSync(process.execPath, [
+        join(process.cwd(), "dist", "src", "cli", "main.js"), "report",
+        "--db", join(root, "absent-source.db"), "--sidecar", join(root, "b.db"),
+      ], { encoding: "utf8", env: { ...process.env, MODELTALLY_GO_API_KEY: "" } })) as {
+        coverage: { devicesIncluded: string[] };
+      };
+      assert.deepEqual(report.coverage.devicesIncluded, [DEVICE]);
     } finally {
       source.database.close();
       target.database.close();
