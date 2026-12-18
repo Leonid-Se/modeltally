@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 
 import { resolvePaths, resolveStateDir } from "../../src/adapters/fs/path.js";
 import { fetchGoUsage, GoUsageError } from "../../src/adapters/usage/go-usage.js";
-import { fetchCatalogSnapshot } from "../../src/adapters/catalog/fetch.js";
+import { CATALOG_MAX_BYTES, fetchCatalogSnapshot } from "../../src/adapters/catalog/fetch.js";
 import { sanitizeRecordedUrl } from "../../src/core/catalog.js";
 
 describe("Go usage fetch", () => {
@@ -333,5 +333,54 @@ describe("catalog URL sanitization", () => {
     });
     assert.equal(snap.sourceUrl.includes("TOPSECRET"), false);
     assert.equal(snap.sourceUrl, "https://example.com/v1/models");
+  });
+
+  test("catalog fetch follows same-origin redirects with bounded manual policy", async () => {
+    const calls: string[] = [];
+    const snap = await fetchCatalogSnapshot({
+      sourceKind: "go",
+      url: "https://example.com/v1/models",
+      fetchedAtMs: 1000,
+      randomBytes: (n) => new Uint8Array(n),
+      fetchFn: async (target, init) => {
+        calls.push(target);
+        assert.equal(init?.redirect, "manual");
+        assert.ok(init?.signal instanceof AbortSignal);
+        if (calls.length === 1) {
+          return { ok: false, status: 302, headers: { get: () => "/v2/models" }, text: async () => "" };
+        }
+        return {
+          ok: true, status: 200,
+          text: async () => JSON.stringify({
+            data: [{ id: "m1", cost: { text: { input: { price: 1 }, output: { price: 2 } } } }],
+          }),
+        };
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1], "https://example.com/v2/models");
+    assert.equal(snap.models.length, 1);
+  });
+
+  test("catalog fetch rejects cross-origin redirects and oversized payloads", async () => {
+    await assert.rejects(fetchCatalogSnapshot({
+      sourceKind: "go",
+      url: "https://example.com/v1/models",
+      fetchedAtMs: 1000,
+      fetchFn: async () => ({
+        ok: false, status: 307,
+        headers: { get: () => "https://evil.example/steal" },
+        text: async () => "",
+      }),
+    }), /another origin/);
+    await assert.rejects(fetchCatalogSnapshot({
+      sourceKind: "go",
+      url: "https://example.com/v1/models",
+      fetchedAtMs: 1000,
+      fetchFn: async () => ({
+        ok: true, status: 200,
+        text: async () => " ".repeat(CATALOG_MAX_BYTES + 1),
+      }),
+    }), /exceeded/);
   });
 });

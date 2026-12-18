@@ -152,6 +152,57 @@ describe("phase ii payload blobs, observations and retention", () => {
     }
   });
 
+  test("opening for write sweeps expired payload blobs", async () => {
+    const root = tmpRoot();
+    const path = join(root, "sweep.db");
+    const first = openSidecar(path, { create: true, retention: { ttlMs: 1 } });
+    try {
+      first.database.transaction((tx) => first.store.insertPayloadBlob(tx, {
+        contentHash: sha("sweep"), mediaType: "application/json",
+        bytes: new TextEncoder().encode("sweep"), createdAtMs: Date.now(),
+      }));
+    } finally {
+      first.database.close();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = openSidecar(path, { create: true, retention: { ttlMs: 1 } });
+    try {
+      assert.equal(second.database.transaction((tx) =>
+        tx.queryOne("SELECT COUNT(*) AS c FROM payload_blob", [], (r) => Number(r["c"]))), 0);
+    } finally {
+      second.database.close();
+    }
+  });
+
+  test("observer attempt markers stay bounded and delete-all clears them", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "observer-meta.db"), { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        const lease = opened.store.observerLease(tx, { owner: "owner", nowMs: 1000, ttlMs: 1_000_000 });
+        assert.ok(lease);
+        for (let i = 0; i < 300; i++) {
+          opened.store.observerCommitAttempt(tx, {
+            attemptId: `attempt-${String(i).padStart(4, "0")}`,
+            fence: lease.fence,
+            nowMs: 1000 + i,
+            state: "committed",
+          });
+        }
+        const kept = Number(tx.queryOne(
+          "SELECT COUNT(*) AS c FROM meta WHERE key LIKE 'observer_attempt:%'", [], (r) => r["c"]));
+        assert.ok(kept <= 256, String(kept));
+      });
+      opened.database.transaction((tx) => opened.store.deleteAllData(tx));
+      const left = opened.database.transaction((tx) => Number(tx.queryOne(
+        `SELECT COUNT(*) AS c FROM meta WHERE key LIKE 'observer_attempt:%'
+           OR key LIKE 'observer_lease%' OR key = 'observer_fence'`, [], (r) => r["c"])));
+      assert.equal(left, 0);
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("owner retention limits override the core defaults", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "retention-config.db"), {

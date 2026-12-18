@@ -143,10 +143,23 @@ export function parseCatalogJson(text: string): unknown {
   return unmask(parsed, false);
 }
 
+export const CATALOG_FETCH_TIMEOUT_MS = 20_000;
+export const CATALOG_MAX_BYTES = 16 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+
 export type FetchFunction = (
   url: string,
-  init?: { headers?: Record<string, string> },
-) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+  init?: {
+    headers?: Record<string, string>;
+    redirect?: "manual" | "follow" | "error";
+    signal?: AbortSignal;
+  },
+) => Promise<{
+  ok: boolean;
+  status: number;
+  headers?: { get(name: string): string | null };
+  text(): Promise<string>;
+}>;
 
 export async function fetchCatalogSnapshot(input: {
   readonly sourceKind: CatalogSourceKind;
@@ -158,11 +171,38 @@ export async function fetchCatalogSnapshot(input: {
   const url = input.url ?? DEFAULT_CATALOG_URLS[input.sourceKind];
   const recordedUrl = sanitizeRecordedUrl(url);
   const fetchFn = input.fetchFn ?? (fetch as unknown as FetchFunction);
-  const res = await fetchFn(url, { headers: { accept: "application/json" } });
+  const origin = new URL(url).origin;
+  let current = url;
+  let res!: Awaited<ReturnType<FetchFunction>>;
+  for (let redirects = 0; ; redirects++) {
+    if (redirects > MAX_REDIRECTS) {
+      throw new Error(`catalog: GET ${recordedUrl} exceeded ${MAX_REDIRECTS} redirects`);
+    }
+    res = await fetchFn(current, {
+      headers: { accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS),
+    });
+    if (res.status < 300 || res.status >= 400) break;
+    const location = res.headers?.get("location");
+    if (location === null || location === undefined || location === "") {
+      throw new Error(`catalog: GET ${recordedUrl} redirected without a location`);
+    }
+    const next = new URL(location, current);
+    // No secret is sent on catalog GETs, but a redirect must still not
+    // move the request to another origin (or downgrade it).
+    if (next.origin !== origin) {
+      throw new Error(`catalog: GET ${recordedUrl} redirected to another origin`);
+    }
+    current = next.toString();
+  }
   if (!res.ok) {
     throw new Error(`catalog: GET ${recordedUrl} failed with HTTP ${res.status}`);
   }
   const text = await res.text();
+  if (Buffer.byteLength(text, "utf8") > CATALOG_MAX_BYTES) {
+    throw new Error(`catalog: GET ${recordedUrl} exceeded ${CATALOG_MAX_BYTES} bytes`);
+  }
   const contentHash = createHash("sha256").update(text).digest("hex");
   let payload: unknown;
   try {

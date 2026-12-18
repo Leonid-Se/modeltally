@@ -8,7 +8,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createUlid, asDeviceId, type DeviceId, type EntityId } from "../../domain/identity.js";
 import type { Plan, PlanVersion } from "../../domain/plans.js";
@@ -2645,6 +2645,10 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     tx.execute(
       "DELETE FROM meta WHERE key IN ('user_cursor_rowid', 'user_cursor_source', 'auto_signals_computed_at', 'signal_hmac_secret')",
     );
+    tx.execute(
+      `DELETE FROM meta WHERE key LIKE 'observer_attempt:%'
+         OR key LIKE 'observer_lease%' OR key = 'observer_fence'`,
+    );
     tx.execute("DELETE FROM meta WHERE key LIKE 'snapshot\\_archive:%' ESCAPE '\\'");
     return counts;
   }
@@ -2797,6 +2801,24 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       key,
       JSON.stringify({ state: input.state, atMs: input.nowMs, fence: input.fence }),
     );
+    // Bounded bookkeeping: committed attempt markers are terminal and
+    // never read again, so keep only the newest 256. In-progress markers
+    // are never pruned: recovery still needs them.
+    const committed: Array<{ key: string; atMs: number }> = [];
+    for (const row of this.all(tx, "SELECT key, value FROM meta WHERE key LIKE 'observer_attempt:%'")) {
+      try {
+        const parsed = JSON.parse(String(row["value"])) as { state?: string; atMs?: number };
+        if (parsed.state === "committed") {
+          committed.push({ key: String(row["key"]), atMs: Number(parsed.atMs ?? 0) });
+        }
+      } catch {
+        // A corrupt marker is not ours to prune.
+      }
+    }
+    committed.sort((a, b) => b.atMs - a.atMs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    for (const old of committed.slice(256)) {
+      tx.execute("DELETE FROM meta WHERE key = ?", [old.key]);
+    }
   }
 
   observerInterruptedAttempts(
@@ -4259,6 +4281,14 @@ export function openSidecar(path: string, options: SidecarStorageOptions): Opene
     }
     const database = new DatabaseAdapter(db, options.readOnly === true);
     const store = new SqliteSidecar(db, options.retention);
+    if (options.create && options.readOnly !== true) {
+      // Owner-only file mode where the platform has one (Windows keeps
+      // inherited ACLs and ignores this).
+      if (process.platform !== "win32") chmodSync(path, 0o600);
+      // Retention is enforced on every write-open too, not only when a
+      // new blob happens to be inserted.
+      database.transaction((tx) => store.evictPayloadBlobs(tx, Date.now()));
+    }
     const port: SidecarStoragePort = {
       open: (p, o) => openSidecar(p, o).database,
     };
