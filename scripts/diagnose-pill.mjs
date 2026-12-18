@@ -7,6 +7,13 @@
 // show": it separates (1) manifest/source presence, (2) GUI half
 // evaluation, (3) hiding until a source answers (D3), (4) label/rows
 // formatting, (5) observer opt-in.
+//
+// To see what the pill shows for the LIVE host state, without the
+// owner's eyes: POST /api/rpc/modeltally-indicator/getIndicator with
+// {"input":{}} (Basic auth opencode:<password from
+// ~/.config/opencode/service.json>), save the {"output":…} answer, then
+//   node scripts/diagnose-pill.mjs --state <file>
+// It renders the real GUI half against that state and prints the view.
 
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -83,6 +90,19 @@ const indicatorState = (windows) => ({
 });
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// --state <file>: render the live indicator answer instead of fixtures.
+const stateIndex = process.argv.indexOf("--state");
+if (stateIndex >= 0) {
+  const statePath = process.argv[stateIndex + 1];
+  if (!statePath) throw new Error("--state needs a JSON file path");
+  const raw = JSON.parse(readFileSync(statePath, "utf8"));
+  const state = raw !== null && typeof raw === "object" && "output" in raw ? raw.output : raw;
+  const gui = loadGui({ rpc: async () => state });
+  await flush();
+  process.stdout.write(`${JSON.stringify(gui.pills[0]?.show({}) ?? null, null, 2)}\n`);
+  process.exit(0);
+}
 
 const report = { manifest: {}, gui: {}, failures: [] };
 const check = (name, fn) => {
