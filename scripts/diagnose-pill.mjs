@@ -129,7 +129,7 @@ check("label shows 5h/w/m with monthly", () =>
 check("rows are 5h/w/m with reset date and time in the label", () => {
   assert.deepEqual(report.gui.rows?.map((r) => r.id), ["rolling", "weekly", "monthly"]);
   for (const row of report.gui.rows ?? []) {
-    assert.match(String(row.label), /^(5h|w|m) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.match(String(row.label), /^(5h|w |m ) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
     assert.match(String(row.detail), /^≤\d+%$/);
   }
 });

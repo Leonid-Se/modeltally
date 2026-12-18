@@ -208,6 +208,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const hardDead =
       state !== null && ageMs !== undefined &&
       Number.isFinite(state.hardStaleMs) && ageMs > state.hardStaleMs;
+    const thresholds = state !== null ? state.thresholds || {} : {};
+    const block = Number(thresholds.blockRemainingPercent);
+    const warn = Number(thresholds.warnRemainingPercent);
+    const toneOf = (w, expired, stale) => {
+      if (expired || stale || w.remainingBoundScaled === undefined) return "warning";
+      const percent = Number(w.remainingBoundScaled) / SCALE;
+      if (Number.isFinite(block) && percent <= block) return "danger";
+      if (Number.isFinite(warn) && percent <= warn) return "warning";
+      return "success";
+    };
     const rows = windows.filter(Boolean).map((w) => {
       const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
       const stale =
@@ -215,9 +225,13 @@ module.exports = plugin.defineWindow((ctx) => {
         (w.state === "fresh_no_reset" && ageMs !== undefined &&
           Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs);
       // The reset date/time goes in the wide label column: the muted
-      // detail column truncates it. Detail keeps only the short facts.
+      // detail column truncates it. The key is padded so the dot and
+      // the dates line up across rows.
       const reset = w.resetsAtMs !== undefined ? formatReset(w.resetsAtMs) : undefined;
-      const label = reset !== undefined ? `${shortLabel(w.key)} · ${reset}` : shortLabel(w.key);
+      const label =
+        reset !== undefined
+          ? `${shortLabel(w.key).padEnd(2)} · ${reset}`
+          : shortLabel(w.key);
       // A value past its reset (or from a hard-stale snapshot) is never
       // shown as if it were current.
       const detail = expired
@@ -225,7 +239,7 @@ module.exports = plugin.defineWindow((ctx) => {
         : (w.remainingBoundScaled !== undefined ? `≤${formatBound(w.remainingBoundScaled)}` : "?") +
           (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : "") +
           (stale ? " · stale" : "");
-      return { id: String(w.key), label, icon: "clock", detail };
+      return { id: String(w.key), label, icon: "clock", tone: toneOf(w, expired, stale), detail };
     });
     if (rows.length > 0) return rows;
     return [{

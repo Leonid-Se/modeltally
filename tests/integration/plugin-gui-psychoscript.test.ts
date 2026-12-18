@@ -12,7 +12,7 @@ import { describe, test } from "node:test";
 interface PillView {
   readonly label?: string;
   readonly title?: string;
-  readonly rows?: Array<{ id: string; label: string; detail?: string }>;
+  readonly rows?: Array<{ id: string; label: string; detail?: string; tone?: string }>;
   readonly tone?: string;
 }
 
@@ -128,9 +128,11 @@ describe("Psychoscript GUI pill", () => {
     // Clicking the pill shows each limit's reset date AND time in the
     // wide label column (the detail column truncates it).
     for (const row of shown.rows ?? []) {
-      assert.match(String(row.label), /^(5h|w|m) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+      assert.match(String(row.label), /^(5h|w |m ) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
       assert.match(String(row.detail), /^≤\d+%$/);
     }
+    // Icon colour follows the bound against the thresholds.
+    assert.deepEqual(shown.rows?.map((r) => r.tone), ["success", "warning", "danger"]);
   });
 
   test("a failed RPC shows explicit unknown with a status row, never a wrong value", async () => {
@@ -165,6 +167,7 @@ describe("Psychoscript GUI pill", () => {
     await flush();
     assert.match(String(expired.pills[0]?.show({})?.rows?.[0]?.label), /^5h · /);
     assert.equal(expired.pills[0]?.show({})?.rows?.[0]?.detail, "expired");
+    assert.equal(expired.pills[0]?.show({})?.rows?.[0]?.tone, "warning");
 
     const staleState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
       observedAtMs: number;
