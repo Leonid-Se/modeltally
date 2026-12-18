@@ -231,7 +231,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const toneOf = (w, expired, stale) => {
       if (expired || stale || w.remainingBoundScaled === undefined) return "warning";
       const percent = Number(w.remainingBoundScaled) / SCALE;
-      if (Number.isFinite(block) && percent <= block) return "danger";
+      // The row's colour must not promise a stronger action than the
+      // mode will take: in warn mode nothing blocks, so no danger.
+      const dangerCap = state !== null && state.action === "warn" ? "warning" : "danger";
+      if (Number.isFinite(block) && percent <= block) return dangerCap;
       if (Number.isFinite(warn) && percent <= warn) return "warning";
       return "success";
     };

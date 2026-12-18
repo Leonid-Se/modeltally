@@ -138,6 +138,19 @@ describe("Psychoscript GUI pill", () => {
     assert.deepEqual(shown.rows?.map((r) => r.tone), ["success", "warning", "danger"]);
   });
 
+  test("a warn-mode row below the block threshold never promises a block", async () => {
+    const state = indicatorState([{ key: "weekly", bound: "4000000" }]) as {
+      action: string; decision: string;
+    };
+    state.action = "warn";
+    state.decision = "block";
+    const gui = loadGui({ rpc: async () => state });
+    await flush();
+    const view = gui.pills[0]?.show({});
+    assert.equal(view?.tone, "warning");
+    assert.equal(view?.rows?.[0]?.tone, "warning");
+  });
+
   test("the window half stays inert on an unsupported host", async () => {
     const old = loadGui({ hostVersion: "2.5.9" });
     await flush();
