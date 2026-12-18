@@ -431,18 +431,23 @@ export function priceMessage(input: {
     let rate = pickRate(model, count.kind, count.unit, contextTokens);
     let rateKind: TokenKind = count.kind;
     let viaOutputFallback = false;
-    if (rate === undefined && count.kind === "reasoning" && input.options.reasoningUsesOutputRate) {
+    // A dated rate override is an explicit exact assertion for this
+    // dimension: it prices even when the catalog has no rate (this is
+    // how a non-token unit gets a proven per-million denominator).
+    let override = pickRateOverride(rateOverrides, count.kind, count.unit, contextTokens);
+    // The output fallback applies only when the reasoning dimension has
+    // neither a catalog rate nor an explicit override: an explicit
+    // reasoning assertion is never replaced by the output rate.
+    if (rate === undefined && override === undefined &&
+        count.kind === "reasoning" && input.options.reasoningUsesOutputRate) {
       rate = pickRate(model, "output", count.unit, contextTokens);
-      if (rate !== undefined) {
+      override = pickRateOverride(rateOverrides, "output", count.unit, contextTokens);
+      if (rate !== undefined || override !== undefined) {
         rateKind = "output";
         viaOutputFallback = true;
       }
     }
-    // A dated rate override is an explicit exact assertion for this
-    // dimension: it prices even when the catalog has no rate (this is
-    // how a non-token unit gets a proven per-million denominator).
     let rateRuleAssertionId: string | undefined;
-    const override = pickRateOverride(rateOverrides, rateKind, count.unit, contextTokens);
     if (override !== undefined) {
       rate = {
         kind: override.kind,

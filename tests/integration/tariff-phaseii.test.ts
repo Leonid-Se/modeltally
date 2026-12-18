@@ -22,7 +22,11 @@ import {
 import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
 import { extractSessionEvidence, type RuleAssertionInput } from "../../src/core/observations.js";
 import { runPricing } from "../../src/core/pricing-run.js";
-import { resolveTariffRuleFactorAt, TARIFF_RULE_FORMAT } from "../../src/core/tariff-rules.js";
+import {
+  resolveTariffRuleFactorAt,
+  validateImportedTariffRule,
+  TARIFF_RULE_FORMAT,
+} from "../../src/core/tariff-rules.js";
 import { buildTariffReport } from "../../src/core/tariff-report.js";
 
 const FETCHED_AT = Date.UTC(2026, 0, 1);
@@ -1235,6 +1239,92 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       rateRule("new", [override], undefined, { supersedes: "old", effectiveFromMs: FETCHED_AT }),
     ]);
     assert.equal(superseded.status === "resolved" ? superseded.rateOverrides?.[0]?.ruleId : undefined, "new");
+  });
+
+  test("a rate-only rule still honors its predicate and validates it", () => {
+    const rateOnly = (when: unknown): RuleAssertionInput => rule("rate-only", 10_000, {
+      valueJson: JSON.stringify({
+        rateOverrides: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "1000000" }],
+        when,
+      }),
+    });
+    const resolve = (row: RuleAssertionInput) => resolveTariffRuleFactorAt({
+      rules: [row], atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+    });
+    assert.equal(resolve(rateOnly({ op: "eq", field: "modelId", value: "other" })).status, "none");
+    assert.equal(resolve(rateOnly({ op: "eq", field: "modelId", value: "m1" })).status, "resolved");
+    assert.deepEqual(resolve(rateOnly({ op: "eq", field: "unknownField", value: "x" })),
+      { status: "unknown", reason: "predicate_unknown" });
+    // An invalid predicate is rejected at import/approval time even
+    // when the rule carries no multiplier.
+    assert.throws(() => validateImportedTariffRule(rateOnly({ op: "bogus" })), /predicate/);
+  });
+
+  test("rate overrides reject a null tier instead of treating it as 0", () => {
+    assert.throws(() => validateImportedTariffRule(rule("null-tier", 10_000, {
+      valueJson: JSON.stringify({
+        rateOverrides: [{
+          kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "1",
+          tierMinContextTokens: null,
+        }],
+      }),
+    })), /tierMinContextTokens/);
+  });
+
+  test("reasoning rate overrides take precedence over the output fallback", () => {
+    const makeSnapshot = (withOutputRate: boolean): CatalogSnapshot => ({
+      id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+      sourceKind: "zen",
+      sourceUrl: "https://example.invalid/models",
+      fetchedAtMs: FETCHED_AT,
+      contentHash: `reasoning-rates-${withOutputRate}`,
+      models: [{
+        providerId: "opencode",
+        modelId: "m1",
+        aliases: [],
+        rates: withOutputRate
+          ? [{
+              kind: "output" as const,
+              unit: "tokens" as const,
+              usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(1_000_000),
+              tierMinContextTokens: 0,
+            }]
+          : [],
+        timeMultipliers: [],
+      }],
+    });
+    const call = (snapshot: CatalogSnapshot, valueJson: string) => priceMessage({
+      counts: [tokenCount("reasoning", "tokens", 100n)],
+      timestampMs: FETCHED_AT,
+      providerId: "opencode",
+      modelId: "m1",
+      snapshots: [snapshot],
+      options: {
+        reasoningUsesOutputRate: true,
+        ruleAssertions: [rule("reasoning-rule", 10_000, { valueJson })],
+      },
+    });
+    // An explicit reasoning override wins over an existing output rate.
+    const explicit = call(makeSnapshot(true), JSON.stringify({
+      rateOverrides: [{ kind: "reasoning", unit: "tokens", usdMicrosPerMillionTokens: "5000000" }],
+    }));
+    assert.equal(explicit.status, "priced");
+    if (explicit.status === "priced") {
+      assert.equal(explicit.lines[0]?.rateUsdMicrosPerMillionTokens, 5_000_000n);
+      assert.equal(explicit.lines[0]?.rateKind, "reasoning");
+      assert.equal(explicit.lines[0]?.rateRuleAssertionId, "reasoning-rule");
+    }
+    // With no reasoning rate at all, an output override is a valid
+    // fallback, and the line records the output rate kind.
+    const fallback = call(makeSnapshot(false), JSON.stringify({
+      rateOverrides: [{ kind: "output", unit: "tokens", usdMicrosPerMillionTokens: "7000000" }],
+    }));
+    assert.equal(fallback.status, "priced");
+    if (fallback.status === "priced") {
+      assert.equal(fallback.lines[0]?.rateUsdMicrosPerMillionTokens, 7_000_000n);
+      assert.equal(fallback.lines[0]?.rateKind, "output");
+      assert.equal(fallback.lines[0]?.rateRuleAssertionId, "reasoning-rule");
+    }
   });
 
   test("a dated rate override prices a dimension the catalog lacks, with provenance", () => {

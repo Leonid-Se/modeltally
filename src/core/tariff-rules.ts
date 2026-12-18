@@ -145,7 +145,10 @@ function parseRateOverrides(value: unknown): readonly ParsedRateOverride[] {
     if (typeof unit !== "string" || !(TOKEN_UNITS as readonly string[]).includes(unit)) {
       throw new Error(`rule rateOverrides[${index}].unit is not a known token unit`);
     }
-    const tier = entry["tierMinContextTokens"] ?? 0;
+    // `null` is not an absent optional field: only undefined means the
+    // documented default of 0.
+    const tierRaw = entry["tierMinContextTokens"];
+    const tier = tierRaw === undefined ? 0 : tierRaw;
     if (typeof tier !== "number" || !Number.isSafeInteger(tier) || tier < 0) {
       throw new Error(`rule rateOverrides[${index}].tierMinContextTokens must be a non-negative safe integer`);
     }
@@ -166,10 +169,18 @@ function parseValue(text: string | undefined): ParsedRuleValue {
   }
   const rateOverrides =
     raw["rateOverrides"] === undefined ? undefined : parseRateOverrides(raw["rateOverrides"]);
+  // The predicate is parsed and validated for every rule shape: a
+  // rate-only rule must never become unconditional just because it has
+  // no multiplier.
+  const when = raw["when"] === undefined ? undefined : parseTariffPredicate(raw["when"]);
   const factorScaled = raw["factorScaled"];
   if (factorScaled === undefined) {
     if (rateOverrides === undefined) throw new Error("rule value has neither factorScaled nor rateOverrides");
-    return { factorScaled: 10_000, ...(rateOverrides !== undefined ? { rateOverrides } : {}) };
+    return {
+      factorScaled: 10_000,
+      ...(when !== undefined ? { when } : {}),
+      ...(rateOverrides !== undefined ? { rateOverrides } : {}),
+    };
   }
   if (
     typeof factorScaled !== "number" ||
@@ -178,7 +189,6 @@ function parseValue(text: string | undefined): ParsedRuleValue {
   ) {
     throw new Error("rule factorScaled must be a non-negative safe integer");
   }
-  const when = raw["when"] === undefined ? undefined : parseTariffPredicate(raw["when"]);
   return {
     factorScaled,
     ...(when !== undefined ? { when } : {}),
