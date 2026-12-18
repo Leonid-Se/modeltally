@@ -177,6 +177,25 @@ describe("observer core contract", () => {
     assert.equal(lease.attempts.get("crashed"), "interrupted");
   });
 
+  test("a durable write is never reported as failed when the marker commit fails", () => {
+    const lease = new FakeLease();
+    const writer = new FakeWriter();
+    const markerFails = Object.create(lease) as FakeLease;
+    markerFails.commitAttempt = (
+      _tx: StorageTransaction,
+      input: { attemptId: string; fence: number; nowMs: number; state: ObserverAttemptState },
+    ) => {
+      if (input.state === "committed") throw new Error("stale fence");
+      FakeLease.prototype.commitAttempt.call(markerFails, _tx, input);
+    };
+    const result = cycle(markerFails, writer, [launchOp("w-1")]);
+    assert.equal(result.committed, 1);
+    assert.equal(result.failed, 0);
+    assert.equal(writer.launches.length, 1);
+    // The marker stays in_progress for later recovery; it is not "failed".
+    assert.equal(markerFails.attempts.get("w-1"), "in_progress");
+  });
+
   test("sleep/resume polls immediately and never synthesizes missed hours", () => {
     const interval = 3_600_000;
     assert.equal(nextObserverPollMs({ lastPollMonotonicMs: 0, nowMonotonicMs: 10_000, intervalMs: interval }), interval - 10_000);

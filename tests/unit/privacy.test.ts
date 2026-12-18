@@ -4,6 +4,7 @@ import { describe, test } from "node:test";
 import {
   classifyPrivacy,
   computeEligibleRecommendations,
+  privacyAttributesConsensus,
   privacyAttributesFor,
   resolvePrivacyPolicy,
   validatePrivacyPolicyConfig,
@@ -66,6 +67,45 @@ function goSnapshot(id: string, fetchedAtMs: number, privacy: { training?: boole
 }
 
 const twoSuccesses = (modelId: string) => [outcome({ modelId }), outcome({ modelId })];
+
+describe("privacyAttributesConsensus", () => {
+  const sharedModel = (providerId: string, privacy: { training?: boolean; zdr?: boolean }) => ({
+    providerId,
+    modelId: "shared",
+    aliases: [],
+    rates: [],
+    timeMultipliers: [],
+    privacy,
+  });
+  test("agreement across providers wins", () => {
+    // Two unknown providers both resolve against the modelsdev source.
+    const snapshots = [
+      snapshot({ id: "md", sourceKind: "modelsdev", models: [
+        sharedModel("custom", { training: false, zdr: true }),
+        sharedModel("other", { training: false, zdr: true }),
+      ] }),
+    ];
+    assert.equal(privacyAttributesConsensus(snapshots, "custom", "shared").group, "ZDR+");
+  });
+  test("disagreement is an explicit unknown, never an arbitrary pick", () => {
+    const snapshots = [
+      snapshot({ id: "go", sourceKind: "go", models: [
+        sharedModel("opencode-go", { training: false, zdr: true }),
+      ] }),
+      snapshot({ id: "md", sourceKind: "modelsdev", models: [
+        sharedModel("custom", { training: true, zdr: false }),
+      ] }),
+    ];
+    const result = privacyAttributesConsensus(snapshots, "opencode-go", "shared");
+    assert.equal(result.group, "UNK");
+    assert.equal(result.classificationReason, "alias_ambiguous");
+  });
+  test("no provider data stays unknown", () => {
+    const result = privacyAttributesConsensus([], "opencode-go", "missing");
+    assert.equal(result.group, "UNK");
+    assert.equal(result.classificationReason, "no_snapshot");
+  });
+});
 
 describe("classifyPrivacy", () => {
   test("training/zdr table incl. missing axes -> UNK", () => {

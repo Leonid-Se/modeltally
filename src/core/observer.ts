@@ -244,6 +244,10 @@ export function runObserverCycle(input: {
   let committed = 0;
   let failed = 0;
   for (const op of input.operations) {
+    // A write that already happened is never reported as failed: the
+    // attempt-state marker is bookkeeping, the written row is durable
+    // in the same transaction.
+    let wrote = false;
     try {
       validateOperation(op);
       input.lease.commitAttempt(input.tx, {
@@ -269,25 +273,33 @@ export function runObserverCycle(input: {
           input.writer.closeLaunch(input.tx, op.launchId, op.atMs, op.state);
           break;
       }
-      input.lease.commitAttempt(input.tx, {
-        attemptId: op.attemptId,
-        fence: held.fence,
-        nowMs: input.nowMs,
-        state: "committed",
-      });
+      wrote = true;
       committed++;
-    } catch {
-      failed++;
       try {
         input.lease.commitAttempt(input.tx, {
           attemptId: op.attemptId,
           fence: held.fence,
           nowMs: input.nowMs,
-          state: "failed",
+          state: "committed",
         });
       } catch {
-        // A stale fence or expired lease is not an error here: the
-        // next owner recovers the attempt. Never rethrow to the gate.
+        // The write is durable; the marker may be stale and is
+        // recovered later. Not a failed operation.
+      }
+    } catch {
+      if (!wrote) {
+        failed++;
+        try {
+          input.lease.commitAttempt(input.tx, {
+            attemptId: op.attemptId,
+            fence: held.fence,
+            nowMs: input.nowMs,
+            state: "failed",
+          });
+        } catch {
+          // A stale fence or expired lease is not an error here: the
+          // next owner recovers the attempt. Never rethrow to the gate.
+        }
       }
     }
   }

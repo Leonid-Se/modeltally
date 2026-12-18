@@ -1734,15 +1734,16 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     const byDefault = run(["recommend", "--task-class", "coding"]) as unknown as Rec;
     assert.equal(byDefault.groups.length, 0);
     assert.equal(byDefault.deniedGroups.length, 2);
-    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "trainy")?.privacy?.group, "UNK");
+    // The catalog classifies trainy (TRN); mystery has no snapshot (UNK).
+    assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "trainy")?.privacy?.group, "TRN");
     assert.equal(byDefault.deniedGroups.find((g) => g.modelId === "mystery")?.privacy?.group, "UNK");
     const configPath = join(root, "modeltally.jsonc");
     writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "shadow", UNK: "advise" } } }));
     const configured = run(["recommend", "--task-class", "coding", "--config", configPath]) as unknown as Rec;
     assert.equal(configured.deniedGroups.length, 0);
     const trainy = configured.groups.find((g) => g.modelId === "trainy");
-    assert.equal(trainy?.status, "advise");
-    assert.equal(trainy?.privacy?.group, "UNK");
+    assert.equal(trainy?.status, "shadow");
+    assert.equal(trainy?.privacy?.group, "TRN");
     assert.equal(configured.groups.find((g) => g.modelId === "mystery")?.status, "advise");
     writeFileSync(configPath, JSON.stringify({ privacy: { groups: { TRN: "allow" } } }));
     assert.throws(
@@ -2199,12 +2200,16 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     db.prepare("UPDATE model_outcome SET recorded_at = ?").run(Date.now() - 1100 * 86400_000);
     db.close();
     const rec = run(["recommend", "--task-class", "coding", "--sidecar", sidecarPath]) as {
-      deniedGroups: Array<{ privacy: { rankingStatus: string }; successRatePercentScaled: string; effectiveTotalScaled: string }>;
+      groups: Array<{ status: string; successRatePercentScaled: string; effectiveTotalScaled: string }>;
+      deniedGroups: unknown[];
     };
-    assert.equal(rec.deniedGroups.length, 1);
-    assert.equal(rec.deniedGroups[0]?.effectiveTotalScaled, "0");
-    assert.equal(rec.deniedGroups[0]?.successRatePercentScaled, "0");
-    assert.equal(rec.deniedGroups[0]?.privacy.rankingStatus, "shadow");
+    // Catalog privacy is ZDR- (known), so the group is advised; the
+    // all-zero decay weights still keep its ranking status shadow.
+    assert.equal(rec.deniedGroups.length, 0);
+    assert.equal(rec.groups.length, 1);
+    assert.equal(rec.groups[0]?.effectiveTotalScaled, "0");
+    assert.equal(rec.groups[0]?.successRatePercentScaled, "0");
+    assert.equal(rec.groups[0]?.status, "shadow");
   });
 
   test("concurrent first opens of a fresh sidecar do not race schema init", async () => {
@@ -2423,21 +2428,25 @@ describe("ingest over a generated V2 database (WAL, spaces/cyrillic paths)", () 
     ]);
     const rec = run(["recommend", "--sidecar", sidecarPath]) as {
       autoSignals: string;
-      deniedGroups: Array<{
+      groups: Array<{
         successes: number; failures: number; status: string;
         sources: { manual: number; automatic: number };
       }>;
+      deniedGroups: unknown[];
     };
     assert.equal(rec.autoSignals, "collected");
-    assert.equal(rec.deniedGroups.length, 1);
-    assert.equal(rec.deniedGroups[0]?.successes, 1);
-    assert.equal(rec.deniedGroups[0]?.failures, 1);
-    assert.deepEqual(rec.deniedGroups[0]?.sources, { manual: 1, automatic: 1 });
+    // The catalog classifies glm-5.3 as ZDR+ (training false, zdr true):
+    // the group is advised, not denied. Unknown is no longer assumed.
+    assert.equal(rec.deniedGroups.length, 0);
+    assert.equal(rec.groups.length, 1);
+    assert.equal(rec.groups[0]?.successes, 1);
+    assert.equal(rec.groups[0]?.failures, 1);
+    assert.deepEqual(rec.groups[0]?.sources, { manual: 1, automatic: 1 });
     const manualOnly = run(["recommend", "--manual-only", "--sidecar", sidecarPath]) as {
-      deniedGroups: Array<{ failures: number; sources: { manual: number; automatic: number } }>;
+      groups: Array<{ failures: number; sources: { manual: number; automatic: number } }>;
     };
-    assert.equal(manualOnly.deniedGroups[0]?.failures, 0);
-    assert.deepEqual(manualOnly.deniedGroups[0]?.sources, { manual: 1, automatic: 0 });
+    assert.equal(manualOnly.groups[0]?.failures, 0);
+    assert.deepEqual(manualOnly.groups[0]?.sources, { manual: 1, automatic: 0 });
     // Retraction: when the error parts later complete successfully,
     // recompute withdraws the tool-error signal (repeat remains).
     const src = new DatabaseSync(sourcePath);
