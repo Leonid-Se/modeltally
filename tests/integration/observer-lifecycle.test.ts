@@ -12,8 +12,10 @@ test("observer is opt-in and window events are idempotent and bounded", async ()
   // The plugin option dbPath is the SOURCE database; the sidecar lives
   // under MODELTALLY_DATA_DIR. Isolate it so no real sidecar is touched.
   const envBackup = process.env["MODELTALLY_DATA_DIR"];
+  const sidecarBackup = process.env["MODELTALLY_DB"];
   process.env["MODELTALLY_DATA_DIR"] = root;
   const sidecarPath = join(root, "modeltally.db");
+  process.env["MODELTALLY_DB"] = sidecarPath;
   try {
     const seeded = openSidecar(sidecarPath, { create: true });
     seeded.database.close();
@@ -63,6 +65,8 @@ test("observer is opt-in and window events are idempotent and bounded", async ()
   } finally {
     if (envBackup === undefined) delete process.env["MODELTALLY_DATA_DIR"];
     else process.env["MODELTALLY_DATA_DIR"] = envBackup;
+    if (sidecarBackup === undefined) delete process.env["MODELTALLY_DB"];
+    else process.env["MODELTALLY_DB"] = sidecarBackup;
   }
 });
 

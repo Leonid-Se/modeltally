@@ -153,6 +153,7 @@ function tiersOf(node: Record<string, unknown>, baseUnit: TokenUnit): TierSpec[]
     const when = entry["when"];
     const context = isRecord(when) && isRecord(when["context"]) ? when["context"] : undefined;
     const gt = context?.["gt"];
+    if (context !== undefined && (Object.keys(context).length !== 1 || typeof gt !== "number" || !Number.isSafeInteger(gt) || gt < 0)) return undefined;
     if (typeof gt !== "number" || !Number.isFinite(gt)) continue;
     // Dropping only this tier would silently fall back to a lower rate.
     // A tier without an explicit unit inherits the direction's unit.

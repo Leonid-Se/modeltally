@@ -282,6 +282,20 @@ describe("Go catalog normalization (golden fixture)", () => {
     }
   });
 
+  test("unsupported inclusive context override never falls back to the base rate", () => {
+    const snapshot = parseOpenAiCatalog({
+      payload: { data: [{ id: "inclusive", cost: { text: {
+        input: { price: 1, overrides: [{ when: { context: { gte: 5 } }, price: 2 }] },
+        output: { price: 2 },
+      } } }] },
+      sourceKind: "zen", providerId: "opencode",
+      sourceUrl: "https://example.invalid", fetchedAtMs: FETCHED_AT,
+      contentHash: "inclusive", snapshotId: SNAPSHOT_ID,
+    });
+    assert.equal(snapshot.models[0]?.rates.some((rate) => rate.kind === "input"), false);
+    assert.equal(snapshot.models[0]?.rates.some((rate) => rate.kind === "output"), true);
+  });
+
   test("scalar-invalid tier prices drop their direction/kind, never fall back", () => {
     const snap = parseOpenAiCatalog({
       payload: {
