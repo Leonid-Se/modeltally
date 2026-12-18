@@ -43,7 +43,15 @@ export interface GateThresholds {
 }
 
 export interface CacheIdentity {
+  /** Origin + path, sanitised: never userinfo, query or fragment. */
   readonly endpointUrl: string;
+  /**
+   * Opaque short hash of the FULL request URL. The sanitised URL alone
+   * cannot distinguish two endpoints that differ only in query, which
+   * may select a different tenant or answer; the hash distinguishes
+   * them without storing the (possibly secret) query text.
+   */
+  readonly endpointFingerprint?: string;
   readonly keySource: string;
   readonly sourceDbPath?: string;
   readonly credentialLabel?: string;
@@ -79,6 +87,7 @@ export interface GateSnapshotResult {
 export function cacheIdentityEquals(a: CacheIdentity, b: CacheIdentity): boolean {
   return (
     a.endpointUrl === b.endpointUrl &&
+    a.endpointFingerprint === b.endpointFingerprint &&
     a.keySource === b.keySource &&
     a.sourceDbPath === b.sourceDbPath &&
     a.credentialLabel === b.credentialLabel
@@ -99,6 +108,8 @@ function validTime(value: unknown): value is number {
 
 function validCacheIdentity(identity: unknown): identity is CacheIdentity {
   if (!isRecord(identity) || !isNonEmptyString(identity.endpointUrl) || !isNonEmptyString(identity.keySource) ||
+      (identity.endpointFingerprint !== undefined &&
+        (typeof identity.endpointFingerprint !== "string" || !/^[0-9a-f]{16,64}$/.test(identity.endpointFingerprint))) ||
       (identity.sourceDbPath !== undefined && !isNonEmptyString(identity.sourceDbPath)) ||
       (identity.credentialLabel !== undefined && typeof identity.credentialLabel !== "string")) {
     return false;

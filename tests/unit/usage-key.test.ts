@@ -7,6 +7,7 @@ import { describe, test } from "node:test";
 
 import { resolveGoUsageApiKey } from "../../src/adapters/usage/key.js";
 import { DEFAULT_GO_USAGE_URL } from "../../src/adapters/usage/go-usage.js";
+import { cacheIdentityEquals } from "../../src/core/quota-gate.js";
 
 function dbWithCredential(label: string, token: string): string {
   const dir = mkdtempSync(join(tmpdir(), "modeltally-key-"));
@@ -99,6 +100,22 @@ describe("resolveGoUsageApiKey", () => {
     });
     assert.equal(custom.apiKey, "custom-token");
     assert.equal(custom.identity.keySource, "env:MY_CUSTOM_KEY");
+  });
+
+  test("cache identity distinguishes custom URLs differing only in query", () => {
+    const resolve = (tenant: string) => resolveGoUsageApiKey({
+      config: { goUrl: `https://example.com/usage?tenant=${tenant}`, apiKeyEnv: "K" },
+      env: { K: "token" },
+    });
+    const a = resolve("a");
+    const b = resolve("b");
+    // The stored URL stays sanitised; the fingerprint separates them.
+    assert.equal(a.identity.endpointUrl, b.identity.endpointUrl);
+    assert.equal(a.identity.endpointUrl, "https://example.com/usage");
+    assert.notEqual(a.identity.endpointFingerprint, b.identity.endpointFingerprint);
+    assert.equal(cacheIdentityEquals(a.identity, b.identity), false);
+    assert.equal(cacheIdentityEquals(a.identity, resolve("a").identity), true);
+    assert.equal(JSON.stringify(a.identity).includes("tenant=a"), false);
   });
 
   test("empty env value falls through to the store; no key anywhere yields none", () => {

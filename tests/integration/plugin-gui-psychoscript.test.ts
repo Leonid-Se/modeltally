@@ -178,6 +178,19 @@ describe("Psychoscript GUI pill", () => {
     const stale = loadGui({ rpc: async () => staleState });
     await flush();
     assert.match(String(stale.pills[0]?.show({})?.rows?.[0]?.detail), / · stale$/);
+
+    // A usable window older than the TTL is stale too, not only at hard-stale.
+    const agedState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
+      observedAtMs: number;
+      ttlMs: number;
+      hardStaleMs: number;
+    };
+    agedState.observedAtMs = Date.now() - 400_000;
+    agedState.ttlMs = 300_000;
+    agedState.hardStaleMs = 3_600_000;
+    const aged = loadGui({ rpc: async () => agedState });
+    await flush();
+    assert.match(String(aged.pills[0]?.show({})?.rows?.[0]?.detail), / · stale$/);
   });
 
   test("a rejected close never surfaces as an unhandled rejection", async () => {

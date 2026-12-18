@@ -220,10 +220,10 @@ module.exports = plugin.defineWindow((ctx) => {
     };
     const rows = windows.filter(Boolean).map((w) => {
       const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
+      // Same TTL rule as the pill's own suffix, for every window state.
       const stale =
         hardDead ||
-        (w.state === "fresh_no_reset" && ageMs !== undefined &&
-          Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs);
+        (ageMs !== undefined && Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs);
       // The reset date/time goes in the wide label column: the muted
       // detail column truncates it. The key is padded so the dot and
       // the dates line up across rows.

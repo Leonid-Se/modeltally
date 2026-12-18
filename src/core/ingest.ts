@@ -35,6 +35,11 @@ export interface IngestOptions {
   readonly rawDataRetentionDays?: number;
 }
 
+/** Cutoff for raw-data retention; a very long retention clamps to 0. */
+export function rawDataCutoffMs(days: number, nowMs: number): number {
+  return Math.max(0, nowMs - days * 86_400_000);
+}
+
 export interface IngestReport {
   readonly dryRun: boolean;
   readonly fingerprintChanged: boolean;
@@ -460,7 +465,7 @@ export function runIngest(input: {
         : input.database.transaction((tx) =>
             // Clamp: a very long retention is "keep everything old",
             // never a negative cutoff the store must reject.
-            input.store.evictRawData(tx, Math.max(0, Date.now() - rawDataRetentionDays * 86_400_000)),
+            input.store.evictRawData(tx, rawDataCutoffMs(rawDataRetentionDays, Date.now())),
           );
 
     return {

@@ -8,6 +8,7 @@
 // plus identity metadata for the plugin cache (§5.2 rule 0); the secret
 // value is never part of identity, status output, or logs.
 
+import { createHash } from "node:crypto";
 import { sanitizeRecordedUrl } from "../../core/catalog.js";
 import type { CacheIdentity } from "../../core/quota-gate.js";
 import { DEFAULT_GO_USAGE_URL } from "./go-usage.js";
@@ -26,7 +27,11 @@ export function resolveGoUsageApiKey(input: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly sourceDbPath?: string;
 }): GoUsageKeyResolution {
-  const endpointUrl = sanitizeRecordedUrl(input.config?.goUrl ?? DEFAULT_GO_USAGE_URL);
+  const fullUrl = input.config?.goUrl ?? DEFAULT_GO_USAGE_URL;
+  const endpointUrl = sanitizeRecordedUrl(fullUrl);
+  // Query can change the tenant/answer while the sanitised identity drops
+  // it; a short hash keeps cache identity complete without storing it.
+  const endpointFingerprint = createHash("sha256").update(fullUrl).digest("hex").slice(0, 16);
   const customEndpoint =
     input.config?.goUrl !== undefined && input.config.goUrl !== DEFAULT_GO_USAGE_URL;
   const explicitKeyEnv = input.config?.apiKeyEnv;
@@ -43,7 +48,7 @@ export function resolveGoUsageApiKey(input: {
   if (envKey !== undefined && envKey !== "") {
     return {
       apiKey: envKey,
-      identity: { endpointUrl, keySource: `env:${apiKeyEnv}` },
+      identity: { endpointUrl, endpointFingerprint, keySource: `env:${apiKeyEnv}` },
     };
   }
   // The credential-store token is scoped to the default official
@@ -57,6 +62,7 @@ export function resolveGoUsageApiKey(input: {
         apiKey: credential.token,
         identity: {
           endpointUrl,
+          endpointFingerprint,
           keySource: "credential-store",
           sourceDbPath: input.sourceDbPath,
           credentialLabel: credential.label,
@@ -64,5 +70,5 @@ export function resolveGoUsageApiKey(input: {
       };
     }
   }
-  return { identity: { endpointUrl, keySource: "none" } };
+  return { identity: { endpointUrl, endpointFingerprint, keySource: "none" } };
 }

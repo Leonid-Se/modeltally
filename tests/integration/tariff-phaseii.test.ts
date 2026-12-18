@@ -23,6 +23,7 @@ import {
 import { NORM_GENERATION } from "../../src/core/token-shape-go.js";
 import { extractSessionEvidence, type RuleAssertionInput } from "../../src/core/observations.js";
 import { runPricing } from "../../src/core/pricing-run.js";
+import { rawDataCutoffMs } from "../../src/core/ingest.js";
 import {
   resolveTariffRuleFactorAt,
   validateImportedTariffRule,
@@ -75,6 +76,12 @@ describe("phase ii payload blobs, observations and retention", () => {
     } finally {
       opened.database.close();
     }
+  });
+
+  test("raw-data cutoff clamps a very long retention to zero", () => {
+    const now = Date.UTC(2026, 5, 1);
+    assert.equal(rawDataCutoffMs(1, now), now - 86_400_000);
+    assert.equal(rawDataCutoffMs(30_000, now), 0);
   });
 
   test("raw-data retention trims only old revisions with a current norm", () => {
