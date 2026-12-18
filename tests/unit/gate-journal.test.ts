@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 
 import { FileUsageCache, GateJournal } from "../../packages/opencode-plugin/src/file-cache.js";
-import { writeStateFile } from "../../packages/opencode-plugin/src/state-writer.js";
+import { writeStateFile } from "../../src/adapters/fs/state-writer.js";
 import {
   summarizeGateEvaluations,
   type GateEvaluationRecord,

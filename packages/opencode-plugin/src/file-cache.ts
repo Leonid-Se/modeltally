@@ -16,7 +16,7 @@ import {
   type UsageCacheEntry,
   type UsageCachePort,
 } from "../../../src/core/quota-gate.js";
-import { writeStateOffThread } from "./state-writer.js";
+import { writeStateOffThread } from "../../../src/adapters/fs/state-writer.js";
 
 const JOURNAL_ROTATE_BYTES = 4_000_000;
 const JOURNAL_READ_CAP = 20_000;
