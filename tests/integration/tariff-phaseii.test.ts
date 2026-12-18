@@ -78,6 +78,30 @@ describe("phase ii payload blobs, observations and retention", () => {
     }
   });
 
+  test("snapshot counts exclude archived snapshots like the list", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "snapshot-counts.db"), { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, {
+          id: SNAPSHOT_ID, sourceKind: "zen", sourceUrl: "https://example.invalid/models",
+          fetchedAtMs: FETCHED_AT, contentHash: "snap-1",
+          models: [{
+            providerId: "opencode", modelId: "m1", aliases: [], rates: [], timeMultipliers: [],
+          }],
+        });
+        assert.equal(opened.store.countSnapshots(tx), 1);
+        opened.store.setMetaValue(tx, `snapshot_archive:${SNAPSHOT_ID}`, "1");
+        assert.equal(opened.store.countSnapshots(tx), 0);
+        assert.equal(opened.store.countStaleSnapshots(tx, FETCHED_AT + 1), 0);
+        assert.equal(opened.store.listSnapshots(tx).length, 0);
+        assert.equal(opened.store.listArchivedSnapshots(tx).length, 1);
+      });
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("raw-data cutoff clamps a very long retention to zero", () => {
     const now = Date.UTC(2026, 5, 1);
     assert.equal(rawDataCutoffMs(1, now), now - 86_400_000);

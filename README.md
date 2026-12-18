@@ -151,10 +151,11 @@ to your global OpenCode config (`~/.config/opencode/opencode.jsonc`):
 ```
 
 Verify with `opencode plugin list` (shows `modeltally`); disable by
-removing the entry or adding `"-modeltally"`. Tested host:
-OpenCode **2.6.1**; newer 2.x hosts are accepted, older or incompatible
-versions load the plugin inert (status tool reports the drift, calls are
-unaffected).
+removing the entry or adding `"-modeltally"`. Host baseline:
+OpenCode **2.6.1** (`SUPPORTED_HOST_VERSION`); newer 2.x hosts
+are accepted (the owner's Desktop **2.6.4** was smoke-checked for the pill
+and RPC, not for every lifecycle path), older or incompatible versions load
+the plugin inert (status tool reports the drift, calls are unaffected).
 
 Modes: `warn` (default; keyed session entry + model-facing note +
 one synthetic transcript notice per distinct warning state),
