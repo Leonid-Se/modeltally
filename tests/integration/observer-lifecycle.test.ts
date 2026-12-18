@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
+import { createObserverHandlers } from "../../packages/opencode-plugin/src/observer-rpc.js";
+import plugin from "../../packages/opencode-plugin/src/index.js";
+
+test("observer is opt-in and window events are idempotent and bounded", async () => {
+  const root = mkdtempSync(join(tmpdir(), "modeltally-observer-rpc-"));
+  // The plugin option dbPath is the SOURCE database; the sidecar lives
+  // under MODELTALLY_DATA_DIR. Isolate it so no real sidecar is touched.
+  const envBackup = process.env["MODELTALLY_DATA_DIR"];
+  process.env["MODELTALLY_DATA_DIR"] = root;
+  const sidecarPath = join(root, "modeltally.db");
+  try {
+    const seeded = openSidecar(sidecarPath, { create: true });
+    seeded.database.close();
+    const registrations = new Map<string, Record<string, (input: unknown) => Promise<unknown>>>();
+    const ctx = {
+      app: { version: "2.6.3" }, location: { directory: root },
+      options: { mode: "off", dbPath: join(root, "source.db") },
+      rpc: { register: async (def: { id: string }, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
+        registrations.set(def.id, handlers);
+        return { dispose() {}, events: { emit: async () => {} } };
+      } },
+      tool: { transform: async () => ({ dispose() {} }) },
+    };
+    const offCleanup = await plugin.setup(ctx as never);
+    assert.equal(registrations.has("modeltally-observer"), false);
+    await offCleanup?.();
+    const db = openSidecar(sidecarPath, { create: false, readOnly: true });
+    assert.equal(db.database.transaction((tx) => tx.queryOne("SELECT COUNT(*) AS n FROM launch", [], (r) => Number(r["n"]))), 0);
+    db.database.close();
+
+    registrations.clear();
+    ctx.options = { ...ctx.options, observationEnabled: true } as typeof ctx.options;
+    const cleanup = await plugin.setup(ctx as never);
+    const handlers = registrations.get("modeltally-observer");
+    assert.ok(handlers);
+    const now = Date.now();
+    const launch = { runId: "a".repeat(32), launchId: "b".repeat(32), anchor: "window", atMs: now };
+    assert.deepEqual(await handlers["launch"]!({ ...launch, anchor: "server" }), { ok: false, reason: "uncovered" });
+    assert.deepEqual(await handlers["launch"]!({ ...launch, private: "secret" }), { ok: false });
+    assert.deepEqual(await handlers["launch"]!(launch), { ok: true });
+    assert.deepEqual(await handlers["launch"]!(launch), { ok: true });
+    const beat = { launchId: launch.launchId, atMs: now + 1 };
+    assert.deepEqual(await handlers["heartbeat"]!(beat), { ok: true });
+    assert.deepEqual(await handlers["heartbeat"]!(beat), { ok: true });
+    const close = { launchId: launch.launchId, atMs: now + 2 };
+    assert.deepEqual(await handlers["close"]!(close), { ok: true });
+    assert.deepEqual(await handlers["close"]!(close), { ok: true });
+    const opened = openSidecar(sidecarPath, { create: false, readOnly: true });
+    const rows = opened.database.transaction((tx) => tx.query("SELECT * FROM launch", [], (r) => r));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.["source"], "client");
+    assert.equal(rows[0]?.["heartbeat_at"], now + 1);
+    assert.equal(rows[0]?.["closed_at"], now + 2);
+    assert.ok(!JSON.stringify(rows).includes("secret"));
+    opened.database.close();
+    await cleanup?.();
+  } finally {
+    if (envBackup === undefined) delete process.env["MODELTALLY_DATA_DIR"];
+    else process.env["MODELTALLY_DATA_DIR"] = envBackup;
+  }
+});
+
+test("observer failures stay local", async () => {
+  const handler = createObserverHandlers(join(tmpdir(), "nonexistent-observer-sidecar.db"));
+  const before = { decision: "allow", action: "observe" };
+  assert.deepEqual(await handler.launch({ runId: "c".repeat(32), launchId: "d".repeat(32), anchor: "window", atMs: Date.now() }), { ok: false });
+  assert.deepEqual(before, { decision: "allow", action: "observe" });
+});
