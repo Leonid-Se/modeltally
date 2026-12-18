@@ -173,6 +173,23 @@ describe("Go usage fetch", () => {
     });
     assert.deepEqual(snap.windows.map((w) => w.key), ["rolling", "weekly", "yearly"]);
   });
+
+  test("an absent required window is partial data; malformed or empty stays an error", async () => {
+    const call = (usage: unknown) => fetchGoUsage({
+      apiKey: "k",
+      capturedAtMs: 1000,
+      fetchFn: async () => ({
+        ok: true, status: 200, text: async () => JSON.stringify({ usage }),
+      }),
+    });
+    // weekly absent: keep rolling so the gate can mark the other blind.
+    const partial = await call({ rolling: { percent: 10 } });
+    assert.deepEqual(partial.windows.map((w) => [w.key, w.percent]), [["rolling", 10]]);
+    // A present but malformed window is not "absent".
+    await assert.rejects(call({ rolling: { percent: 10 }, weekly: { percent: 200 } }),
+      { kind: "invalid_payload" });
+    await assert.rejects(call({}), { kind: "invalid_payload" });
+  });
 });
 
 describe("state dir resolution", () => {

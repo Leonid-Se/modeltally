@@ -42,7 +42,6 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 const WINDOW_KEYS: readonly GoUsageWindowKey[] = ["rolling", "weekly", "monthly"];
-const REQUIRED: readonly GoUsageWindowKey[] = ["rolling", "weekly"];
 
 export function parseGoUsagePayload(
   payload: unknown,
@@ -56,9 +55,9 @@ export function parseGoUsagePayload(
   for (const key of WINDOW_KEYS) {
     const raw = usage[key];
     if (raw === undefined || raw === null) {
-      if (REQUIRED.includes(key)) {
-        throw new GoUsageError(`go usage: required window ${key} missing`, "invalid_payload");
-      }
+      // An absent window is honest partial data: the gate marks a
+      // required missing window blind/partialBlind. A PRESENT window
+      // with a malformed percent is still an error below.
       continue;
     }
     if (!isRecord(raw)) {
@@ -110,6 +109,11 @@ export function parseGoUsagePayload(
       percent,
       ...(Number.isFinite(resetsAtMs) ? { resetsAtMs } : {}),
     });
+  }
+  if (windows.length === 0) {
+    // Nothing usable was published: this is not a partial snapshot,
+    // it is no snapshot at all.
+    throw new GoUsageError("go usage: payload has no recognizable usage window", "invalid_payload");
   }
   return { capturedAtMs, windows };
 }
