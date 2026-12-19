@@ -150,7 +150,8 @@ describe("Psychoscript GUI pill", () => {
     const hint = (shown.rows ?? []).find((r) => r.id === "hint");
     // No host model price in this harness: never promise a cheaper switch.
     assert.equal(hint?.label, "Hint · m: wrap up or wait reset");
-    assert.equal(hint?.tone, "danger");
+    // Mode observe never promises an enforcement-level danger.
+    assert.equal(hint?.tone, "warning");
   });
 
   test("a warn-mode row below the block threshold never promises a block", async () => {
@@ -178,7 +179,7 @@ describe("Psychoscript GUI pill", () => {
       return gui.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label;
     };
     assert.equal(await hintFor(true), "Hint · w: switch or wrap up");
-    assert.equal(await hintFor(false), "Hint · w: free model, wrap up or wait");
+    assert.equal(await hintFor(false), "Hint · w: free - wrap up or wait");
     assert.equal(await hintFor(undefined), "Hint · w: wrap up or wait reset");
   });
 
@@ -204,7 +205,7 @@ describe("Psychoscript GUI pill", () => {
     const waiting = loadGui({ rpc: async () => soon });
     await flush();
     assert.equal(waiting.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label,
-      "Hint · w: reset soon, wait");
+      "Hint · w: resets soon, wait");
 
     const partial = indicatorState([{ key: "weekly", bound: "40000000" }]) as {
       partialBlind: boolean;
@@ -213,7 +214,7 @@ describe("Psychoscript GUI pill", () => {
     const labelled = loadGui({ rpc: async () => partial });
     await flush();
     assert.equal(labelled.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label,
-      "Hint · partial quota data");
+      "Hint · Some quota windows missing");
   });
 
   test("a failed RPC shows explicit unknown with a status row, never a wrong value", async () => {

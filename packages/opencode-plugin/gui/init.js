@@ -256,44 +256,72 @@ module.exports = plugin.defineWindow((ctx) => {
       if (Number.isFinite(warn) && percent <= warn) return "warning";
       return "success";
     };
-    // Advisory strategy: preserve the scarce window, unless the reset is
-    // so near that waiting is cheaper than switching. Derived only from
-    // this answer; it never picks a model or performs an action.
+    // Advisory strategy (design 19.12): data integrity first, then one of
+    // three stateless strategies chosen deterministically:
+    //   Stretch (paid, constrained, reset not near) - economy;
+    //   Coast (reset near, or a free model) - momentum, don't churn;
+    //   Steady (healthy, or price unknown) - stay factual.
+    // It never names, ranks or selects a model and performs no action.
     const hintOf = () => {
       if (state === null || !answered) return undefined;
-      if (hardDead) return { detail: "quota data stale", tone: "warning" };
-      if (state.partialBlind === true) return { detail: "partial quota data", tone: "warning" };
-      const usable = windows.filter(
+      if (hardDead) return { detail: "Quota data is stale", tone: "warning" };
+      if (state.partialBlind === true) {
+        return { detail: "Some quota windows missing", tone: "warning" };
+      }
+      if (ageMs !== undefined && Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs) {
+        return { detail: "Quota data may be stale", tone: "warning" };
+      }
+      const live = windows.filter(
         (w) => w && w.remainingBoundScaled !== undefined &&
           (w.resetsAtMs === undefined || w.resetsAtMs > now),
       );
-      if (usable.length === 0) return undefined;
-      const tightest = usable.reduce((a, b) =>
-        Number(b.remainingBoundScaled) < Number(a.remainingBoundScaled) ? b : a);
-      const bound = Number(tightest.remainingBoundScaled);
-      const key = shortLabel(tightest.key);
-      const resetInMs = tightest.resetsAtMs !== undefined ? tightest.resetsAtMs - now : undefined;
-      if (resetInMs !== undefined && resetInMs <= HINT_RESET_SOON_MS &&
-          Number.isFinite(warn) && bound <= warn * SCALE) {
-        return { detail: `${key}: reset soon, wait`, tone: "warning" };
-      }
-      if (Number.isFinite(block) && bound <= block * SCALE) {
-        const paid = hostModelPaid();
-        // A free model has nothing cheaper to switch to; an unknown price
-        // is not a reason to promise that switching helps.
+      if (live.length === 0) return { detail: "No usable quota data", tone: "warning" };
+      const warnScaled = Number.isFinite(warn) ? warn * SCALE : undefined;
+      const blockScaled = Number.isFinite(block) ? block * SCALE : undefined;
+      const constrained = warnScaled === undefined
+        ? []
+        : live.filter((w) => Number(w.remainingBoundScaled) <= warnScaled);
+      if (constrained.length === 0) return undefined; // Steady, healthy: no noise
+      const severe = blockScaled === undefined
+        ? []
+        : live.filter((w) => Number(w.remainingBoundScaled) <= blockScaled);
+      const tier = severe.length > 0 ? severe : constrained;
+      const severity = severe.length > 0 ? "block" : "warn";
+      const order = (k) => {
+        const i = HEADLINE_KEYS.indexOf(k);
+        return i < 0 ? HEADLINE_KEYS.length : i;
+      };
+      // Driver: farthest reset first (missing = farthest), then lowest
+      // bound, then the stable window order.
+      const driver = [...tier].sort((a, b) =>
+        (b.resetsAtMs ?? Number.MAX_SAFE_INTEGER) - (a.resetsAtMs ?? Number.MAX_SAFE_INTEGER) ||
+        Number(a.remainingBoundScaled) - Number(b.remainingBoundScaled) ||
+        order(a.key) - order(b.key))[0];
+      const key = shortLabel(driver.key);
+      const resetSoon = tier.every(
+        (w) => w.resetsAtMs !== undefined && w.resetsAtMs - now <= HINT_RESET_SOON_MS,
+      );
+      const tone = severity === "block" && state.source === "gate" && state.mode === "block"
+        ? "danger"
+        : "warning";
+      if (resetSoon) return { detail: `${key}: resets soon, wait`, tone: "warning" };
+      const paid = hostModelPaid();
+      if (paid === false) {
         return {
-          detail: paid === false
-            ? `${key}: free model, wrap up or wait`
-            : paid === true
-              ? `${key}: switch or wrap up`
-              : `${key}: wrap up or wait reset`,
-          tone: "danger",
+          detail: severity === "block" ? `${key}: free - wrap up or wait` : `${key}: free model, quota low`,
+          tone,
         };
       }
-      if (Number.isFinite(warn) && bound <= warn * SCALE) {
-        return { detail: `${key}: watch quota`, tone: "warning" };
+      if (paid === true) {
+        return {
+          detail: severity === "block" ? `${key}: switch or wrap up` : `${key}: use sparingly`,
+          tone,
+        };
       }
-      return undefined;
+      return {
+        detail: severity === "block" ? `${key}: wrap up or wait reset` : `${key}: go easy until reset`,
+        tone,
+      };
     };
     const rows = windows.filter(Boolean).map((w) => {
       const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
