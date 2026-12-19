@@ -456,31 +456,27 @@ module.exports = plugin.defineWindow((ctx) => {
   const renderMenu = () => {
     if (typeof ui === "undefined") return undefined;
     const rows = menuRows();
-    const mode = state !== null ? state.mode ?? "observe" : "observe";
-    const observed = state !== null ? state.observedAtMs : undefined;
-    const ageMs = observed === undefined ? undefined : Math.max(0, Date.now() - observed);
-    const updated = ageMs === undefined
-      ? ""
-      : ` · updated ${ageMs < 60_000 ? `${Math.round(ageMs / 1000)}s` : `${Math.round(ageMs / 60_000)}m`} ago`;
-    const children = [
-      ui.text(`${mode}${updated}`, { color: "text-weak", size: 12 }),
-    ];
+    // Vertical budget is small: no header, tight gaps, one line per window.
+    const children = [];
     for (const row of rows) {
       if (row.id === "hint" || row.id === "status") {
-        children.push(ui.row({ gap: 6, align: "start" }, [
-          ui.icon("clock", { color: toneColor(row.tone), size: 14 }),
-          ui.text(row.label, { color: "text-base", wrap: true }),
+        children.push(ui.row({ gap: 4, align: "start" }, [
+          ui.icon("clock", { color: toneColor(row.tone), size: 12 }),
+          ui.text(row.label, { color: "text-base", size: 12, wrap: true }),
         ]));
         continue;
       }
-      children.push(ui.row({ gap: 6 }, [
-        ui.icon("clock", { color: toneColor(row.tone), size: 14 }),
-        ui.text(row.label, { color: "text-base" }),
+      const [windowKey, ...resetParts] = String(row.label).split(" · ");
+      const reset = resetParts.join(" · ");
+      children.push(ui.row({ gap: 4, align: "center" }, [
+        ui.icon("clock", { color: toneColor(row.tone), size: 12 }),
+        ui.text(windowKey ?? "", { color: "text-base", size: 12 }),
+        ui.text(String(row.detail ?? ""), { color: "text-base", size: 12 }),
         ui.spacer({}),
-        ui.text(String(row.detail ?? ""), { color: "text-weak" }),
+        ...(reset !== "" ? [ui.text(reset, { color: "text-weak", size: 12 })] : []),
       ]));
     }
-    return ui.col({ gap: 6 }, children);
+    return ui.col({ gap: 2 }, children);
   };
 
   ctx.AddComposerPill({
