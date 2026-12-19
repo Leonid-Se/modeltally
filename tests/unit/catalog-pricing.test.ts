@@ -1090,7 +1090,7 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
     snapshotId: SNAPSHOT_ID,
   }).models[0]!;
 
-  test("a date and UTC window conjunction applies once, not as two multipliers", () => {
+  test("a date and UTC window conjunction is never applied twice or guessed", () => {
     const model = normalize([{
       factor: 2,
       when: {
@@ -1102,30 +1102,55 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
         ],
       },
     }]);
+    // Not two multipliers, and not a date-less x2 either: unknown.
+    assert.equal(model.rates.length, 0);
+    assert.equal(model.timeMultipliers.length, 0);
     assert.equal(model.dateMultipliers, undefined);
-    assert.equal(model.timeMultipliers.length, 1);
-    assert.equal(model.timeMultipliers[0]?.fromMs, Date.parse("2026-01-01"));
-    // Monday 2026-01-05 10:00 UTC: exactly one x2, not x4.
-    assert.equal(timeFactorScaledAt(model, Date.UTC(2026, 0, 5, 10)), 20_000);
-    // Same time before the date: no multiplier.
-    assert.equal(timeFactorScaledAt(model, Date.UTC(2025, 11, 29, 10)), 10_000);
   });
 
-  test("an hour window without utc_days applies every day", () => {
-    const model = normalize([{
+  test("nested utc_days is honoured, and an hour window without it applies every day", () => {
+    const nested = normalize([{
+      factor: 2,
+      when: {
+        all: [
+          { utc_days: { in: ["mon"] } },
+          { utc_hours: { gte: "09:00" } },
+          { utc_hours: { lt: "17:00" } },
+        ],
+      },
+    }]);
+    assert.deepEqual(nested.timeMultipliers[0]?.utcDays, [1]);
+    assert.equal(timeFactorScaledAt(nested, Date.UTC(2026, 0, 5, 10)), 20_000); // Monday
+    assert.equal(timeFactorScaledAt(nested, Date.UTC(2026, 0, 6, 10)), 10_000); // Tuesday
+    const everyDay = normalize([{
       factor: 2, when: { utc_hours: { gte: "09:00", lt: "17:00" } },
     }]);
-    assert.deepEqual(model.timeMultipliers[0]?.utcDays, [0, 1, 2, 3, 4, 5, 6]);
-    assert.equal(timeFactorScaledAt(model, Date.UTC(2026, 0, 4, 10)), 20_000); // Sunday
+    assert.deepEqual(everyDay.timeMultipliers[0]?.utcDays, [0, 1, 2, 3, 4, 5, 6]);
+    assert.equal(timeFactorScaledAt(everyDay, Date.UTC(2026, 0, 4, 10)), 20_000); // Sunday
   });
 
-  test("unrepresentable factors or weekdays fail closed by clearing rates", () => {
+  test("unrepresentable factors, units or weekdays fail closed by clearing rates", () => {
+    const hours = { gte: "09:00", lt: "17:00" };
     for (const multipliers of [
-      [{ factor: -1, when: { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } } }],
-      [{ factor: 0.00001, when: { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } } }],
-      [{ factor: 2, when: { utc_days: { in: ["fun"] }, utc_hours: { gte: "09:00", lt: "17:00" } } }],
+      [{ factor: -1, when: { utc_days: { in: ["mon"] }, utc_hours: hours } }],
+      [{ factor: 0.00001, when: { utc_days: { in: ["mon"] }, utc_hours: hours } }],
+      [{ factor: "2", when: { utc_days: { in: ["mon"] }, utc_hours: hours } }],
+      [{ factor: null, when: { utc_days: { in: ["mon"] }, utc_hours: hours } }],
+      [{ factor: [], when: { utc_days: { in: ["mon"] }, utc_hours: hours } }],
+      [{ factor: 2, when: { utc_days: { in: ["fun"] }, utc_hours: hours } }],
+      // Prototype names are not weekdays.
+      [{ factor: 2, when: { utc_days: { in: ["constructor"] }, utc_hours: hours } }],
+      // A day condition of the wrong shape is not "no restriction".
+      [{ factor: 2, when: { utc_days: "mon", utc_hours: hours } }],
     ]) {
       assert.equal(normalize(multipliers).rates.length, 0, JSON.stringify(multipliers));
     }
+    // A record factor is a modality/batch rule, not a broken time rule.
+    const batch = normalize([
+      { factor: { text: 0.5 }, when: { batch: true } },
+      { factor: 2, when: { utc_days: { in: ["mon"] }, utc_hours: hours } },
+    ]);
+    assert.ok(batch.rates.length > 0);
+    assert.equal(timeFactorScaledAt(batch, Date.UTC(2026, 0, 5, 10)), 20_000);
   });
 });

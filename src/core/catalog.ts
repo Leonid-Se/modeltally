@@ -81,12 +81,6 @@ export interface TimeMultiplierRule {
   readonly utcDays: readonly number[];
   /** UTC "HH:MM" half-open windows. */
   readonly utcWindows: ReadonlyArray<{ readonly start: string; readonly end: string }>;
-  /**
-   * The rule additionally requires `atMs >= fromMs` (a date and a UTC
-   * window written as one conjunction). Keeping it here avoids applying
-   * the same conjunction twice as two independent multipliers.
-   */
-  readonly fromMs?: number;
 }
 
 export interface DateMultiplierRule {
@@ -98,6 +92,12 @@ export interface DateMultiplierRule {
 export interface CatalogModel {
   readonly providerId: string;
   readonly modelId: string;
+  /**
+   * A published multiplier could not be represented exactly. The model's
+   * rates are withheld and no dated rule or rate override may resurrect a
+   * price: the answer is unknown, never a partial known price.
+   */
+  readonly multiplierUnknown?: boolean;
   readonly canonicalId?: string;
   readonly aliases: readonly string[];
   readonly rates: readonly RateEntry[];

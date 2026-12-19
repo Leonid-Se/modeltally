@@ -101,6 +101,70 @@ function hasUtcCondition(node: unknown): boolean {
   return Object.values(node).some(hasUtcCondition);
 }
 
+const ALL_UTC_DAYS = [0, 1, 2, 3, 4, 5, 6] as const;
+
+function hasUtcDays(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasUtcDays);
+  if (!isRecord(node)) return false;
+  if (node["utc_days"] !== undefined) return true;
+  return Object.values(node).some(hasUtcDays);
+}
+
+/**
+ * Day restriction of a `when` tree as a set (all days when there is
+ * none). Conjunctions intersect; a disjunction containing a day
+ * condition is "invalid" (not representable exactly), never guessed.
+ */
+function collectUtcDays(node: unknown): Set<number> | "invalid" {
+  const all = () => new Set<number>(ALL_UTC_DAYS);
+  const intersect = (a: Set<number>, b: Set<number>): Set<number> => {
+    const out = new Set<number>();
+    for (const value of a) if (b.has(value)) out.add(value);
+    return out;
+  };
+  const visit = (n: unknown): Set<number> | "invalid" => {
+    if (Array.isArray(n)) {
+      let acc = all();
+      for (const el of n) {
+        const days = visit(el);
+        if (days === "invalid") return "invalid";
+        acc = intersect(acc, days);
+      }
+      return acc;
+    }
+    if (!isRecord(n)) return all();
+    let acc = all();
+    for (const [key, value] of Object.entries(n)) {
+      if (key === "utc_days") {
+        if (
+          !isRecord(value) || Object.keys(value).some((k) => k !== "in") ||
+          !Array.isArray(value["in"]) || value["in"].length === 0
+        ) {
+          return "invalid";
+        }
+        const days = new Set<number>();
+        for (const day of value["in"]) {
+          const name = typeof day === "string" ? day.toLowerCase() : "";
+          // Own keys only: "constructor"/"toString" are not weekdays.
+          if (!Object.hasOwn(WEEKDAY_INDEX, name)) return "invalid";
+          days.add(WEEKDAY_INDEX[name]!);
+        }
+        acc = intersect(acc, days);
+      } else if (key === "all") {
+        const days = visit(value);
+        if (days === "invalid") return "invalid";
+        acc = intersect(acc, days);
+      } else if (key === "any" && hasUtcDays(value)) {
+        return "invalid";
+      }
+    }
+    return acc;
+  };
+  const result = visit(node);
+  if (result === "invalid") return "invalid";
+  return result.size === 0 ? "invalid" : result;
+}
+
 /**
  * The single date lower bound of a `when` tree, `undefined` when none,
  * or "invalid" when it cannot be represented exactly (several bounds,
@@ -146,7 +210,11 @@ function parseDateMultipliers(
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
-    if (typeof factor !== "number") continue;
+    if (typeof factor !== "number") {
+      // A record factor is a modality/batch adjustment, not a time rule.
+      if (isRecord(factor)) continue;
+      return undefined; // string/null/array: unrepresentable
+    }
     // A multiplier we cannot represent must not be silently dropped:
     // the price would be computed as if the condition did not exist.
     if (!Number.isFinite(factor) || factor < 0) return undefined;
@@ -178,29 +246,25 @@ function parseTimeMultipliers(
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
-    // Object factors (e.g. { text: 0.5 } for batch) are not time rules.
-    if (typeof factor !== "number") continue;
+    if (typeof factor !== "number") {
+      // A record factor is a modality/batch adjustment, not a time rule.
+      if (isRecord(factor)) continue;
+      return undefined;
+    }
     if (!Number.isFinite(factor) || factor < 0) return undefined;
     const when = entry["when"];
     if (!isRecord(when)) continue;
     if (hasUnsupportedTimeCondition(when)) return undefined;
     const dateGte = dateGteOf(when);
     if (dateGte === "invalid") return undefined;
-    const fromMs = dateGte === undefined ? undefined : Date.parse(dateGte);
-    const daysNode = isRecord(when["utc_days"]) ? when["utc_days"] : undefined;
-    const daysRaw = daysNode?.["in"];
-    let utcDays: number[];
-    if (daysNode === undefined) {
-      // No day restriction: an hour window applies every day.
-      utcDays = [0, 1, 2, 3, 4, 5, 6];
-    } else if (!Array.isArray(daysRaw) || daysRaw.length === 0) {
-      return undefined; // a day condition we cannot represent exactly
-    } else {
-      const mapped = daysRaw.map((d) =>
-        typeof d === "string" ? WEEKDAY_INDEX[d.toLowerCase()] : undefined);
-      if (mapped.some((d) => d === undefined)) return undefined; // unknown weekday
-      utcDays = mapped as number[];
-    }
+    // A date and a UTC window are one conjunction. Applying them as two
+    // multipliers would double the factor, and the stored time-rule
+    // schema cannot carry the date, so this stays unknown. A date-only
+    // entry is not a time rule (parsed by parseDateMultipliers).
+    if (dateGte !== undefined && hasUtcCondition(when)) return undefined;
+    const days = collectUtcDays(when);
+    if (days === "invalid") return undefined;
+    const utcDays = [...days].sort((a, b) => a - b);
     const windows: Array<{ start: string; end: string }> = [];
     let unpairedHours = false;
     // Bounds arrive as sibling objects ({utc_hours:{gte}} and
@@ -241,15 +305,12 @@ function parseTimeMultipliers(
     if (windows.length === 0) {
       // A day-only condition is a full-day window we cannot represent;
       // a date-only entry is not a time rule at all (parsed separately).
-      if (daysNode !== undefined) return undefined;
+      if (hasUtcDays(when)) return undefined;
       continue;
     }
     const factorScaled = Math.round(factor * 10_000);
     if (factor > 0 && factorScaled <= 0) return undefined;
-    rules.push({
-      factorScaled, utcDays, utcWindows: windows,
-      ...(fromMs !== undefined ? { fromMs } : {}),
-    });
+    rules.push({ factorScaled, utcDays, utcWindows: windows });
   }
   return rules;
 }
@@ -440,10 +501,12 @@ export function parseOpenAiCatalog(input: {
     // dropping it) would charge a wrong known price.
     const timeRules = cost !== undefined ? parseTimeMultipliers(cost) : [];
     const dateRules = cost !== undefined ? parseDateMultipliers(cost) : [];
-    if (timeRules === undefined || dateRules === undefined) rates.length = 0;
+    const multiplierUnknown = timeRules === undefined || dateRules === undefined;
+    if (multiplierUnknown) rates.length = 0;
     models.push({
       providerId: input.providerId,
       modelId,
+      ...(multiplierUnknown ? { multiplierUnknown: true } : {}),
       ...(canonicalId !== undefined && canonicalId !== modelId ? { canonicalId } : {}),
       aliases: canonicalId !== undefined && canonicalId !== modelId ? [modelId] : [],
       rates,

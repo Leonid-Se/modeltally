@@ -1469,6 +1469,15 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
           );
         }
       }
+      if (model.multiplierUnknown === true) {
+        // One marker row: the time-rule schema cannot carry "unknown", so
+        // an empty day list means exactly that on hydration. It never
+        // matches a time window, but blocks any override from pricing.
+        tx.execute(
+          "INSERT OR IGNORE INTO peak_multiplier(snapshot_id, provider_id, model_id, factor_scaled, utc_days, utc_windows, rule_kind, date_from) VALUES (?, ?, ?, 10000, '', '[{\"start\":\"00:00\",\"end\":\"00:00\"}]', 'time', 0)",
+          [snapshot.id, model.providerId, model.modelId],
+        );
+      }
       for (const rule of model.timeMultipliers) {
         tx.execute(
           "INSERT OR IGNORE INTO peak_multiplier(snapshot_id, provider_id, model_id, factor_scaled, utc_days, utc_windows, rule_kind, date_from) VALUES (?, ?, ?, ?, ?, ?, 'time', 0)",
@@ -1614,6 +1623,11 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
             fromMs: Number(mrow["date_from"]),
           });
           modelMap.set(k, { ...model, dateMultipliers: dateRules });
+          continue;
+        }
+        if (String(mrow["utc_days"] ?? "") === "") {
+          // Marker: an unrepresentable multiplier withheld the price.
+          modelMap.set(k, { ...model, multiplierUnknown: true });
           continue;
         }
         const rule: TimeMultiplierRule = {

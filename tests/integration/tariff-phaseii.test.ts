@@ -1787,6 +1787,47 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     }
   });
 
+  test("an unresolved catalog multiplier is stored and cannot be resurrected by a rate override", () => {
+    const root = tmpRoot();
+    const opened = openSidecar(join(root, "multiplier-unknown.db"), { create: true });
+    try {
+      seedRevision(opened);
+      opened.database.transaction((tx) => {
+        opened.store.saveSnapshot(tx, {
+          id: SNAPSHOT_ID, sourceKind: "zen", sourceUrl: "x",
+          fetchedAtMs: FETCHED_AT, contentHash: "multiplier-unknown",
+          models: [{
+            providerId: "opencode", modelId: "m1", aliases: [],
+            rates: [], timeMultipliers: [], multiplierUnknown: true,
+          }],
+        });
+        opened.store.insertRuleAssertion(tx, rule("override", 10_000, {
+          valueJson: JSON.stringify({
+            rateOverrides: [
+              { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "1000000" },
+              { kind: "output", unit: "tokens", usdMicrosPerMillionTokens: "2000000" },
+            ],
+          }),
+        }));
+      });
+      const listed = opened.database.transaction((tx) => opened.store.listSnapshots(tx));
+      assert.equal(listed[0]?.models[0]?.multiplierUnknown, true);
+      const result = runPricing({
+        database: opened.database,
+        store: opened.store,
+        snapshots: listed,
+      });
+      assert.equal(result.priced, 0);
+      assert.equal(result.unknown, 1);
+      assert.deepEqual(
+        opened.database.transaction((tx) => opened.store.listPricedFacts(tx)),
+        [],
+      );
+    } finally {
+      opened.database.close();
+    }
+  });
+
   test("reprice unknown retracts a head from an earlier generation", () => {
     const root = tmpRoot();
     const opened = openSidecar(join(root, "unknown-retract.db"), { create: true });

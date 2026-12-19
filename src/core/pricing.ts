@@ -171,7 +171,6 @@ function parseHhMm(value: string): number {
 }
 
 function timeRuleAppliesAt(rule: TimeMultiplierRule, atMs: number): boolean {
-  if (rule.fromMs !== undefined && atMs < rule.fromMs) return false;
   const dayIdx = new Date(atMs).getUTCDay();
   const day = WEEKDAY[dayIdx] as string;
   const prevDay = WEEKDAY[(dayIdx + 6) % 7] as string;
@@ -392,6 +391,11 @@ export function priceMessage(input: {
       : retroactive
         ? "retroactive_estimate"
         : "at_time";
+  if (model.multiplierUnknown === true) {
+    // A published multiplier was unrepresentable: no dated rule or rate
+    // override may turn the withheld price into a known one.
+    return { status: "unknown", reason: "unknown_token_semantics", snapshotId: snapshot.id, pricingBasis };
+  }
   const contextTokens = contextTokensOf(positive, input.options.contextTierDefinition);
   const catalogFactorScaled =
     input.options.applyTimeMultipliers === false
