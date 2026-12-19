@@ -1781,6 +1781,14 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
             approvedAtMs: 5, secret: "TOPSECRET",
           }]),
         }));
+        opened.store.insertRuleAssertion(tx, rule("rule-private", 10_000, {
+          scopeJson: JSON.stringify({ providerId: "opencode", privateScope: "TOPSECRET" }),
+          valueJson: JSON.stringify({
+            factorScaled: 10_000,
+            when: { op: "eq", field: "modelId", value: "m1" },
+            privateValue: "TOPSECRET",
+          }),
+        }));
         opened.store.insertLaunch(tx, {
           id: "launch-1", runId: "run-1", anchor: "window", source: "client",
           launchedAtMs: FETCHED_AT,
@@ -1818,6 +1826,15 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
       assert.deepEqual(JSON.parse(String(legacy?.["scope_json"])), { providerId: "opencode" });
       const launch = (exported["launch"] as Array<Record<string, unknown>>)[0];
       assert.equal(launch?.["provenance_json"], "{}");
+      const privateRule = (exported["rule_assertion"] as Array<Record<string, unknown>>)
+        .find((r) => r["id"] === "rule-private");
+      // Unknown scope fields withhold the whole scope; unknown value
+      // fields are dropped while the documented predicate survives.
+      assert.equal(privateRule?.["scope_json"], "{}");
+      assert.deepEqual(JSON.parse(String(privateRule?.["value_json"])), {
+        factorScaled: 10_000,
+        when: { op: "eq", field: "modelId", value: "m1" },
+      });
       const residual = (exported["residual_observation"] as Array<Record<string, unknown>>)[0];
       assert.deepEqual(JSON.parse(String(residual?.["payload_json"])), {
         capturedAtMs: 1,

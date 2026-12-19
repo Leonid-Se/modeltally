@@ -75,7 +75,7 @@ import {
   type PayloadBlobRecord,
   type RuleAssertionInput,
 } from "../../core/observations.js";
-import { validateImportedTariffRule } from "../../core/tariff-rules.js";
+import { validateImportedTariffRule, TARIFF_RULE_FORMAT } from "../../core/tariff-rules.js";
 
 /** The one and only supported storage schema: current. There are no
  * schema versions to migrate between — incompatible sidecars are
@@ -324,6 +324,11 @@ const INTERPRETATION_RESULT_KEYS = new Set([
   "inventory", "prices", "attributes", "modelCount", "dimensions",
   "units", "parserVersion", "descriptor", "notes", "unknownReasons",
 ]);
+
+// `notes` is free text: it may stay local but never leaves in an export.
+const EXPORT_INTERPRETATION_RESULT_KEYS = new Set(
+  [...INTERPRETATION_RESULT_KEYS].filter((key) => key !== "notes"),
+);
 
 const STRUCTURAL_JSON_MAX_BYTES = 8 * 1024;
 
@@ -579,6 +584,96 @@ function projectResidualPayload(text: unknown): string {
       });
     }
     if (windows.length > 0) out["windows"] = windows;
+  }
+  return JSON.stringify(out);
+}
+
+function projectPredicate(value: unknown, depth = 0): unknown | undefined {
+  if (depth > 32 || value === null || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const rec = value as Record<string, unknown>;
+  const op = rec["op"];
+  if (op === "all" || op === "any") {
+    if (!Array.isArray(rec["args"]) || rec["args"].length === 0) return undefined;
+    const args = rec["args"].map((arg) => projectPredicate(arg, depth + 1));
+    return args.some((arg) => arg === undefined) ? undefined : { op, args };
+  }
+  if (op === "not") {
+    const arg = projectPredicate(rec["arg"], depth + 1);
+    return arg === undefined ? undefined : { op, arg };
+  }
+  if (op === "eq") {
+    const field = rec["field"];
+    const v = rec["value"];
+    const scalarOk =
+      v === null || typeof v === "boolean" ||
+      (typeof v === "string" && v.length <= 4096) ||
+      (typeof v === "number" && Number.isSafeInteger(v));
+    return typeof field === "string" && field.length > 0 && field.length <= 200 && scalarOk
+      ? { op, field, value: v }
+      : undefined;
+  }
+  return undefined;
+}
+
+function projectRateOverrides(value: unknown): unknown[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 256) return undefined;
+  const out: unknown[] = [];
+  for (const entry of value) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return undefined;
+    const rec = entry as Record<string, unknown>;
+    const kind = exportWord(rec["kind"]);
+    const unit = exportWord(rec["unit"]);
+    const rate = rec["usdMicrosPerMillionTokens"];
+    const rateOk =
+      (typeof rate === "number" && Number.isSafeInteger(rate) && rate >= 0) ||
+      (typeof rate === "string" && /^\d{1,40}$/.test(rate));
+    const tier = rec["tierMinContextTokens"] === undefined ? 0 : rec["tierMinContextTokens"];
+    if (kind === undefined || unit === undefined || !rateOk ||
+        typeof tier !== "number" || !Number.isSafeInteger(tier) || tier < 0) {
+      return undefined;
+    }
+    out.push({ kind, unit, usdMicrosPerMillionTokens: rate, tierMinContextTokens: tier });
+  }
+  return out;
+}
+
+function projectRuleScope(text: unknown): string {
+  const rec = parseExportRecord(text);
+  if (rec === undefined) return "{}";
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(rec)) {
+    const field =
+      key === "providerId" || key === "provider_id" || key === "provider" ? "providerId"
+        : key === "modelId" || key === "model_id" || key === "model" ? "modelId"
+          : key === "sourceKind" || key === "source_kind" || key === "source" ? "sourceKind"
+            : undefined;
+    const id = exportId(value);
+    if (field === undefined || id === undefined) return "{}"; // withhold all
+    out[field] = id;
+  }
+  return JSON.stringify(out);
+}
+
+function projectRuleValue(text: unknown): string {
+  const rec = parseExportRecord(text);
+  if (rec === undefined) return "{}";
+  const out: Record<string, unknown> = {};
+  if (rec["factorScaled"] !== undefined) {
+    const factor = rec["factorScaled"];
+    if (typeof factor !== "number" || !Number.isSafeInteger(factor) || factor < 0) return "{}";
+    out["factorScaled"] = factor;
+  }
+  if (rec["when"] !== undefined) {
+    const when = projectPredicate(rec["when"]);
+    if (when === undefined) return "{}";
+    out["when"] = when;
+  }
+  if (rec["rateOverrides"] !== undefined) {
+    const overrides = projectRateOverrides(rec["rateOverrides"]);
+    if (overrides === undefined) return "{}";
+    out["rateOverrides"] = overrides;
   }
   return JSON.stringify(out);
 }
@@ -3339,7 +3434,7 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
     if (Array.isArray(out["interpretation"])) {
       out["interpretation"] = (out["interpretation"] as Array<Record<string, unknown>>).map((row) => ({
         ...row,
-        result_json: filteredStructural(row["result_json"], INTERPRETATION_RESULT_KEYS),
+        result_json: filteredStructural(row["result_json"], EXPORT_INTERPRETATION_RESULT_KEYS),
       }));
     }
     // Rows stored before URL sanitization may carry query secrets:
@@ -3370,10 +3465,16 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       });
     }
     if (Array.isArray(out["rule_assertion"])) {
-      out["rule_assertion"] = (out["rule_assertion"] as Array<Record<string, unknown>>).map((row) => ({
-        ...row,
-        evidence_json: projectRuleEvidence(row["evidence_json"]),
-      }));
+      out["rule_assertion"] = (out["rule_assertion"] as Array<Record<string, unknown>>).map((row) => {
+        // Opaque formats have no contract: their contents are withheld.
+        const known = String(row["rule_format"] ?? "") === TARIFF_RULE_FORMAT;
+        return {
+          ...row,
+          scope_json: known ? projectRuleScope(row["scope_json"]) : "{}",
+          value_json: known ? projectRuleValue(row["value_json"]) : "{}",
+          evidence_json: projectRuleEvidence(row["evidence_json"]),
+        };
+      });
     }
     if (Array.isArray(out["launch"])) {
       // No product-written provenance keys exist; imported text never leaves.

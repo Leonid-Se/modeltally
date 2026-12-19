@@ -194,18 +194,36 @@ function timeRuleAppliesAt(rule: TimeMultiplierRule, atMs: number): boolean {
 }
 
 /**
+ * Latest applicable date rule, "conflict" when two rules share the same
+ * start with different factors (never resolved by array order), or
+ * undefined when none applies.
+ */
+function latestDateRuleAt(
+  model: CatalogModel,
+  atMs: number,
+): { factorScaled: number; fromMs: number } | "conflict" | undefined {
+  let best: { factorScaled: number; fromMs: number } | undefined;
+  for (const rule of model.dateMultipliers ?? []) {
+    if (atMs < rule.fromMs) continue;
+    if (best === undefined || rule.fromMs > best.fromMs) {
+      best = rule;
+    } else if (rule.fromMs === best.fromMs && rule.factorScaled !== best.factorScaled) {
+      return "conflict";
+    }
+  }
+  return best;
+}
+
+/**
  * True only when a published rule with factorScaled === 0 applies at
  * `atMs` (latest applicable date rule, or any applicable time rule).
  * A computed product of positive factors can round to 0 in scaled
  * arithmetic; that rounding is not evidence of an explicit free rule.
+ * A conflicting date-rule pair is not free: pricing is unknown there.
  */
 export function hasExplicitZeroFactorAt(model: CatalogModel, atMs: number): boolean {
-  let latestDateRule: { factorScaled: number; fromMs: number } | undefined;
-  for (const rule of model.dateMultipliers ?? []) {
-    if (atMs >= rule.fromMs && (latestDateRule === undefined || rule.fromMs > latestDateRule.fromMs)) {
-      latestDateRule = rule;
-    }
-  }
+  const latestDateRule = latestDateRuleAt(model, atMs);
+  if (latestDateRule === "conflict") return false;
   if (latestDateRule !== undefined && latestDateRule.factorScaled === 0) return true;
   return model.timeMultipliers.some(
     (rule) => rule.factorScaled === 0 && timeRuleAppliesAt(rule, atMs),
@@ -217,17 +235,8 @@ export function hasExplicitZeroFactorAt(model: CatalogModel, atMs: number): bool
 export function timeFactorScaledAt(model: CatalogModel, atMs: number): number | undefined {
   // Date rules supersede, not accumulate: a later price change
   // replaces the earlier factor instead of multiplying onto it.
-  let latestDateRule: { factorScaled: number; fromMs: number } | undefined;
-  for (const rule of model.dateMultipliers ?? []) {
-    if (atMs < rule.fromMs) continue;
-    if (latestDateRule === undefined || rule.fromMs > latestDateRule.fromMs) {
-      latestDateRule = rule;
-    } else if (rule.fromMs === latestDateRule.fromMs &&
-               rule.factorScaled !== latestDateRule.factorScaled) {
-      // Two price changes at the same instant: never pick by array order.
-      return undefined;
-    }
-  }
+  const latestDateRule = latestDateRuleAt(model, atMs);
+  if (latestDateRule === "conflict") return undefined;
   const factors: number[] = [];
   if (latestDateRule !== undefined) factors.push(latestDateRule.factorScaled);
   for (const rule of model.timeMultipliers) {

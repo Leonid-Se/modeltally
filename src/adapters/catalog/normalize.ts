@@ -62,7 +62,11 @@ const WEEKDAY_INDEX: Record<string, number> = {
 };
 
 function hhmm(v: unknown): string | undefined {
-  return typeof v === "string" && /^\d{2}:\d{2}$/.test(v) ? v : undefined;
+  if (typeof v !== "string" || !/^\d{2}:\d{2}$/.test(v)) return undefined;
+  const [hours, minutes] = v.split(":").map(Number);
+  // 99:99 has the shape but is not a time; accepting it would create a
+  // rule that never matches and silently drops the multiplier.
+  return hours! <= 23 && minutes! <= 59 ? v : undefined;
 }
 
 /**
@@ -85,7 +89,7 @@ function hasUnsupportedTimeCondition(node: unknown): boolean {
       continue;
     }
     if (key === "any" || key === "all") {
-      if (hasUnsupportedTimeCondition(value)) return true;
+      if (!Array.isArray(value) || hasUnsupportedTimeCondition(value)) return true;
       continue;
     }
     return true; // not, batch, context, ...
@@ -151,11 +155,12 @@ function collectUtcDays(node: unknown): Set<number> | "invalid" {
         }
         acc = intersect(acc, days);
       } else if (key === "all") {
+        if (!Array.isArray(value)) return "invalid";
         const days = visit(value);
         if (days === "invalid") return "invalid";
         acc = intersect(acc, days);
-      } else if (key === "any" && hasUtcDays(value)) {
-        return "invalid";
+      } else if (key === "any") {
+        if (!Array.isArray(value) || hasUtcDays(value)) return "invalid";
       }
     }
     return acc;
@@ -329,12 +334,13 @@ function windowsOf(node: unknown): WindowSet {
       if (start === undefined || end === undefined) return { windows: [], invalid: true };
       result = windowsIntersect(result, { windows: [{ start, end }], invalid: false });
     } else if (key === "all") {
+      if (!Array.isArray(value)) return { windows: [], invalid: true };
       result = windowsIntersect(result, windowsOf(value));
     } else if (key === "any") {
       // An empty disjunction is false: treating it as neutral would
       // apply the sibling hour window when the condition never holds.
-      if (Array.isArray(value) && value.length === 0) return { windows: [], invalid: true };
-      const branches = Array.isArray(value) ? value : [value];
+      if (!Array.isArray(value) || value.length === 0) return { windows: [], invalid: true };
+      const branches = value;
       let union: WindowSet | undefined;
       for (const branch of branches) {
         const windows = windowsOf(branch);
@@ -404,7 +410,7 @@ interface TierSpec { readonly minContext: number; readonly price: unknown; reado
 function tiersOf(node: Record<string, unknown>, baseUnit: TokenUnit): TierSpec[] | undefined {
   const raw = node["overrides"];
   if (!Array.isArray(raw)) return [];
-  const out: TierSpec[] = [];
+  const byTier = new Map<number, TierSpec>();
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const when = entry["when"];
@@ -417,9 +423,21 @@ function tiersOf(node: Record<string, unknown>, baseUnit: TokenUnit): TierSpec[]
     const tierUnit = catalogUnitOf(entry);
     if (tierUnit === "unknown" || (tierUnit !== undefined && tierUnit !== baseUnit)) return undefined;
     if (isInvalidTierPrice(entry["price"])) return undefined;
-    out.push({ minContext: gt + 1, price: entry["price"], cache: entry["cache"] });
+    const minContext = gt + 1;
+    const existing = byTier.get(minContext);
+    if (existing !== undefined) {
+      // Same threshold, different price: never let payload order pick.
+      if (
+        dollarsToScaledMicros(existing.price) !== dollarsToScaledMicros(entry["price"]) ||
+        JSON.stringify(existing.cache) !== JSON.stringify(entry["cache"])
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+    byTier.set(minContext, { minContext, price: entry["price"], cache: entry["cache"] });
   }
-  return out;
+  return [...byTier.values()].sort((a, b) => a.minContext - b.minContext);
 }
 
 function pushRate(

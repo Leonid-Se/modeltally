@@ -1180,6 +1180,52 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
     assert.equal(timeFactorScaledAt(model, FETCHED_AT + 1), undefined);
   });
 
+  test("invalid hours and malformed any/all groups fail closed", () => {
+    assert.equal(normalize([{
+      factor: 2, when: { utc_hours: { gte: "99:99", lt: "99:99" } },
+    }]).rates.length, 0);
+    assert.equal(normalize([{
+      factor: 2, when: { any: null, utc_hours: { gte: "09:00", lt: "17:00" } },
+    }]).rates.length, 0);
+    assert.equal(normalize([{
+      factor: 2, when: { all: "x", utc_hours: { gte: "09:00", lt: "17:00" } },
+    }]).rates.length, 0);
+  });
+
+  test("duplicate context tiers never resolve by payload order", () => {
+    const modelWith = (overrides: unknown[]) => parseOpenAiCatalog({
+      payload: { data: [{ id: "m1", cost: { text: { input: { price: 1, overrides } } } }] },
+      sourceKind: "zen", providerId: "opencode", sourceUrl: "x",
+      fetchedAtMs: FETCHED_AT, contentHash: "tiers", snapshotId: SNAPSHOT_ID,
+    }).models[0]!;
+    const tier = (price: number) => ({ when: { context: { gt: 5 } }, price });
+    const tierCount = (model: ReturnType<typeof modelWith>) =>
+      model.rates.filter((r) => r.kind === "input" && r.tierMinContextTokens === 6).length;
+    assert.equal(tierCount(modelWith([tier(2), tier(3)])), 0);
+    assert.equal(tierCount(modelWith([tier(3), tier(2)])), 0);
+    assert.equal(tierCount(modelWith([tier(2), tier(2)])), 1);
+  });
+
+  test("a conflicting date-rule pair is not a free era", () => {
+    const base = normalize([]);
+    const zeroFirst = {
+      ...base,
+      dateMultipliers: [
+        { factorScaled: 0, fromMs: FETCHED_AT },
+        { factorScaled: 20_000, fromMs: FETCHED_AT },
+      ],
+    };
+    const paidFirst = {
+      ...base,
+      dateMultipliers: [
+        { factorScaled: 20_000, fromMs: FETCHED_AT },
+        { factorScaled: 0, fromMs: FETCHED_AT },
+      ],
+    };
+    assert.equal(hasExplicitZeroFactorAt(zeroFirst, FETCHED_AT + 1), false);
+    assert.equal(hasExplicitZeroFactorAt(paidFirst, FETCHED_AT + 1), false);
+  });
+
   test("unrepresentable factors, units or weekdays fail closed by clearing rates", () => {
     const hours = { gte: "09:00", lt: "17:00" };
     for (const multipliers of [
