@@ -129,15 +129,38 @@ export function indicatorFromLimits(
   let tightestBound: bigint | undefined;
   if (info?.go != null) {
     for (const key of ["rolling", "weekly", "monthly"] as const) {
-      const meter = info.go[key];
-      if (meter === undefined || !Number.isFinite(meter.percent)) continue;
-      if (meter.resetsAt <= input.nowMs) {
+      // The host payload is untrusted at runtime: validate every field
+      // instead of letting NaN/undefined look like a usable window.
+      const meter = info.go[key] as unknown as {
+        percent?: unknown; limited?: unknown; resetsAt?: unknown;
+      } | undefined;
+      if (meter === undefined) continue;
+      const resetsAt = meter.resetsAt;
+      if (
+        typeof meter.limited !== "boolean" ||
+        typeof resetsAt !== "number" ||
+        !Number.isSafeInteger(resetsAt) ||
+        resetsAt < 0
+      ) {
         windows.push({ key, state: "blind" });
         continue;
       }
-      const used = Math.min(100, Math.max(0, meter.percent));
-      const bound = meter.limited ? 0n : flooredPercentOf(used).remainingBoundScaled;
-      windows.push({ key, state: "usable", remainingBoundScaled: bound.toString(), resetsAtMs: meter.resetsAt });
+      if (resetsAt <= input.nowMs) {
+        windows.push({ key, state: "blind" });
+        continue;
+      }
+      let bound: bigint;
+      if (meter.limited) {
+        // The host refuses requests: zero bound wins over a bad percent.
+        bound = 0n;
+      } else if (typeof meter.percent === "number" && Number.isFinite(meter.percent)) {
+        const used = Math.min(100, Math.max(0, meter.percent));
+        bound = flooredPercentOf(used).remainingBoundScaled;
+      } else {
+        windows.push({ key, state: "blind" });
+        continue;
+      }
+      windows.push({ key, state: "usable", remainingBoundScaled: bound.toString(), resetsAtMs: resetsAt });
       if (tightestBound === undefined || bound < tightestBound) {
         tightestBound = bound;
         tightestWindow = key;

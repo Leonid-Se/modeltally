@@ -263,6 +263,22 @@ describe("indicatorFromLimits (source C)", () => {
     }
   });
 
+  test("malformed host meters stay blind; limited=true still forces bound 0", () => {
+    const s = indicatorFromLimits({
+      go: {
+        rolling: { percent: 10, limited: "yes", resetsAt: NOW + 1000 },
+        weekly: { percent: 20, limited: false, resetsAt: Number.NaN },
+        monthly: { percent: Number.NaN, limited: true, resetsAt: NOW + 1000 },
+      } as never,
+    }, { nowMs: NOW });
+    assert.equal(s.windows.find((w) => w.key === "rolling")?.state, "blind");
+    assert.equal(s.windows.find((w) => w.key === "weekly")?.state, "blind");
+    // The documented zero-bound rule wins over an invalid percent.
+    assert.equal(s.windows.find((w) => w.key === "monthly")?.state, "usable");
+    assert.equal(s.windows.find((w) => w.key === "monthly")?.remainingBoundScaled, "0");
+    assert.equal(s.tightestWindow, "monthly");
+  });
+
   test("expired meter renders blind without a bound", () => {
     const s = indicatorFromLimits(
       { go: { weekly: { percent: 99, limited: false, resetsAt: NOW - 1 } } },

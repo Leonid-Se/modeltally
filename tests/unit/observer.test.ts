@@ -196,6 +196,49 @@ describe("observer core contract", () => {
     assert.equal(markerFails.attempts.get("w-1"), "in_progress");
   });
 
+  test("session-event times are never coerced from null or strings", () => {
+    for (const timeCreatedMs of [null, "1000", 1.5, -1]) {
+      const lease = new FakeLease();
+      const writer = new FakeWriter();
+      const result = cycle(lease, writer, [{
+        type: "session-event",
+        attemptId: `ev-${String(timeCreatedMs)}`,
+        event: { kind: "assistant", timeCreatedMs, timeUpdatedMs: NOW } as never,
+      }]);
+      assert.equal(result.committed, 0);
+      assert.equal(result.failed, 1);
+    }
+    assert.equal(new FakeWriter().events.length, 0);
+  });
+
+  test("invalid close state and unknown operation type are rejected", () => {
+    const lease = new FakeLease();
+    const writer = new FakeWriter();
+    const badClose = cycle(lease, writer, [{
+      type: "close", attemptId: "c-1", launchId: "launch-1", atMs: NOW, state: "bogus",
+    } as never]);
+    assert.equal(badClose.committed, 0);
+    assert.equal(badClose.failed, 1);
+    assert.equal(writer.closes, 0);
+    const unknown = cycle(lease, writer, [{ type: "bogus", attemptId: "u-1" } as never]);
+    assert.equal(unknown.committed, 0);
+    assert.equal(unknown.failed, 1);
+    // The unknown type is never marked committed.
+    assert.notEqual(lease.attempts.get("u-1"), "committed");
+  });
+
+  test("observation URLs are persisted without query or fragment", () => {
+    const lease = new FakeLease();
+    const writer = new FakeWriter();
+    const result = cycle(lease, writer, [
+      observationOp("o-1", {
+        sourceUrl: "https://opencode.ai/inference/go/v1/models?token=SECRET#frag",
+      }),
+    ]);
+    assert.equal(result.committed, 1);
+    assert.equal(writer.observations[0]?.sourceUrl, "https://opencode.ai/inference/go/v1/models");
+  });
+
   test("sleep/resume polls immediately and never synthesizes missed hours", () => {
     const interval = 3_600_000;
     assert.equal(nextObserverPollMs({ lastPollMonotonicMs: 0, nowMonotonicMs: 10_000, intervalMs: interval }), interval - 10_000);

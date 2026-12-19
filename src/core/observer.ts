@@ -84,6 +84,14 @@ export type ObserverOperation =
       readonly state: "closed" | "interrupted";
     };
 
+/**
+ * Append-only writer used by the observer cycle. Implementations MUST be
+ * idempotent for a replayed operation (same launch/observation/event
+ * identity): the committed-attempt marker can be lost after a durable
+ * write, and recovery may replay it. `tests/integration/
+ * observer-lifecycle.test.ts` exercises the replay of launch, heartbeat
+ * and close.
+ */
 export interface ObserverWritePort {
   appendLaunch(tx: StorageTransaction, launch: ObserverLaunch): string;
   heartbeat(tx: StorageTransaction, launchId: string, atMs: number): void;
@@ -126,12 +134,16 @@ function assertTime(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value < 0) throw new Error(`observer: invalid ${label}`);
 }
 
-/** Safe recorded URL: https only, no userinfo, no fragment, bounded. */
+/**
+ * Safe recorded URL: https only, no userinfo, no query, no fragment,
+ * bounded. A query can carry a token, so it is never persisted.
+ */
 function checkedUrl(raw: string): string {
   if (typeof raw !== "string" || raw.length > MAX_URL_LENGTH) throw new Error("observer: invalid URL");
   const url = new URL(raw);
   if (url.protocol !== "https:") throw new Error("observer: URL must be https");
   if (url.username !== "" || url.password !== "") throw new Error("observer: URL has credentials");
+  url.search = "";
   url.hash = "";
   return url.href;
 }
@@ -143,8 +155,9 @@ function validateSessionEvent(event: Record<string, unknown>): void {
   if (event["kind"] !== "assistant" && event["kind"] !== "idle" && event["kind"] !== "model-switched") {
     throw new Error("observer: invalid session-event kind");
   }
-  assertTime(Number(event["timeCreatedMs"]), "timeCreatedMs");
-  assertTime(Number(event["timeUpdatedMs"]), "timeUpdatedMs");
+  // No Number() coercion: null/strings must not become valid times.
+  assertTime(event["timeCreatedMs"] as number, "timeCreatedMs");
+  assertTime(event["timeUpdatedMs"] as number, "timeUpdatedMs");
   for (const key of ["completedAtMs", "errorStatus"] as const) {
     if (event[key] !== undefined) {
       if (typeof event[key] !== "number" || !Number.isSafeInteger(event[key])) {
@@ -225,7 +238,14 @@ function validateOperation(op: ObserverOperation): void {
     case "close":
       assertId(op.launchId, "launch id");
       assertTime(op.atMs, "close time");
+      if (op.state !== "closed" && op.state !== "interrupted") {
+        throw new Error("observer: invalid close state");
+      }
       return;
+    default:
+      // Runtime input is untyped: reject an unknown discriminant instead
+      // of marking an attempt committed without writing anything.
+      throw new Error("observer: unknown operation type");
   }
 }
 
@@ -273,7 +293,11 @@ export function runObserverCycle(input: {
           input.writer.heartbeat(input.tx, op.launchId, op.atMs);
           break;
         case "observation":
-          input.writer.appendObservation(input.tx, op.observation);
+          // Persist the checked URL (no query/fragment), never the raw one.
+          input.writer.appendObservation(input.tx, {
+            ...op.observation,
+            sourceUrl: checkedUrl(op.observation.sourceUrl),
+          });
           break;
         case "session-event":
           input.writer.appendSessionEvent(input.tx, op.event);
