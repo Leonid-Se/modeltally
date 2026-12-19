@@ -201,6 +201,24 @@ function dateGteOf(node: unknown): string | undefined | "invalid" {
   return gtes[0];
 }
 
+/**
+ * Date rules are only representable as a plain lower bound under `all`
+ * groups. A negation, disjunction or extra condition would be guessed.
+ */
+function hasUnsupportedDateWrapper(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasUnsupportedDateWrapper);
+  if (!isRecord(node)) return false;
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "date") continue;
+    if (key === "all") {
+      if (hasUnsupportedDateWrapper(value)) return true;
+      continue;
+    }
+    return true; // any/not/batch/context/...
+  }
+  return false;
+}
+
 function parseDateMultipliers(
   cost: Record<string, unknown>,
 ): DateMultiplierRule[] | undefined {
@@ -210,19 +228,26 @@ function parseDateMultipliers(
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
+    const when = entry["when"];
     if (typeof factor !== "number") {
-      // A record factor is a modality/batch adjustment, not a time rule.
-      if (isRecord(factor)) continue;
+      if (isRecord(factor)) {
+        // A record factor is a modality/batch adjustment. With a
+        // time/date condition the two cannot be separated.
+        if (isRecord(when) && (hasUtcCondition(when) || dateGteOf(when) !== undefined)) {
+          return undefined;
+        }
+        continue;
+      }
       return undefined; // string/null/array: unrepresentable
     }
     // A multiplier we cannot represent must not be silently dropped:
     // the price would be computed as if the condition did not exist.
     if (!Number.isFinite(factor) || factor < 0) return undefined;
-    const when = entry["when"];
-    if (!isRecord(when)) continue;
-    // A date together with a UTC condition is one conjunction; the time
-    // rule carries the date as fromMs so the factor is not applied twice.
+    if (!isRecord(when)) return undefined; // a lost multiplier is unknown
+    // A date together with a UTC condition is one conjunction, handled
+    // (as unknown) by the time parser; never split it into two rules.
     if (hasUtcCondition(when)) continue;
+    if (hasUnsupportedDateWrapper(when)) return undefined;
     const gte = dateGteOf(when);
     if (gte === undefined) continue;
     if (gte === "invalid") return undefined;
@@ -237,6 +262,87 @@ function parseDateMultipliers(
   return rules;
 }
 
+interface WindowSet {
+  readonly windows: ReadonlyArray<{ readonly start: string; readonly end: string }>;
+  readonly invalid: boolean;
+}
+
+const EMPTY_WINDOWS: WindowSet = { windows: [], invalid: false };
+
+/** Conjunction of window sets. Non-empty intersections are not guessed. */
+function windowsIntersect(a: WindowSet, b: WindowSet): WindowSet {
+  if (a.invalid || b.invalid) return { windows: [], invalid: true };
+  if (a.windows.length === 0) return b;
+  if (b.windows.length === 0) return a;
+  return { windows: [], invalid: true };
+}
+
+/** Disjunction of window sets (a branch without hours makes it unrestricted). */
+function windowsUnion(a: WindowSet, b: WindowSet): WindowSet {
+  if (a.invalid || b.invalid) return { windows: [], invalid: true };
+  if (a.windows.length === 0 && b.windows.length === 0) return EMPTY_WINDOWS;
+  if (a.windows.length === 0 || b.windows.length === 0) return { windows: [], invalid: true };
+  const merged = [...a.windows, ...b.windows];
+  return merged.length > 8 ? { windows: [], invalid: true } : { windows: merged, invalid: false };
+}
+
+/** Exact UTC-hour windows of a `when` tree, or invalid when not exact. */
+function windowsOf(node: unknown): WindowSet {
+  if (Array.isArray(node)) {
+    // Arrays are conjunctions: pair sibling {gte} and {lt} bounds, then
+    // intersect everything else. More than one of each is ambiguous.
+    let start: string | undefined;
+    let end: string | undefined;
+    const rest: unknown[] = [];
+    for (const el of node) {
+      const hours =
+        isRecord(el) && Object.keys(el).length === 1 && isRecord(el["utc_hours"])
+          ? el["utc_hours"]
+          : undefined;
+      const gte = hours !== undefined ? hhmm(hours["gte"]) : undefined;
+      const lt = hours !== undefined ? hhmm(hours["lt"]) : undefined;
+      if (gte !== undefined && lt === undefined) {
+        if (start !== undefined) return { windows: [], invalid: true };
+        start = gte;
+      } else if (lt !== undefined && gte === undefined) {
+        if (end !== undefined) return { windows: [], invalid: true };
+        end = lt;
+      } else {
+        rest.push(el);
+      }
+    }
+    let acc: WindowSet = EMPTY_WINDOWS;
+    if (start !== undefined || end !== undefined) {
+      if (start === undefined || end === undefined) return { windows: [], invalid: true };
+      acc = { windows: [{ start, end }], invalid: false };
+    }
+    for (const el of rest) acc = windowsIntersect(acc, windowsOf(el));
+    return acc;
+  }
+  if (!isRecord(node)) return EMPTY_WINDOWS;
+  let result = EMPTY_WINDOWS;
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "utc_hours") {
+      if (!isRecord(value)) return { windows: [], invalid: true };
+      const start = hhmm(value["gte"]);
+      const end = hhmm(value["lt"]);
+      if (start === undefined || end === undefined) return { windows: [], invalid: true };
+      result = windowsIntersect(result, { windows: [{ start, end }], invalid: false });
+    } else if (key === "all") {
+      result = windowsIntersect(result, windowsOf(value));
+    } else if (key === "any") {
+      const branches = Array.isArray(value) ? value : [value];
+      let union: WindowSet | undefined;
+      for (const branch of branches) {
+        const windows = windowsOf(branch);
+        union = union === undefined ? windows : windowsUnion(union, windows);
+      }
+      result = windowsIntersect(result, union ?? EMPTY_WINDOWS);
+    }
+  }
+  return result;
+}
+
 function parseTimeMultipliers(
   cost: Record<string, unknown>,
 ): TimeMultiplierRule[] | undefined {
@@ -246,14 +352,20 @@ function parseTimeMultipliers(
   for (const entry of raw) {
     if (!isRecord(entry)) continue;
     const factor = entry["factor"];
+    const when = entry["when"];
     if (typeof factor !== "number") {
-      // A record factor is a modality/batch adjustment, not a time rule.
-      if (isRecord(factor)) continue;
+      if (isRecord(factor)) {
+        // A record factor is a modality/batch adjustment. With a
+        // time/date condition the two cannot be separated.
+        if (isRecord(when) && (hasUtcCondition(when) || dateGteOf(when) !== undefined)) {
+          return undefined;
+        }
+        continue;
+      }
       return undefined;
     }
     if (!Number.isFinite(factor) || factor < 0) return undefined;
-    const when = entry["when"];
-    if (!isRecord(when)) continue;
+    if (!isRecord(when)) return undefined; // a lost multiplier is unknown
     if (hasUnsupportedTimeCondition(when)) return undefined;
     const dateGte = dateGteOf(when);
     if (dateGte === "invalid") return undefined;
@@ -265,43 +377,9 @@ function parseTimeMultipliers(
     const days = collectUtcDays(when);
     if (days === "invalid") return undefined;
     const utcDays = [...days].sort((a, b) => a - b);
-    const windows: Array<{ start: string; end: string }> = [];
-    let unpairedHours = false;
-    // Bounds arrive as sibling objects ({utc_hours:{gte}} and
-    // {utc_hours:{lt}}) inside an all[] group: pair them per array.
-    const collect = (node: unknown): void => {
-      if (Array.isArray(node)) {
-        let start: string | undefined;
-        let end: string | undefined;
-        let sawHours = false;
-        for (const el of node) {
-          if (isRecord(el) && isRecord(el["utc_hours"])) {
-            sawHours = true;
-            start ??= hhmm(el["utc_hours"]["gte"]);
-            end ??= hhmm(el["utc_hours"]["lt"]);
-          }
-        }
-        if (sawHours && (start === undefined || end === undefined)) unpairedHours = true;
-        if (start !== undefined && end !== undefined) windows.push({ start, end });
-        // Elements consumed for hour pairing are not revisited alone
-        // (that would look like an unpaired bound).
-        for (const el of node) {
-          if (!(isRecord(el) && isRecord(el["utc_hours"]))) collect(el);
-        }
-        return;
-      }
-      if (!isRecord(node)) return;
-      const hours = node["utc_hours"];
-      if (isRecord(hours)) {
-        const start = hhmm(hours["gte"]);
-        const end = hhmm(hours["lt"]);
-        if (start === undefined || end === undefined) unpairedHours = true;
-        else windows.push({ start, end });
-      }
-      for (const v of Object.values(node)) collect(v);
-    };
-    collect(when["any"] ?? when["all"] ?? when);
-    if (unpairedHours) return undefined;
+    const collected = windowsOf(when);
+    if (collected.invalid) return undefined;
+    const windows = collected.windows;
     if (windows.length === 0) {
       // A day-only condition is a full-day window we cannot represent;
       // a date-only entry is not a time rule at all (parsed separately).

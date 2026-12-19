@@ -1129,6 +1129,39 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
     assert.equal(timeFactorScaledAt(everyDay, Date.UTC(2026, 0, 4, 10)), 20_000); // Sunday
   });
 
+  test("multi-window and wrapped conditions are exact or unknown, never partial", () => {
+    const hours = (start: string, end: string) => ({ utc_hours: { gte: start, lt: end } });
+    // any of two windows is a union: both are kept and both apply.
+    const union = normalize([{
+      factor: 2, when: { any: [hours("01:00", "04:00"), hours("06:00", "10:00")] },
+    }]);
+    assert.equal(union.timeMultipliers[0]?.utcWindows.length, 2);
+    assert.equal(timeFactorScaledAt(union, Date.UTC(2026, 0, 5, 6, 30)), 20_000);
+    // all of two windows is an intersection we do not guess.
+    assert.equal(normalize([{
+      factor: 2, when: { all: [hours("01:00", "04:00"), hours("06:00", "10:00")] },
+    }]).rates.length, 0);
+    // any and all together are a conjunction we cannot represent.
+    assert.equal(normalize([{
+      factor: 2,
+      when: { any: [hours("09:00", "10:00")], all: [hours("12:00", "13:00")] },
+    }]).rates.length, 0);
+    // A record factor combined with a time condition is not separable.
+    assert.equal(normalize([{
+      factor: { text: 0.5 },
+      when: { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00", lt: "17:00" } },
+    }]).rates.length, 0);
+    // A numeric factor without a readable condition is a lost multiplier.
+    assert.equal(normalize([{ factor: 2 }]).rates.length, 0);
+    // Date rules only under plain/all: negation and disjunction are unknown.
+    assert.equal(normalize([{
+      factor: 2, when: { not: { date: { gte: "2026-01-01" } } },
+    }]).rates.length, 0);
+    assert.equal(normalize([{
+      factor: 2, when: { any: [{ date: { gte: "2026-01-01" } }, {}] },
+    }]).rates.length, 0);
+  });
+
   test("unrepresentable factors, units or weekdays fail closed by clearing rates", () => {
     const hours = { gte: "09:00", lt: "17:00" };
     for (const multipliers of [
