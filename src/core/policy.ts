@@ -59,10 +59,29 @@ const BYOK_REASONING_CONFIRMED: Omit<ProviderPricingPolicy, "providerId" | "cata
  * matching is deliberately rejected — a wrong guess silently
  * prices with another provider's rates.
  */
-export const CATALOG_PROVIDER_ALIASES: Record<string, string> = {};
+let catalogProviderAliases: Readonly<Record<string, string>> = Object.freeze({});
+
+/**
+ * Replace the alias registry. It is frozen and validated so one consumer
+ * cannot silently change another consumer's policy at runtime.
+ */
+export function setCatalogProviderAliases(aliases: Readonly<Record<string, string>>): void {
+  for (const [key, value] of Object.entries(aliases)) {
+    if (key.trim() === "" || value.trim() === "") {
+      throw new RangeError("policy: catalog provider aliases must be non-empty");
+    }
+  }
+  catalogProviderAliases = Object.freeze({ ...aliases });
+}
+
+export function catalogProviderAliasesApplied(): Readonly<Record<string, string>> {
+  return catalogProviderAliases;
+}
 
 export function catalogProviderIdFor(providerId: string): string {
-  return CATALOG_PROVIDER_ALIASES[providerId] ?? providerId;
+  return Object.hasOwn(catalogProviderAliases, providerId)
+    ? catalogProviderAliases[providerId]!
+    : providerId;
 }
 
 const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
@@ -103,7 +122,7 @@ const POLICIES: Readonly<Record<string, ProviderPricingPolicy>> = {
 
 export function policyForProvider(providerId: string): ProviderPricingPolicy {
   const canonical = catalogProviderIdFor(providerId);
-  const aliased = POLICIES[canonical];
+  const aliased = Object.hasOwn(POLICIES, canonical) ? POLICIES[canonical] : undefined;
   if (aliased !== undefined) {
     // A custom endpoint aliased to a known billing provider inherits
     // its source pinning and rules (but keeps its own provider id).

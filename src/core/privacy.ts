@@ -257,8 +257,25 @@ export function privacyAttributesConsensus(
   providerId: string,
   modelId: string,
 ): PrivacyClassification {
-  const providerIds = new Set<string>([providerId]);
+  // A provider is a candidate only from its newest authoritative
+  // snapshot: an alias removed later must not keep contributing UNK and
+  // turn an agreed classification into alias_ambiguous.
+  const newestBySource = new Map<CatalogSourceKind, CatalogSnapshot>();
+  const seenOf = (s: CatalogSnapshot) => s.lastSeenAtMs ?? s.fetchedAtMs;
   for (const s of snapshots) {
+    const best = newestBySource.get(s.sourceKind);
+    if (
+      best === undefined ||
+      seenOf(s) > seenOf(best) ||
+      (seenOf(s) === seenOf(best) &&
+        (s.fetchedAtMs > best.fetchedAtMs ||
+          (s.fetchedAtMs === best.fetchedAtMs && s.id > best.id)))
+    ) {
+      newestBySource.set(s.sourceKind, s);
+    }
+  }
+  const providerIds = new Set<string>([providerId]);
+  for (const s of newestBySource.values()) {
     for (const m of s.models) {
       if (m.modelId === modelId || m.canonicalId === modelId || m.aliases.includes(modelId)) {
         providerIds.add(m.providerId);

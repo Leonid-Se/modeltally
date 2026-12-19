@@ -130,7 +130,8 @@ export function computeRecommendations(
     (a, b) =>
       b.failures - a.failures ||
       a.providerId.localeCompare(b.providerId) ||
-      a.modelId.localeCompare(b.modelId),
+      a.modelId.localeCompare(b.modelId) ||
+      (a.variant ?? "").localeCompare(b.variant ?? ""),
   );
   const byKey = new Map<string, StoredOutcome[]>();
   for (const o of countedOutcomes) {
@@ -197,7 +198,9 @@ export function computeRecommendations(
       : a.successRatePercentScaled > b.successRatePercentScaled
         ? -1
         : a.providerId.localeCompare(b.providerId) ||
-          a.modelId.localeCompare(b.modelId)),
+          a.modelId.localeCompare(b.modelId) ||
+          (a.variant ?? "").localeCompare(b.variant ?? "") ||
+          (a.taskClass ?? "").localeCompare(b.taskClass ?? "")),
   );
   return { groups: ranked, untaggedFailures };
 }

@@ -31,6 +31,14 @@ describe("computeRecommendations", () => {
     assert.equal(one.groups[0]?.status, "shadow");
   });
 
+  test("equal-ranked groups keep a deterministic order across input order", () => {
+    const pair = (variant: string) => [outcome({ variant }), outcome({ variant })];
+    const a = computeRecommendations([...pair("b"), ...pair("a")], NOW);
+    const b = computeRecommendations([...pair("a"), ...pair("b")], NOW);
+    assert.deepEqual(a.groups.map((g) => g.variant), b.groups.map((g) => g.variant));
+    assert.deepEqual(a.groups.map((g) => g.variant), ["a", "b"]);
+  });
+
   test("zero effective weight never advises (all weights rounded away)", () => {
     const old = NOW - 2000 * 86400_000;
     const r = computeRecommendations(

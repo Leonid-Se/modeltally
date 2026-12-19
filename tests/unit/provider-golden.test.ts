@@ -414,15 +414,21 @@ describe("BYOK golden providers (models.dev)", () => {
   });
 
   test("alias-aware policy inherits pinned source of the canonical provider", async () => {
-    const { CATALOG_PROVIDER_ALIASES } = await import("../../src/core/policy.js");
-    CATALOG_PROVIDER_ALIASES["my-go-endpoint"] = "opencode-go";
+    const { setCatalogProviderAliases, catalogProviderIdFor } =
+      await import("../../src/core/policy.js");
+    setCatalogProviderAliases({ "my-go-endpoint": "opencode-go" });
     try {
       const policy = policyForProvider("my-go-endpoint");
       assert.equal(policy.sourceKind, "go");
       assert.equal(policy.catalogProviderId, "opencode-go");
       assert.equal(policy.peakAppliesToListUsd, true);
     } finally {
-      delete CATALOG_PROVIDER_ALIASES["my-go-endpoint"];
+      setCatalogProviderAliases({});
+    }
+    // Inherited Object properties are not provider IDs.
+    for (const name of ["toString", "constructor", "__proto__"]) {
+      assert.equal(catalogProviderIdFor(name), name);
+      assert.equal(policyForProvider(name).providerId, name);
     }
   });
 

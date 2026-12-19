@@ -101,6 +101,24 @@ describe("privacyAttributesConsensus", () => {
     assert.equal(result.group, "UNK");
     assert.equal(result.classificationReason, "alias_ambiguous");
   });
+  test("an alias removed from the newest snapshot stops poisoning consensus", () => {
+    const aliased = (providerId: string, modelId: string, privacy: { training?: boolean; zdr?: boolean }) => ({
+      ...sharedModel(providerId, privacy), modelId, aliases: ["shared"],
+    });
+    const old = snapshot({
+      id: "old", sourceKind: "go", fetchedAtMs: NOW - 2000,
+      models: [
+        aliased("opencode-go", "m1", { training: false, zdr: true }),
+        aliased("custom", "c1", { training: true, zdr: false }),
+      ],
+    });
+    const fresh = snapshot({
+      id: "fresh", sourceKind: "go", fetchedAtMs: NOW - 1000,
+      models: [aliased("opencode-go", "m1", { training: false, zdr: true })],
+    });
+    // The custom provider only listed the alias in the old snapshot.
+    assert.equal(privacyAttributesConsensus([old, fresh], "opencode-go", "shared").group, "ZDR+");
+  });
   test("no provider data stays unknown", () => {
     const result = privacyAttributesConsensus([], "opencode-go", "missing");
     assert.equal(result.group, "UNK");

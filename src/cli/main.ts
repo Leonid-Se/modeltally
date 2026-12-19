@@ -26,7 +26,8 @@ import { buildTariffReport } from "../core/tariff-report.js";
 import { validateImportedTariffRule } from "../core/tariff-rules.js";
 import {
   policyForProvider,
-  CATALOG_PROVIDER_ALIASES,
+  catalogProviderAliasesApplied,
+  setCatalogProviderAliases,
 } from "../core/policy.js";
 import { loadConfig, type ModeltallyConfig } from "./config.js";
 import {
@@ -165,10 +166,7 @@ function openCli(args: Args): {
     flag(args, "config") || process.env["MODELTALLY_CONFIG"],
   );
   if (config.providerAliases !== undefined) {
-    for (const key of Object.keys(CATALOG_PROVIDER_ALIASES)) {
-      delete CATALOG_PROVIDER_ALIASES[key];
-    }
-    Object.assign(CATALOG_PROVIDER_ALIASES, config.providerAliases);
+    setCatalogProviderAliases(config.providerAliases);
   }
   const configDb = config.paths?.opencodeDb ?? undefined;
   const cliDbPath =
@@ -1393,8 +1391,8 @@ async function main(): Promise<void> {
           ),
           failed: syncCatalogFailed,
         },
-        ...(Object.keys(CATALOG_PROVIDER_ALIASES).length > 0
-          ? { providerAliasesApplied: { ...CATALOG_PROVIDER_ALIASES } }
+        ...(Object.keys(catalogProviderAliasesApplied()).length > 0
+          ? { providerAliasesApplied: { ...catalogProviderAliasesApplied() } }
           : {}),
         basis,
         coverage,
