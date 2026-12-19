@@ -331,6 +331,9 @@ function windowsOf(node: unknown): WindowSet {
     } else if (key === "all") {
       result = windowsIntersect(result, windowsOf(value));
     } else if (key === "any") {
+      // An empty disjunction is false: treating it as neutral would
+      // apply the sibling hour window when the condition never holds.
+      if (Array.isArray(value) && value.length === 0) return { windows: [], invalid: true };
       const branches = Array.isArray(value) ? value : [value];
       let union: WindowSet | undefined;
       for (const branch of branches) {
@@ -384,6 +387,9 @@ function parseTimeMultipliers(
       // A day-only condition is a full-day window we cannot represent;
       // a date-only entry is not a time rule at all (parsed separately).
       if (hasUtcDays(when)) return undefined;
+      // No condition at all (empty object/all[]) is an unconditional
+      // multiplier: it applies all day, which this rule cannot express.
+      if (dateGte === undefined) return undefined;
       continue;
     }
     const factorScaled = Math.round(factor * 10_000);

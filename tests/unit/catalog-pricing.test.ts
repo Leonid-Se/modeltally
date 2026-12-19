@@ -1153,6 +1153,13 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
     }]).rates.length, 0);
     // A numeric factor without a readable condition is a lost multiplier.
     assert.equal(normalize([{ factor: 2 }]).rates.length, 0);
+    // An empty disjunction is false, and an empty condition set is an
+    // unconditional multiplier: neither may be silently applied/lost.
+    assert.equal(normalize([{
+      factor: 2, when: { any: [], utc_hours: { gte: "09:00", lt: "17:00" } },
+    }]).rates.length, 0);
+    assert.equal(normalize([{ factor: 2, when: {} }]).rates.length, 0);
+    assert.equal(normalize([{ factor: 2, when: { all: [] } }]).rates.length, 0);
     // Date rules only under plain/all: negation and disjunction are unknown.
     assert.equal(normalize([{
       factor: 2, when: { not: { date: { gte: "2026-01-01" } } },
