@@ -42,13 +42,19 @@ describe("Go token shape normalization", () => {
     );
   });
 
-  test("accepts missing/null cache, nullish counts and explicit zero", () => {
-    assert.deepEqual(normalizeGoTokens({ input: null, output: undefined }), []);
-    assert.deepEqual(normalizeGoTokens({ input: 0, cache: null }), []);
-    assert.deepEqual(normalizeGoTokens({ cache: { read: null, write: 0 } }), []);
+  test("absent optional counts are zero; explicit null is rejected", () => {
+    assert.deepEqual(normalizeGoTokens({ output: undefined }), []);
+    assert.deepEqual(normalizeGoTokens({ input: 0 }), []);
+    assert.deepEqual(normalizeGoTokens({ cache: { write: 0 } }), []);
     assert.deepEqual(normalizeGoTokens({ input: 12n }), [
       { kind: "input", unit: "tokens", count: 12n },
     ]);
+    for (const raw of [
+      { input: null }, { output: null }, { reasoning: null }, { cache: null },
+      { cache: { read: null } }, { cache: { write: null } },
+    ]) {
+      assert.throws(() => normalizeGoTokens(raw), TokenNormError, JSON.stringify(raw));
+    }
   });
 
   test("rejects cache values that are not plain objects", () => {

@@ -62,27 +62,36 @@ export const STOP_CONTINUATIONS_V1: ReadonlySet<string> = new Set([
   "go on",
 ]);
 
+/** Bound on user text we copy and split; longer input is truncated. */
+export const MAX_USER_TEXT = 64 * 1024;
+
 /** Lowercase, trim, collapse whitespace. Deterministic across runs. */
 export function normalizeUserText(text: string): string {
-  return text.toLowerCase().trim().replace(/\s+/g, " ");
+  return text.slice(0, MAX_USER_TEXT).toLowerCase().trim().replace(/\s+/g, " ");
 }
 
 export interface UserTextFeatures {
-  readonly normalized: string;
   readonly wordCount: number;
   readonly charLen: number;
   readonly reworkMarker: boolean;
   readonly stopContinuation: boolean;
 }
 
+/** Marker at the start of the prefix, as a whole word/phrase. */
+function startsWithMarker(prefix: string, marker: string): boolean {
+  if (!prefix.startsWith(marker)) return false;
+  const next = prefix.charAt(marker.length);
+  return next === "" || !/[\p{L}\p{N}]/u.test(next);
+}
+
 export function userTextFeatures(text: string): UserTextFeatures {
   const normalized = normalizeUserText(text);
   const prefix = normalized.slice(0, 40);
   return {
-    normalized,
+    // The normalized text stays local: features never carry the prompt.
     wordCount: normalized === "" ? 0 : normalized.split(" ").length,
     charLen: normalized.length,
-    reworkMarker: REWORK_MARKERS_V1.some((m) => prefix.startsWith(m)),
+    reworkMarker: REWORK_MARKERS_V1.some((m) => startsWithMarker(prefix, m)),
     stopContinuation: STOP_CONTINUATIONS_V1.has(normalized),
   };
 }
@@ -93,9 +102,14 @@ export function userTextFeatures(text: string): UserTextFeatures {
  * pseudonym; the HMAC key never leaves the device (meta table,
  * excluded from exports).
  */
-export function hmacUserText(secretHex: string, normalized: string): string {
+export function hmacUserText(secretHex: string, text: string): string {
+  // Buffer.from(..., "hex") silently accepts short/malformed keys; a
+  // weak HMAC key is worse than an explicit failure.
+  if (!/^[0-9a-f]{64}$/.test(secretHex)) {
+    throw new RangeError("signals: HMAC secret must be 32 bytes of lowercase hex");
+  }
   return createHmac("sha256", Buffer.from(secretHex, "hex"))
-    .update(normalized)
+    .update(normalizeUserText(text))
     .digest("hex");
 }
 
@@ -225,7 +239,9 @@ export function computeAutoSignals(input: {
     });
   };
 
-  for (const turns of sessions.values()) {
+  // Session order from the input is not semantic: sort by id so equal
+  // facts in another query order give identical drafts and totals.
+  for (const [, turns] of [...sessions.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     for (let i = 0; i < turns.length; i++) {
       const turn = turns[i] as Turn;
       turnStepTotals.push(turn.toolCalls);

@@ -23,8 +23,10 @@ function readCount(container: unknown, key: string, path: string): bigint {
     throw new TokenNormError(`go tokens: ${path} is not an object`);
   }
   const value = (container as Record<string, unknown>)[key];
-  if (value === undefined || value === null) {
-    return 0n;
+  if (value === undefined) return 0n; // absent optional count
+  if (value === null) {
+    // Present-but-null is malformed, not zero: null must never price.
+    throw new TokenNormError(`go tokens: ${path}.${key} is null`);
   }
   if (typeof value === "number") {
     if (!Number.isSafeInteger(value) || value < 0) {
@@ -83,7 +85,8 @@ function cacheOf(tokens: unknown): unknown {
     throw new TokenNormError("go tokens: tokens is not a plain object");
   }
   const cache = tokens["cache"];
-  if (cache === undefined || cache === null) return {};
+  if (cache === undefined) return {};
+  if (cache === null) throw new TokenNormError("go tokens: tokens.cache is null");
   if (!isPlainObject(cache)) {
     throw new TokenNormError("go tokens: tokens.cache is not a plain object");
   }

@@ -6,6 +6,7 @@ import { asDeviceId } from "../../src/domain/identity.js";
 import {
   computeAutoSignals,
   hmacUserText,
+  MAX_USER_TEXT,
   normalizeUserText,
   userTextFeatures,
   type ToolStats,
@@ -34,7 +35,7 @@ function mkUser(
     seq,
     timeCreatedMs,
     timeUpdatedMs: timeCreatedMs,
-    textHash: hmacUserText(SECRET, f.normalized),
+    textHash: hmacUserText(SECRET, text),
     wordCount: f.wordCount,
     charLen: f.charLen,
     reworkMarker: f.reworkMarker,
@@ -230,5 +231,44 @@ describe("auto signals (v1 rules)", () => {
     assert.notEqual(a, c);
     const bare = createHash("sha256").update("hello world").digest("hex");
     assert.notEqual(a, bare);
+  });
+});
+
+describe("bounded and deterministic signal inputs", () => {
+  test("features never carry the prompt and oversized text is bounded", () => {
+    const f = userTextFeatures("x ".repeat(100_000));
+    assert.equal("normalized" in f, false);
+    assert.ok(f.charLen <= MAX_USER_TEXT);
+  });
+
+  test("rework markers match a whole word, not a prefix", () => {
+    assert.equal(userTextFeatures("не то").reworkMarker, true);
+    assert.equal(userTextFeatures("не только это").reworkMarker, false);
+  });
+
+  test("HMAC secret must be 32 hex bytes", () => {
+    assert.throws(() => hmacUserText("", "x"), /HMAC secret/);
+    assert.throws(() => hmacUserText("abcd", "x"), /HMAC secret/);
+    assert.throws(() => hmacUserText("zz".repeat(32), "x"), /HMAC secret/);
+    assert.equal(hmacUserText(SECRET, "x").length, 64);
+  });
+
+  test("session input order does not change the output", () => {
+    const users = [
+      mkUser("u-b", 1, T0, "hello", { sessionId: "b" }),
+      mkUser("u-a", 1, T0, "hello", { sessionId: "a" }),
+    ];
+    const assistants = [
+      mkAssistant("a-b", 2, T0 + 1000, { sessionId: "b" }),
+      mkAssistant("a-a", 2, T0 + 1000, { sessionId: "a" }),
+    ];
+    const stats = new Map<string, ToolStats>([
+      ["a-b", { completed: 1, errors: 0 }],
+      ["a-a", { completed: 3, errors: 0 }],
+    ]);
+    const run = (u: UserMessageFact[], a: AssistantSignalFact[]) =>
+      computeAutoSignals({ deviceId: DEVICE, userMessages: u, assistantMessages: a, toolStatsByMessage: stats });
+    assert.deepEqual(run(users, assistants).turnStepTotals, [3, 1]);
+    assert.deepEqual(run([...users].reverse(), [...assistants].reverse()).turnStepTotals, [3, 1]);
   });
 });
