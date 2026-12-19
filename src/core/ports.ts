@@ -62,8 +62,11 @@ export interface SourceSnapshotReader {
     afterRowid: number,
     limit: number,
   ): SourceMessageRow[];
-  /** (message_id, rowid) of every usage-bearing source row for reconciliation. */
-  readUsageKeys(): ReadonlyArray<{ readonly messageId: string; readonly srcRowid: number }>;
+  /** One rowid page of (message_id, rowid) usage keys for reconciliation. */
+  readUsageKeys(
+    afterRowid: number,
+    limit: number,
+  ): ReadonlyArray<{ readonly messageId: string; readonly srcRowid: number }>;
   /** Active-content cutoff for staged session reverts in this snapshot. */
   readRevertBoundaries(): ReadonlyArray<{
     readonly sessionId: string;
@@ -73,8 +76,6 @@ export interface SourceSnapshotReader {
   maxRowid(): number;
   /** User-typed rows after a rowid cursor (auto-signals source facts). */
   readUserMessages(afterRowid: number, limit: number): SourceMessageRow[];
-  /** Last `limit` user rows in rowid order (tail recheck for edits). */
-  readLastUserMessages(limit: number): SourceMessageRow[];
   /**
    * Final-state tool-call counts per assistant message from
    * session_part: running parts excluded, completed/error counted.

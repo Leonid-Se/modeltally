@@ -34,6 +34,34 @@ const REQUIRED_COLUMNS: Record<string, readonly string[]> = {
 
 const RELEVANT_TABLES = ["session_message", "session_v2", "session_part"] as const;
 const USAGE_TYPES = ["assistant", "compaction"] as const;
+const MAX_PAGE = 100_000;
+/** Re-read this much before the updated-since cursor: same-millisecond
+ * updates of lower rowids would otherwise be missed. Duplicates are
+ * deduplicated by the ingest's revision identity. */
+const UPDATED_OVERLAP_MS = 1000;
+
+function checkedLimit(limit: number): number {
+  if (!Number.isSafeInteger(limit) || limit <= 0) return 0;
+  return Math.min(limit, MAX_PAGE);
+}
+
+/** SQLite rowids are signed 64-bit; JS numbers must stay exact. */
+function checkedRowid(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new RangeError("source: rowid is outside the safe integer range");
+  }
+  return n;
+}
+
+function sourceIo<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (err) {
+    // Never surface the configured path or fs error text.
+    throw new Error("source database unavailable", { cause: err });
+  }
+}
 
 interface MessageDbRow {
   rowid: number;
@@ -101,11 +129,11 @@ function fingerprintOf(db: DatabaseSync, path: string): SourceFingerprint {
   const dataVersion = (
     db.prepare("PRAGMA data_version").get() as { data_version: number }
   ).data_version;
-  const stat = statSync(path);
+  const stat = sourceIo(() => statSync(path));
   const header = Buffer.alloc(100);
-  const fd = openSync(path, "r");
+  const fd = sourceIo(() => openSync(path, "r"));
   try {
-    readSync(fd, header, 0, 100, 0);
+    sourceIo(() => readSync(fd, header, 0, 100, 0));
   } finally {
     closeSync(fd);
   }
@@ -116,12 +144,12 @@ function fingerprintOf(db: DatabaseSync, path: string): SourceFingerprint {
     // Change signal only (identity compare never uses it): hashing
     // the whole WAL every snapshot is O(WAL) for no correctness gain.
     // Size + mtime + header/first-frame bytes detect appends cheaply.
-    const walStat = statSync(walPath);
+    const walStat = sourceIo(() => statSync(walPath));
     walSize = walStat.size;
     const head = Buffer.alloc(Math.min(walSize, 4096));
-    const fd = openSync(walPath, "r");
+    const fd = sourceIo(() => openSync(walPath, "r"));
     try {
-      readSync(fd, head, 0, head.length, 0);
+      sourceIo(() => readSync(fd, head, 0, head.length, 0));
     } finally {
       closeSync(fd);
     }
@@ -154,6 +182,8 @@ class SnapshotReader implements SourceSnapshotReader {
   }
 
   readMessages(afterRowid: number, limit: number): SourceMessageRow[] {
+    const page = checkedLimit(limit);
+    if (page === 0) return [];
     const rows = this.db
       .prepare(
         `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
@@ -161,12 +191,13 @@ class SnapshotReader implements SourceSnapshotReader {
          WHERE rowid > ? AND type IN (${USAGE_TYPES.map(() => "?").join(", ")})
          ORDER BY rowid ASC LIMIT ?`,
       )
-      .all(afterRowid, ...USAGE_TYPES, limit) as unknown as MessageDbRow[];
+      .all(afterRowid, ...USAGE_TYPES, page) as unknown as MessageDbRow[];
     return rows.map(mapMessage);
   }
 
   readLastMessages(limit: number): SourceMessageRow[] {
-    if (limit <= 0) return [];
+    const page = checkedLimit(limit);
+    if (page === 0) return [];
     const rows = this.db
       .prepare(
         `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
@@ -176,35 +207,49 @@ class SnapshotReader implements SourceSnapshotReader {
                ORDER BY rowid DESC LIMIT ?)
          ORDER BY rowid ASC`,
       )
-      .all(...USAGE_TYPES, limit) as unknown as MessageDbRow[];
+      .all(...USAGE_TYPES, page) as unknown as MessageDbRow[];
     return rows.map(mapMessage);
   }
 
   readMessagesUpdatedSince(
     afterUpdatedMs: number,
-    afterRowid: number,
+    _afterRowid: number,
     limit: number,
   ): SourceMessageRow[] {
+    const page = checkedLimit(limit);
+    if (page === 0) return [];
+    if (!Number.isSafeInteger(afterUpdatedMs) || afterUpdatedMs < 0) {
+      throw new RangeError("source: updated-since cursor must be a non-negative safe integer");
+    }
     const rows = this.db
       .prepare(
         `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
          FROM session_message
-         WHERE (time_updated > ? OR (time_updated = ? AND rowid > ?))
+         WHERE time_updated >= ?
            AND type IN (${USAGE_TYPES.map(() => "?").join(", ")})
          ORDER BY time_updated ASC, rowid ASC LIMIT ?`,
       )
-      .all(afterUpdatedMs, afterUpdatedMs, afterRowid, ...USAGE_TYPES, limit) as unknown as MessageDbRow[];
+      .all(Math.max(0, afterUpdatedMs - UPDATED_OVERLAP_MS), ...USAGE_TYPES, page) as unknown as MessageDbRow[];
     return rows.map(mapMessage);
   }
 
-  readUsageKeys(): ReadonlyArray<{ messageId: string; srcRowid: number }> {
+  readUsageKeys(
+    afterRowid: number,
+    limit: number,
+  ): ReadonlyArray<{ messageId: string; srcRowid: number }> {
+    const page = checkedLimit(limit);
+    if (page === 0) return [];
+    if (!Number.isSafeInteger(afterRowid) || afterRowid < 0) {
+      throw new RangeError("source: usage-key cursor must be a non-negative safe integer");
+    }
     const rows = this.db
       .prepare(
         `SELECT id, rowid FROM session_message
-         WHERE type IN (${USAGE_TYPES.map(() => "?").join(", ")})`,
+         WHERE rowid > ? AND type IN (${USAGE_TYPES.map(() => "?").join(", ")})
+         ORDER BY rowid ASC LIMIT ?`,
       )
-      .all(...USAGE_TYPES) as unknown as Array<{ id: string; rowid: number }>;
-    return rows.map((r) => ({ messageId: r.id, srcRowid: r.rowid }));
+      .all(afterRowid, ...USAGE_TYPES, page) as unknown as Array<{ id: string; rowid: number }>;
+    return rows.map((r) => ({ messageId: r.id, srcRowid: checkedRowid(r.rowid) }));
   }
 
   readRevertBoundaries(): ReadonlyArray<{ sessionId: string; boundarySeq: number }> {
@@ -263,10 +308,12 @@ class SnapshotReader implements SourceSnapshotReader {
     const row = this.db
       .prepare("SELECT COALESCE(MAX(rowid), 0) AS m FROM session_message")
       .get() as { m: number };
-    return row.m;
+    return checkedRowid(row.m);
   }
 
   readUserMessages(afterRowid: number, limit: number): SourceMessageRow[] {
+    const page = checkedLimit(limit);
+    if (page === 0) return [];
     const rows = this.db
       .prepare(
         `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
@@ -274,22 +321,7 @@ class SnapshotReader implements SourceSnapshotReader {
          WHERE rowid > ? AND type = 'user'
          ORDER BY rowid ASC LIMIT ?`,
       )
-      .all(afterRowid, limit) as unknown as MessageDbRow[];
-    return rows.map(mapMessage);
-  }
-
-  readLastUserMessages(limit: number): SourceMessageRow[] {
-    if (limit <= 0) return [];
-    const rows = this.db
-      .prepare(
-        `SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
-         FROM (SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
-               FROM session_message
-               WHERE type = 'user'
-               ORDER BY rowid DESC LIMIT ?)
-         ORDER BY rowid ASC`,
-      )
-      .all(limit) as unknown as MessageDbRow[];
+      .all(afterRowid, page) as unknown as MessageDbRow[];
     return rows.map(mapMessage);
   }
 
@@ -353,7 +385,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function mapMessage(row: MessageDbRow): SourceMessageRow {
   return {
-    rowid: row.rowid,
+    rowid: checkedRowid(row.rowid),
     id: row.id,
     sessionId: row.session_id,
     type: row.type,
@@ -368,7 +400,7 @@ export class OpencodeDbReader implements SourceReaderPort {
   constructor(private readonly path: string) {}
 
   withSnapshot<T>(work: (reader: SourceSnapshotReader) => T): T {
-    const db = new DatabaseSync(this.path, { readOnly: true, open: true });
+    const db = sourceIo(() => new DatabaseSync(this.path, { readOnly: true, open: true }));
     try {
       db.exec("PRAGMA busy_timeout = 5000");
       db.exec("BEGIN");

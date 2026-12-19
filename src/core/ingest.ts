@@ -380,7 +380,17 @@ export function runIngest(input: {
     let revocationAt: number | undefined;
     let revocationCompleted = false;
     if (!dryRun) {
-      const keys = reader.readUsageKeys();
+      // Paged read: one unbounded query on a large source is not.
+      const keys: Array<{ messageId: string; srcRowid: number }> = [];
+      const KEY_PAGE = 10_000;
+      for (let after = 0;;) {
+        const page = reader.readUsageKeys(after, KEY_PAGE);
+        keys.push(...page);
+        if (page.length < KEY_PAGE) break;
+        const next = page[page.length - 1]?.srcRowid ?? 0;
+        if (next <= after) break; // defensive: never loop on a stuck cursor
+        after = next;
+      }
       const reconciliation = input.database.transaction((tx) => {
         const activeRevisions = input.store.countActiveRevisions(tx, input.deviceId);
         if (keys.length === 0 && activeRevisions > 0) {
