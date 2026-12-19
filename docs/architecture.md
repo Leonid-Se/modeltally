@@ -129,6 +129,79 @@ its ingest step: it skips catalog fetch, pricing and signals,
 then proceeds to reconciliation). `price` itself has no dry-run
 protection and may write — never treat it as a preview.
 
+### Price calculation (exact arithmetic and dated rules)
+
+Inputs to `priceMessage`: canonical counts per `(kind, unit)`, message time
+`T`, provider and model, catalog snapshots and active dated rule assertions.
+`runPricing` separately selects the plan version effective at `T` and stamps
+its id on the cost fact for attribution and later denominator/quota views; it
+is not a rate input.
+
+1. **Snapshot.** Newest snapshot of the billing source with
+   `fetchedAtMs <= T` (equal fetch times resolve by higher snapshot id).
+   `latest` mode selects the newest snapshot of that source even when it is
+   later than `T`, and the result is marked retroactive only in that case.
+   `fallback_latest` tries the billing source first and other sources only
+   when the model is absent there; only a cross-source result has basis
+   `fallback_assumption`. If a model is absent from a source's newest
+   eligible snapshot, older snapshots of that source are not consulted: in
+   pinned mode this yields unknown, while `fallback_latest` may still resolve
+   the model from another source.
+2. **Context.** `contextTokens` sums only `unit === "tokens"` counts for the
+   kinds in the provider's context-tier definition (default
+   `input+cache_read+cache_write`).
+3. **Catalog factor.** Date rules supersede by start time; two date rules
+   with the same start and different factors are unknown rather than
+   ordered arbitrarily. UTC day/hour rules multiply. The product is rounded
+   once, half-up, at ×10,000. Provider policy may disable catalog time
+   multipliers. Unsupported or unrepresentable conditions make the price
+   unknown; numeric factors are rounded to that scale.
+4. **Dated rules.** Bounded, data-only AST with optional provider/model/
+   source scope and optional `[from, to)` bounds (start inclusive, end
+   exclusive) and a three-valued predicate. After supersession and
+   predicate resolution, explicit multiplier assertions must agree:
+   differing factors conflict, equal factors resolve to one applied factor,
+   and rate-only assertions are neutral. The resolved factor is composed
+   once with the catalog factor (same half-up ×10,000). An unknown
+   predicate or conflicting rules are unknown. Rate overrides supply exact
+   per-million rates for `(kind, unit, tier)`.
+5. **Rate choice.** For one `(kind, unit)`, catalog rates with
+   `unit === "tokens"` and applicable rate overrides form one tier ladder:
+   the highest `tierMinContextTokens <= contextTokens` wins; on equal tier
+   the explicit override wins; two overrides on the same tier with
+   different rates are unknown. A less specific override never replaces a
+   more specific catalog tier. Catalog rates of other units are kept but
+   not priced; an explicit override can price them. No applicable rate
+   means an unknown line. The reasoning→output fallback runs only when no
+   applicable reasoning rate or override exists and provider policy
+   enables `reasoningUsesOutputRate`.
+6. **Exact value.** `rateUsdMicrosPerMillionTokens * count * factorScaled`
+   is the integer `exactScaledUsd` numerator per line; no division happens
+   there. Converting it to USD micros divides by 10^10 and rounds half-even
+   at presentation. The total is the exact bigint sum.
+7. **Result.** `full` only when every positive count is priced; zero-usage
+   messages are recorded as full `no_usage` facts (even without a
+   snapshot). `partial` keeps known lines and lists unknown `(kind, unit)`
+   dimensions (the known sum is never a total and never enters quota);
+   `unknown` means no price.
+8. **Provenance.** A line records the selected rate, its tier, the applied
+   factor, the rate kind and the selected optional tariff-rule ids
+   (multiplier and rate separately); it does not record every applicable
+   assertion. Snapshot, pricing basis and plan version are fact-level
+   provenance. `reasoningStatus` is recorded when reasoning uses the output
+   fallback.
+9. **Immutability.** Active full facts in the run's accepted pricing basis
+   are skipped by default. A strict run can add an `at_time` fact alongside a
+   prior estimate. Recomputing a same-basis fact requires `reprice`; if the
+   result differs, it appends a superseding fact rather than rewriting the
+   old one.
+
+Worked example for `input/tokens`, context 250k: catalog tier 0 = $1/M,
+tier 200k = $2/M, override tier 0 = $1.5/M. The ladder picks $2/M; the
+tier-0 override cannot lower a more specific catalog tier. At context
+1000 the 200k tier is not applicable, so catalog tier 0 and the override
+tie at tier 0 and the override wins.
+
 ### Entitlement eras: free period vs paid subscription
 
 Comparing limit consumption between a free period (the owner's

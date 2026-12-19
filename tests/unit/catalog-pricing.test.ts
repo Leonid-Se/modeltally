@@ -1169,6 +1169,17 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
     }]).rates.length, 0);
   });
 
+  test("two date rules at the same instant never resolve by array order", () => {
+    const model = {
+      ...normalize([]),
+      dateMultipliers: [
+        { factorScaled: 20_000, fromMs: FETCHED_AT },
+        { factorScaled: 30_000, fromMs: FETCHED_AT },
+      ],
+    };
+    assert.equal(timeFactorScaledAt(model, FETCHED_AT + 1), undefined);
+  });
+
   test("unrepresentable factors, units or weekdays fail closed by clearing rates", () => {
     const hours = { gte: "09:00", lt: "17:00" };
     for (const multipliers of [

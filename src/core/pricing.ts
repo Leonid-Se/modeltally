@@ -219,8 +219,13 @@ export function timeFactorScaledAt(model: CatalogModel, atMs: number): number | 
   // replaces the earlier factor instead of multiplying onto it.
   let latestDateRule: { factorScaled: number; fromMs: number } | undefined;
   for (const rule of model.dateMultipliers ?? []) {
-    if (atMs >= rule.fromMs && (latestDateRule === undefined || rule.fromMs > latestDateRule.fromMs)) {
+    if (atMs < rule.fromMs) continue;
+    if (latestDateRule === undefined || rule.fromMs > latestDateRule.fromMs) {
       latestDateRule = rule;
+    } else if (rule.fromMs === latestDateRule.fromMs &&
+               rule.factorScaled !== latestDateRule.factorScaled) {
+      // Two price changes at the same instant: never pick by array order.
+      return undefined;
     }
   }
   const factors: number[] = [];
