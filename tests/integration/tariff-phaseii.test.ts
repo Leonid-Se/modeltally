@@ -1481,6 +1481,52 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     })), /tierMinContextTokens/);
   });
 
+  test("a rate override competes with the catalog tier ladder", () => {
+    const snapshot: CatalogSnapshot = {
+      id: SNAPSHOT_ID, sourceKind: "zen", sourceUrl: "x",
+      fetchedAtMs: FETCHED_AT, contentHash: "tier-ladder",
+      models: [{
+        providerId: "opencode", modelId: "m1", aliases: [],
+        rates: [
+          { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(1_000_000), tierMinContextTokens: 0 },
+          { kind: "input", unit: "tokens", usdMicrosPerMillionTokens: listPriceUsdMicrosPerMillionTokens(2_000_000), tierMinContextTokens: 100 },
+        ],
+        timeMultipliers: [],
+      }],
+    };
+    const call = (tier: number, rate: string) => priceMessage({
+      counts: [tokenCount("input", "tokens", 1000n)],
+      timestampMs: FETCHED_AT, providerId: "opencode", modelId: "m1",
+      snapshots: [snapshot],
+      options: {
+        reasoningUsesOutputRate: false,
+        ruleAssertions: [rule("override", 10_000, {
+          valueJson: JSON.stringify({
+            rateOverrides: [{
+              kind: "input", unit: "tokens", usdMicrosPerMillionTokens: rate,
+              tierMinContextTokens: tier,
+            }],
+          }),
+        })],
+      },
+    });
+    const lineOf = (result: ReturnType<typeof call>) => {
+      assert.equal(result.status, "priced");
+      return result.status === "priced" ? result.lines[0] : undefined;
+    };
+    // A less specific override does not beat the catalog's higher tier.
+    const low = lineOf(call(0, "9000000"));
+    assert.equal(low?.rateUsdMicrosPerMillionTokens, 2_000_000n);
+    assert.equal(low?.rateRuleAssertionId, undefined);
+    // Equal tier: the explicit dated assertion wins.
+    const tie = lineOf(call(100, "3000000"));
+    assert.equal(tie?.rateUsdMicrosPerMillionTokens, 3_000_000n);
+    assert.equal(tie?.rateRuleAssertionId, "override");
+    // A tier above the context (1000 tokens) does not apply.
+    const high = lineOf(call(5000, "4000000"));
+    assert.equal(high?.rateUsdMicrosPerMillionTokens, 2_000_000n);
+  });
+
   test("reasoning rate overrides take precedence over the output fallback", () => {
     const makeSnapshot = (withOutputRate: boolean): CatalogSnapshot => ({
       id: asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV"),

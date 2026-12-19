@@ -457,7 +457,13 @@ export function priceMessage(input: {
       }
     }
     let rateRuleAssertionId: string | undefined;
-    if (override !== undefined) {
+    // Same tier ladder as the catalog: a more specific catalog tier is
+    // not overridden by a less specific rule, and an equal tier prefers
+    // the explicit dated assertion.
+    if (
+      override !== undefined &&
+      (rate === undefined || override.tierMinContextTokens >= rate.tierMinContextTokens)
+    ) {
       rate = {
         kind: override.kind,
         unit: override.unit,
