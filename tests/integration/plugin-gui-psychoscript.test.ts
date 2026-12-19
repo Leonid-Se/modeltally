@@ -135,7 +135,7 @@ describe("Psychoscript GUI pill", () => {
     const shown = pill.show({});
     assert.ok(shown);
     // Whole percents never show a fake ".0"; tenths only with real precision.
-    assert.equal(shown.label, "5h ≤43% · w ≤10% · m ≤4% · observe");
+    assert.equal(shown.label, "◦ 5h ≤43% · w ≤10% · m ≤4%");
     const windowRows = (shown.rows ?? []).filter((r) => r.id !== "hint");
     assert.deepEqual(windowRows.map((r) => r.id), ["rolling", "weekly", "monthly"]);
     // Clicking the pill shows each limit's reset date AND time in the
@@ -156,15 +156,19 @@ describe("Psychoscript GUI pill", () => {
 
   test("a warn-mode row below the block threshold never promises a block", async () => {
     const state = indicatorState([{ key: "weekly", bound: "4000000" }]) as {
-      action: string; decision: string;
+      action: string; decision: string; mode: string;
     };
     state.action = "warn";
     state.decision = "block";
+    state.mode = "warn";
     const gui = loadGui({ rpc: async () => state });
     await flush();
     const view = gui.pills[0]?.show({});
     assert.equal(view?.tone, "warning");
     assert.equal(view?.rows?.find((r) => r.id === "weekly")?.tone, "warning");
+    // Collapsed label carries a one-character mode marker, not a word.
+    assert.match(String(view?.label), /^! /);
+    assert.match(String(view?.title), /^warn · ! /);
   });
 
   test("the hint knows a free model has nothing cheaper to switch to", async () => {
@@ -260,7 +264,10 @@ describe("Psychoscript GUI pill", () => {
     staleState.hardStaleMs = 1;
     const stale = loadGui({ rpc: async () => staleState });
     await flush();
-    assert.match(String(stale.pills[0]?.show({})?.rows?.find((r) => r.id === "rolling")?.detail), / · stale$/);
+    const staleView = stale.pills[0]?.show({});
+    assert.equal(staleView?.rows?.find((r) => r.id === "hint")?.label, "Hint · Quota data is stale");
+    // Staleness is a data notice, not a repaint of every window.
+    assert.equal(staleView?.rows?.find((r) => r.id === "rolling")?.tone, "success");
 
     // A usable window older than the TTL is stale too, not only at hard-stale.
     const agedState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
@@ -273,7 +280,8 @@ describe("Psychoscript GUI pill", () => {
     agedState.hardStaleMs = 3_600_000;
     const aged = loadGui({ rpc: async () => agedState });
     await flush();
-    assert.match(String(aged.pills[0]?.show({})?.rows?.find((r) => r.id === "rolling")?.detail), / · stale$/);
+    assert.equal(aged.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label,
+      "Hint · Quota data may be stale");
   });
 
   test("a rejected close never surfaces as an unhandled rejection", async () => {

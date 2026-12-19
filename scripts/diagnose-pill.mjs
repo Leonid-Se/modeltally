@@ -145,7 +145,7 @@ check("pill registered", () => assert.ok(pill));
 check("visible with explicit unknown before a source answers", () =>
   assert.equal(report.gui.hiddenBeforeAnswer?.label, "quota ?"));
 check("label shows 5h/w/m with monthly", () =>
-  assert.equal(shown?.label, "5h ≤43% · w ≤10% · m ≤4% · observe"));
+  assert.equal(shown?.label, "◦ 5h ≤43% · w ≤10% · m ≤4%"));
 check("rows are 5h/w/m with reset date and time in the label", () => {
   const windowRows = (report.gui.rows ?? []).filter((r) => r.id !== "hint");
   assert.deepEqual(windowRows.map((r) => r.id), ["rolling", "weekly", "monthly"]);

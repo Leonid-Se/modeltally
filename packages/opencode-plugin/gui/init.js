@@ -43,6 +43,15 @@ function formatReset(ms) {
     `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+// Compact mode marker for the collapsed pill: the long mode word was the
+// part that got truncated. Full word stays in `title`.
+function modeGlyph(mode) {
+  if (mode === "warn") return "!";
+  if (mode === "block") return "\u25a0";
+  if (mode === "off") return "\u00d7";
+  return "\u25e6"; // observe
+}
+
 function isState(value) {
   return (
     value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -246,8 +255,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const thresholds = state !== null ? state.thresholds || {} : {};
     const block = Number(thresholds.blockRemainingPercent);
     const warn = Number(thresholds.warnRemainingPercent);
-    const toneOf = (w, expired, stale) => {
-      if (expired || stale || w.remainingBoundScaled === undefined) return "warning";
+    const toneOf = (w, expired) => {
+      // Staleness is a data-quality notice (hint row), not a reason to
+      // repaint every window the same colour.
+      if (expired || w.remainingBoundScaled === undefined) return "warning";
       const percent = Number(w.remainingBoundScaled) / SCALE;
       // The row's colour must not promise a stronger action than the
       // mode will take: in warn mode nothing blocks, so no danger.
@@ -342,9 +353,8 @@ module.exports = plugin.defineWindow((ctx) => {
       const detail = expired
         ? "expired"
         : (w.remainingBoundScaled !== undefined ? `≤${formatBound(w.remainingBoundScaled)}` : "?") +
-          (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : "") +
-          (stale ? " · stale" : "");
-      return { id: String(w.key), label, icon: "clock", tone: toneOf(w, expired, stale), detail };
+          (w.state !== undefined && w.state !== "usable" ? ` · ${w.state}` : "");
+      return { id: String(w.key), label, icon: "clock", tone: toneOf(w, expired), detail };
     });
     const hint = hintOf();
     if (hint !== undefined) {
@@ -409,17 +419,17 @@ module.exports = plugin.defineWindow((ctx) => {
       .join(" · ");
     const partial = state.partialBlind === true;
     const stale = ageMs !== undefined && Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs;
-    const suffix =
-      (partial ? " · partial" : stale ? " · stale" : "") +
-      (state.source === "gate" && state.action === "observe" ? " · observe" : "");
+    const suffix = partial ? " · partial" : stale ? " · stale" : "";
+    const mode = state.mode ?? "observe";
     const label =
-      headline !== ""
+      `${modeGlyph(mode)} ` +
+      (headline !== ""
         ? `${state.source === "host-limits" ? "host " : ""}${headline}${suffix}`
-        : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`;
+        : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`);
     const tone = toneFor(live, tightest);
     return {
       label,
-      title: label,
+      title: `${mode} · ${label}`,
       icon: "clock",
       ...(tone !== undefined ? { tone } : {}),
       ...(rows.length > 0 ? { rows } : {}),
