@@ -135,7 +135,7 @@ describe("Psychoscript GUI pill", () => {
     const shown = pill.show({});
     assert.ok(shown);
     // Whole percents never show a fake ".0"; tenths only with real precision.
-    assert.equal(shown.label, "◦ 5h ≤43% · w ≤10% · m ≤4%");
+    assert.equal(shown.label, "obs · 5h ≤43% · w ≤10% · m ≤4%");
     const windowRows = (shown.rows ?? []).filter((r) => r.id !== "hint");
     assert.deepEqual(windowRows.map((r) => r.id), ["rolling", "weekly", "monthly"]);
     // Clicking the pill shows each limit's reset date AND time in the
@@ -166,9 +166,9 @@ describe("Psychoscript GUI pill", () => {
     const view = gui.pills[0]?.show({});
     assert.equal(view?.tone, "warning");
     assert.equal(view?.rows?.find((r) => r.id === "weekly")?.tone, "warning");
-    // Collapsed label carries a one-character mode marker, not a word.
-    assert.match(String(view?.label), /^! /);
-    assert.match(String(view?.title), /^warn · ! /);
+    // The mode word lives in the accessible title, not as a second
+    // coloured glyph next to the icon.
+    assert.match(String(view?.title), /^warn · /);
   });
 
   test("the hint knows a free model has nothing cheaper to switch to", async () => {
@@ -185,6 +185,12 @@ describe("Psychoscript GUI pill", () => {
     assert.equal(await hintFor(true), "Hint · w: switch or wrap up");
     assert.equal(await hintFor(false), "Hint · w: free - wrap up or wait");
     assert.equal(await hintFor(undefined), "Hint · w: wrap up or wait reset");
+  });
+
+  test("mode off registers no pill at all", async () => {
+    const off = loadGui({ pluginOptions: { mode: "off" } });
+    await flush();
+    assert.equal(off.pills.length, 0);
   });
 
   test("the window half stays inert on an unsupported host", async () => {

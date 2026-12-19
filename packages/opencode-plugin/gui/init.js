@@ -43,13 +43,15 @@ function formatReset(ms) {
     `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-// Compact mode marker for the collapsed pill: the long mode word was the
-// part that got truncated. Full word stays in `title`.
-function modeGlyph(mode) {
-  if (mode === "warn") return "!";
-  if (mode === "block") return "\u25a0";
-  if (mode === "off") return "\u00d7";
-  return "\u25e6"; // observe
+// ComposerPillView colours only the icon, never arbitrary label text.
+// A second coloured glyph next to the icon read as a contradiction, so
+// the mode is carried by the icon's tone plus a short plain token;
+// the full word stays in `title`.
+function modeToken(mode) {
+  if (mode === "warn") return "warn";
+  if (mode === "block") return "block";
+  if (mode === "off") return "off";
+  return "obs";
 }
 
 function isState(value) {
@@ -78,6 +80,8 @@ module.exports = plugin.defineWindow((ctx) => {
     const hostVersion = String(ctx.GetService("App").Version ?? "");
     if (hostVersion !== "" && !supportedHostVersion(hostVersion)) return;
   } catch { /* older host without the App service */ }
+  // `off` is the kill switch: no observer, no pill.
+  if (raw.mode === "off") return;
   if (raw.observationEnabled === true) {
     try {
       const server = ctx.GetService("Server");
@@ -224,20 +228,13 @@ module.exports = plugin.defineWindow((ctx) => {
     stopped = true;
   });
 
-  const toneFor = (windows, tightest) => {
-    if (state === null || state.source === "host-limits") return undefined;
-    const bound = Number(tightest.remainingBoundScaled);
-    const thresholds = state.thresholds || {};
-    const warn = Number(thresholds.warnRemainingPercent);
-    const block = Number(thresholds.blockRemainingPercent);
-    if (state.action === "block") return "danger";
-    if (state.action === "warn") return "warning";
-    if (state.action === "observe") {
-      return state.decision === "allow" ? "success" : "warning";
-    }
-    if (Number.isFinite(block) && bound <= block * SCALE) return "danger";
-    if (Number.isFinite(warn) && bound <= warn * SCALE) return "warning";
-    return "success";
+  // One colour signal on the collapsed pill: the icon carries the MODE.
+  // Per-window severity stays in the menu rows.
+  const toneFor = () => {
+    if (state === null) return undefined;
+    if (state.mode === "block") return "danger";
+    if (state.mode === "warn") return "warning";
+    return undefined; // observe/off: neutral icon
   };
 
   // The menu always has content: every known window with its reset date
@@ -421,15 +418,15 @@ module.exports = plugin.defineWindow((ctx) => {
     const stale = ageMs !== undefined && Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs;
     const suffix = partial ? " · partial" : stale ? " · stale" : "";
     const mode = state.mode ?? "observe";
-    const label =
-      `${modeGlyph(mode)} ` +
-      (headline !== ""
+    const quotaLabel =
+      headline !== ""
         ? `${state.source === "host-limits" ? "host " : ""}${headline}${suffix}`
-        : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`);
-    const tone = toneFor(live, tightest);
+        : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`;
+    const label = `${modeToken(mode)} · ${quotaLabel}`;
+    const tone = toneFor();
     return {
       label,
-      title: `${mode} · ${label}`,
+      title: `${mode} · ${quotaLabel}`,
       icon: "clock",
       ...(tone !== undefined ? { tone } : {}),
       ...(rows.length > 0 ? { rows } : {}),
