@@ -8,42 +8,27 @@
 import {
   gateActionFor,
   validGateThresholds,
-  type GateDecision,
   type GateEvaluation,
   type GateMode,
   type GateThresholds,
-  type GateWindowState,
 } from "./quota-gate.js";
 import { flooredPercentOf, percentFloorScaled } from "./reconcile.js";
+// The wire contract lives in the dependency-free pill package; core
+// re-exports it so every consumer keeps importing the same names.
+import {
+  isQuotaIndicatorState,
+  type QuotaIndicatorState,
+  type QuotaIndicatorWindow,
+} from "../../packages/pill/src/contract.js";
 
-export type IndicatorSourceKind = "gate" | "host-limits";
-export type IndicatorAction = "allow" | "warn" | "block" | "observe";
-
-export interface QuotaIndicatorWindow {
-  readonly key: string;
-  readonly state: GateWindowState;
-  readonly remainingBoundScaled?: string;
-  readonly resetsAtMs?: number;
-}
-
-export interface QuotaIndicatorState {
-  readonly v: 1;
-  readonly source: IndicatorSourceKind;
-  readonly mode: GateMode;
-  readonly inert?: string;
-  readonly decision: GateDecision;
-  readonly action: IndicatorAction;
-  readonly reason: string;
-  readonly partialBlind: boolean;
-  readonly windows: readonly QuotaIndicatorWindow[];
-  readonly tightestWindow?: string;
-  readonly thresholds: GateThresholds;
-  readonly observedAtMs?: number;
-  readonly staleAgeMs?: number;
-  readonly ttlMs: number;
-  readonly hardStaleMs: number;
-  readonly publishedAtMs: number;
-}
+export { isQuotaIndicatorState };
+export type {
+  IndicatorAction,
+  IndicatorMode,
+  IndicatorSourceKind,
+  QuotaIndicatorState,
+  QuotaIndicatorWindow,
+} from "../../packages/pill/src/contract.js";
 
 export function indicatorFromEvaluation(
   evaluation: GateEvaluation,
@@ -187,67 +172,8 @@ export function indicatorFromLimits(
   };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim() !== "";
-}
-
 function validTime(value: unknown): value is number {
   return typeof value === "number" && value >= 0 && value <= 8_640_000_000_000_000;
-}
-
-const WINDOW_STATES: readonly GateWindowState[] = ["usable", "fresh_no_reset", "blind", "absent"];
-
-/** Strict shape check (cf. `isGateEvaluationRecord`): malformed or `v > 1` ⇒ undefined ⇒ UI renders unknown. */
-export function isQuotaIndicatorState(value: unknown): value is QuotaIndicatorState {
-  if (!isRecord(value) || value.v !== 1) return false;
-  const {
-    source, mode, inert, decision, action, reason, partialBlind, windows,
-    tightestWindow, thresholds, observedAtMs, staleAgeMs, ttlMs, hardStaleMs, publishedAtMs,
-  } = value;
-  if (source !== "gate" && source !== "host-limits") return false;
-  if (mode !== "warn" && mode !== "block" && mode !== "observe" && mode !== "off") return false;
-  if (inert !== undefined && !(typeof inert === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(inert))) return false;
-  if (decision !== "allow" && decision !== "warn" && decision !== "block") return false;
-  if (action !== "allow" && action !== "warn" && action !== "block" && action !== "observe") return false;
-  if (typeof reason !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(reason)) return false;
-  if (typeof partialBlind !== "boolean") return false;
-  if (tightestWindow !== undefined && !isNonEmptyString(tightestWindow)) return false;
-  if (!validGateThresholds(thresholds)) return false;
-  if (observedAtMs !== undefined && !validTime(observedAtMs)) return false;
-  if (staleAgeMs !== undefined && !validTime(staleAgeMs)) return false;
-  if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs <= 0) return false;
-  if (typeof hardStaleMs !== "number" || !Number.isFinite(hardStaleMs) || hardStaleMs < ttlMs) return false;
-  if (!validTime(publishedAtMs)) return false;
-  if (!Array.isArray(windows)) return false;
-  // Closed shapes: unknown fields are malformed for v1, never guessed at.
-  const stateKeys = new Set(Object.keys(value));
-  const allowedStateKeys = new Set([
-    "v", "source", "mode", "inert", "decision", "action", "reason", "partialBlind",
-    "windows", "tightestWindow", "thresholds", "observedAtMs", "staleAgeMs", "ttlMs",
-    "hardStaleMs", "publishedAtMs",
-  ]);
-  if (![...stateKeys].every((k) => allowedStateKeys.has(k))) return false;
-  return windows.every((w: unknown) => {
-    if (!isRecord(w) || !isNonEmptyString(w.key)) return false;
-    const allowedWindowKeys = new Set(["key", "state", "remainingBoundScaled", "resetsAtMs"]);
-    if (!Object.keys(w).every((k) => allowedWindowKeys.has(k))) return false;
-    if (!WINDOW_STATES.includes(w.state as GateWindowState)) return false;
-    if (w.resetsAtMs !== undefined && !validTime(w.resetsAtMs)) return false;
-    // State/reset relationship is part of the gate's semantics:
-    // usable windows carry a reset instant, fresh_no_reset windows
-    // by definition do not.
-    if (w.state === "usable" && w.resetsAtMs === undefined) return false;
-    if (w.state === "fresh_no_reset" && w.resetsAtMs !== undefined) return false;
-    const bound = w.remainingBoundScaled;
-    if (w.state === "usable" || w.state === "fresh_no_reset") {
-      return typeof bound === "string" && /^(0|[1-9]\d{0,8})$/.test(bound) && Number(bound) <= 100_000_000;
-    }
-    return bound === undefined;
-  });
 }
 
 export interface IndicatorView {

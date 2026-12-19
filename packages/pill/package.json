@@ -1,0 +1,14 @@
+{
+  "name": "@modeltally/pill",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Dependency-free quota indicator contract shared by the ModelTally provider and UI surfaces (GUI pill, TUI slot, future standalone widget).",
+  "license": "MIT",
+  "exports": {
+    "./contract": "./src/contract.ts"
+  },
+  "files": [
+    "src"
+  ]
+}
