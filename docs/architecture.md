@@ -206,7 +206,8 @@ tie at tier 0 and the override wins.
 
 The ModelTally plugin's declared surface is observation: the composer pill
 (remaining bounds per window, reset date and time, threshold tone, advisory
-hint) and the read-only `modeltally_status` tool. Enforcement (`warn`/
+hint) and the read-only `modeltally_status` tool. The hint's strategy design
+is in `docs/research/pill-advisory-hint.md`. Enforcement (`warn`/
 `block`), observer collection and recommend/outcome learning are
 experimental and off by default; `warn`/`block` require
 `experimentalEnforcement: true` and otherwise resolve to `observe` with
