@@ -445,9 +445,48 @@ module.exports = plugin.defineWindow((ctx) => {
     };
   };
 
+  // 2.6.4 custom popover: all text stays grey (text-base/text-weak); colour
+  // is used only on the leading severity icon. `rows` remains for hosts
+  // that do not know renderMenu (2.6.1-2.6.3).
+  const toneColor = (tone) =>
+    tone === "danger" ? "status-danger"
+      : tone === "warning" ? "status-warning"
+        : tone === "success" ? "status-success"
+          : "text-weak";
+  const renderMenu = () => {
+    if (typeof ui === "undefined") return undefined;
+    const rows = menuRows();
+    const mode = state !== null ? state.mode ?? "observe" : "observe";
+    const observed = state !== null ? state.observedAtMs : undefined;
+    const ageMs = observed === undefined ? undefined : Math.max(0, Date.now() - observed);
+    const updated = ageMs === undefined
+      ? ""
+      : ` · updated ${ageMs < 60_000 ? `${Math.round(ageMs / 1000)}s` : `${Math.round(ageMs / 60_000)}m`} ago`;
+    const children = [
+      ui.text(`${mode}${updated}`, { color: "text-weak", size: 12 }),
+    ];
+    for (const row of rows) {
+      if (row.id === "hint" || row.id === "status") {
+        children.push(ui.row({ gap: 6, align: "start" }, [
+          ui.icon("clock", { color: toneColor(row.tone), size: 14 }),
+          ui.text(row.label, { color: "text-base", wrap: true }),
+        ]));
+        continue;
+      }
+      children.push(ui.row({ gap: 6 }, [
+        ui.icon("clock", { color: toneColor(row.tone), size: 14 }),
+        ui.text(row.label, { color: "text-base" }),
+        ui.spacer({}),
+        ui.text(String(row.detail ?? ""), { color: "text-weak" }),
+      ]));
+    }
+    return ui.col({ gap: 6 }, children);
+  };
+
   ctx.AddComposerPill({
     id: "quota",
     order: 10,
     show: viewNow,
+    renderMenu,
   });
 });

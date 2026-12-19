@@ -19,6 +19,15 @@ interface PillView {
 interface PillSpec {
   readonly id: string;
   show: (props: unknown) => PillView | null | undefined;
+  renderMenu?: (view: unknown, props: unknown) => unknown;
+}
+
+interface FakeUiNode {
+  readonly kind: string;
+  readonly props?: Record<string, unknown>;
+  readonly content?: unknown;
+  readonly children?: unknown;
+  readonly name?: unknown;
 }
 
 interface HostCall {
@@ -30,6 +39,14 @@ interface HostCall {
 interface FakeSignal {
   Fire: () => void;
   Version: () => number;
+}
+
+function walkUi(node: unknown, out: FakeUiNode[] = []): FakeUiNode[] {
+  if (node === null || typeof node !== "object") return out;
+  const current = node as FakeUiNode;
+  if (typeof current.kind === "string") out.push(current);
+  for (const child of (current.children as unknown[] | undefined) ?? []) walkUi(child, out);
+  return out;
 }
 
 function makeSignal(): FakeSignal {
@@ -79,9 +96,23 @@ function loadGui(options: {
     AddComposerPill: (spec: PillSpec) => { pills.push(spec); },
   };
   const moduleRecord = { exports: {} as unknown };
+  const container = (kind: string) => (props?: unknown, children?: unknown): FakeUiNode => ({
+    kind,
+    props: props as Record<string, unknown> | undefined,
+    children: Array.isArray(children) ? children : children === undefined ? [] : [children],
+  });
+  const ui = {
+    text: (content: unknown, props?: unknown): FakeUiNode => ({ kind: "text", content, props: props as Record<string, unknown> }),
+    icon: (name: unknown, props?: unknown): FakeUiNode => ({ kind: "icon", name, props: props as Record<string, unknown> }),
+    spacer: (props?: unknown): FakeUiNode => ({ kind: "spacer", props: props as Record<string, unknown> }),
+    row: container("row"),
+    col: container("col"),
+    divider: (): FakeUiNode => ({ kind: "divider" }),
+  };
   const sandbox = {
     require: (id: string) => (id === "@opencode/plugin" ? pluginModule : {}),
     task: { delay: (seconds: number) => { runDelays.push(seconds); } },
+    ui,
     module: moduleRecord,
     exports: moduleRecord.exports,
     console,
@@ -201,6 +232,30 @@ describe("Psychoscript GUI pill", () => {
     const nextMajor = loadGui({ hostVersion: "3.0.0" });
     await flush();
     assert.equal(nextMajor.pills.length, 1);
+  });
+
+  test("the 2.6.4 menu keeps text grey and colours only severity icons", async () => {
+    const gui = loadGui({
+      rpc: async () => indicatorState([
+        { key: "rolling", bound: "42300000" },
+        { key: "weekly", bound: "9990000" },
+        { key: "monthly", bound: "4000000" },
+      ]),
+    });
+    await flush();
+    const tree = gui.pills[0]?.renderMenu?.({}, {});
+    assert.ok(tree);
+    const nodes = walkUi(tree);
+    const texts = nodes.filter((n) => n.kind === "text");
+    assert.ok(texts.length > 0);
+    for (const text of texts) {
+      assert.ok(
+        ["text-base", "text-weak"].includes(String(text.props?.["color"])),
+        JSON.stringify(text.props),
+      );
+    }
+    const icons = nodes.filter((n) => n.kind === "icon");
+    assert.ok(icons.some((i) => i.props?.["color"] === "status-danger"));
   });
 
   test("the advisory hint follows the scarce window, the reset and data quality", async () => {

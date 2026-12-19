@@ -17,6 +17,6 @@
     "typecheck": "tsc --noEmit -p ../../tsconfig.json"
   },
   "devDependencies": {
-    "@opencode/plugin": "^2.6.1"
+    "@opencode/plugin": "^2.6.4"
   }
 }
