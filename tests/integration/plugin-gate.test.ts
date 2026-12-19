@@ -80,6 +80,14 @@ async function setupFixture(
   appVersion = "2.6.1",
   preset?: { readonly dbPath?: string; readonly stateDir?: string; readonly failHook?: "context" | "cleanup"; readonly storeKey?: boolean; readonly failRpc?: boolean; readonly noRpc?: boolean; readonly rpcUnresolved?: boolean; readonly rpcNull?: boolean; readonly hostModels?: readonly { readonly providerId: string; readonly modelId: string }[] },
 ): Promise<FixtureState> {
+  // Enforcement tests exercise the experimental semantics, which the
+  // product validator only enables with this flag.
+  if (options !== null && typeof options === "object" && !Array.isArray(options)) {
+    const rec = options as Record<string, unknown>;
+    if (rec["mode"] === "warn" || rec["mode"] === "block") {
+      options = { ...rec, experimentalEnforcement: true };
+    }
+  }
   const dir = mkdtempSync(join(tmpdir(), "modeltally-plugin-"));
   const stateDir = preset?.stateDir ?? join(dir, "state");
   const hooks: CapturedHook[] = [];
@@ -477,7 +485,7 @@ describe("plugin gate wiring (fake ctx)", () => {
     assert.equal(log.mock.callCount(), 7);
     const defaults = await setupFixture(undefined);
     try {
-      assert.equal((await status(defaults)).mode, "warn");
+      assert.equal((await status(defaults)).mode, "observe");
       assert.equal((await status(defaults)).armed, true);
     } finally {
       defaults.cleanup();

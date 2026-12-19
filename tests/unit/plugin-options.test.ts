@@ -4,13 +4,30 @@ import { describe, test } from "node:test";
 import { validateOptions } from "../../packages/opencode-plugin/src/options.js";
 
 describe("validateOptions display keys", () => {
-  test("defaults: digits, 30s poll, host fallback off", () => {
+  test("defaults: observation mode, digits, 30s poll, host fallback off", () => {
     const v = validateOptions({});
     assert.ok(!("error" in v));
     if ("error" in v) return;
+    assert.equal(v.mode, "observe");
+    assert.equal(v.forcedObserve, false);
     assert.equal(v.indicatorStyle, "digits");
     assert.equal(v.indicatorPollSeconds, 30);
     assert.equal(v.indicatorHostFallback, false);
+  });
+
+  test("enforcement needs the experimental flag", () => {
+    const forced = validateOptions({ mode: "warn" });
+    assert.ok(!("error" in forced));
+    if ("error" in forced) return;
+    assert.equal(forced.mode, "observe");
+    assert.equal(forced.forcedObserve, true);
+    const allowed = validateOptions({ mode: "block", experimentalEnforcement: true });
+    assert.ok(!("error" in allowed));
+    if ("error" in allowed) return;
+    assert.equal(allowed.mode, "block");
+    assert.equal(allowed.forcedObserve, false);
+    const bad = validateOptions({ experimentalEnforcement: "yes" });
+    assert.ok("error" in bad);
   });
 
   test("accepts display keys alongside gate keys", () => {

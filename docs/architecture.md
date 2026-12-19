@@ -202,6 +202,16 @@ tier-0 override cannot lower a more specific catalog tier. At context
 1000 the 200k tier is not applicable, so catalog tier 0 and the override
 tie at tier 0 and the override wins.
 
+### Plugin product surface
+
+The ModelTally plugin's declared surface is observation: the composer pill
+(remaining bounds per window, reset date and time, threshold tone, advisory
+hint) and the read-only `modeltally_status` tool. Enforcement (`warn`/
+`block`), observer collection and recommend/outcome learning are
+experimental and off by default; `warn`/`block` require
+`experimentalEnforcement: true` and otherwise resolve to `observe` with
+`forcedObserve` in status. The §4.4 activation stop-point remains open.
+
 ### Entitlement eras: free period vs paid subscription
 
 Comparing limit consumption between a free period (the owner's

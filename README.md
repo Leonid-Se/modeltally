@@ -157,11 +157,16 @@ are accepted (the owner's Desktop **2.6.4** was smoke-checked for the pill
 and RPC, not for every lifecycle path), older or incompatible versions load
 the plugin inert (status tool reports the drift, calls are unaffected).
 
-Modes: `warn` (default; keyed session entry + model-facing note +
-one synthetic transcript notice per distinct warning state),
-`block` (opt-in; aborts the call before dispatch at the block
-threshold), `observe` (no session actions), `off`. Warn, block,
-and observe all journal evaluations. Unknown quota data always fails open.
+Product surface: observation. `observe` is the default (no session
+actions; journal, composer pill and read-only status only). `warn` (keyed
+session entry + model-facing note + one synthetic notice per distinct
+warning state) and `block` (aborts before dispatch at the block threshold)
+are **experimental enforcement**: they are accepted only with
+`experimentalEnforcement: true`; otherwise the plugin runs in `observe`
+and status reports `forcedObserve`. `off` disables gate hooks. Every mode
+journals evaluations, and unknown quota data always fails open. Observer
+collection (`observationEnabled`) and recommend/outcome learning are also
+experimental and off by default.
 
 **Activation stop-point:** start in `observe`. Enable `warn` or
 `block` only after the client checks in [§4.4](docs/research/plugin-enforce.md#44-pre-activation-verification-prerequisites-gate-high-3med)

@@ -35,6 +35,8 @@ export type IndicatorStyle = "digits" | "off";
 
 export interface ResolvedConfig {
   readonly mode: GateMode;
+  /** True when warn/block was requested without the experimental flag. */
+  readonly forcedObserve: boolean;
   readonly warnRemainingPercent: number;
   readonly blockRemainingPercent: number;
   readonly ttlMs: number;
@@ -70,6 +72,7 @@ const KNOWN_OPTIONS = new Set([
   "indicatorHostFallback",
   "privacy",
   "observationEnabled",
+  "experimentalEnforcement",
 ]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -107,10 +110,22 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
   for (const key of Object.keys(raw)) {
     if (!KNOWN_OPTIONS.has(key)) return { error: `unknown option: ${key}` };
   }
-  const modeRaw = raw["mode"] === undefined ? "warn" : raw["mode"];
+  const experimentalRaw = raw["experimentalEnforcement"];
+  if (experimentalRaw !== undefined && typeof experimentalRaw !== "boolean") {
+    return { error: "experimentalEnforcement must be a boolean" };
+  }
+  const experimentalEnforcement = experimentalRaw === true;
+  const modeRaw = raw["mode"] === undefined ? "observe" : raw["mode"];
   if (modeRaw !== "warn" && modeRaw !== "block" && modeRaw !== "observe" && modeRaw !== "off") {
     return { error: "mode must be warn|block|observe|off" };
   }
+  // The product surface is observation: enforcement needs an explicit
+  // experimental opt-in, never just a mode string in a config file.
+  const mode: GateMode =
+    (modeRaw === "warn" || modeRaw === "block") && !experimentalEnforcement
+      ? "observe"
+      : modeRaw;
+  const forcedObserve = mode !== modeRaw;
   const warn = optNumber(raw, "warnRemainingPercent", 20);
   if (typeof warn === "string") return { error: warn };
   if (!(warn > 0 && warn <= 100)) return { error: "warnRemainingPercent must be in (0, 100]" };
@@ -157,7 +172,8 @@ export function validateOptions(rawUnknown: unknown): ResolvedConfig | { readonl
     privacy = validatedPrivacy;
   }
   return {
-    mode: modeRaw,
+    mode,
+    forcedObserve,
     warnRemainingPercent: warn,
     blockRemainingPercent: block,
     ttlMs: ttl * 1000,

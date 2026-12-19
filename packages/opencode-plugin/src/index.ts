@@ -743,6 +743,8 @@ export default Plugin.define({
             successRatePercentScaled: g.successRatePercentScaled.toString(),
           });
           return {
+            // The learning surface is experimental, not a product promise.
+            experimental: true,
             // successRatePercentScaled is bigint in core: stringify
             // for JSON here (the CLI print helper handles its own).
             groups: r.groups.map(serialize),
@@ -763,6 +765,16 @@ export default Plugin.define({
         hostVersion,
         supportedHostVersion: SUPPORTED_HOST_VERSION,
         mode: config?.mode ?? "off",
+        ...(config !== undefined
+          ? {
+              forcedObserve: config.forcedObserve,
+              experimental: {
+                enforcement: config.mode === "warn" || config.mode === "block",
+                observation: config.observationEnabled,
+                recommend: true,
+              },
+            }
+          : {}),
         armed: inertReason === undefined && registrationError === undefined && !disposed &&
           config !== undefined && config.mode !== "off",
         ...(inertReason !== undefined ? { inertReason } : {}),
@@ -821,7 +833,7 @@ export default Plugin.define({
           editor.add({
             name: "modeltally_status",
             description:
-              "Report ModelTally quota gate status: current hypothetical/actual gate decision, journal summary, and recommend groups. Read-only; never modifies the sidecar.",
+              "Report ModelTally quota status (advisory observation): current hypothetical/actual gate decision, journal summary, and experimental recommend groups. Read-only; never modifies the sidecar and never blocks a call.",
             input: {
               type: "object",
               properties: {},

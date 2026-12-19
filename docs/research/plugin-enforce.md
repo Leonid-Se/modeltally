@@ -3,6 +3,19 @@
 > **Статус на 18.12.2026.** Этот документ — снимок или дизайн на свою дату, а не текущее состояние кода. Актуальный статус и очередь: [audit-improvements-log.md](audit-improvements-log.md).
 
 Status: implemented and merged (PR #2/#4 fix rounds, synthetic notice PR #5, quota indicator PR #8/#10); the §4.4 activation stop-point remains open.
+
+## Product surface (owner decision 18.12.2026)
+
+The declared product surface is **observation and an advisory hint in the
+composer**: the quota pill (remaining bounds, reset date/time, threshold
+tone, short hint) and the read-only `modeltally_status` tool.
+
+**Experimental, off by default:** `warn`/`block` enforcement (§4.4),
+observer collection (`observationEnabled`) and recommend/outcome learning.
+`warn`/`block` are accepted only with `experimentalEnforcement: true`;
+without it the plugin runs in `observe` and status reports
+`forcedObserve`. This section describes the experimental design; the
+product promise is the pill and read-only observation.
 Written against HEAD `c65b9c7`. Spike ran 2026-12-15 in a throwaway
 worktree under `Temp/opencode/`; no spike code lands in `main`.
 Fresh-reviewer gate (Terra, §10): **NEEDS FIXES** — all nine
