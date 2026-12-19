@@ -147,11 +147,13 @@ check("visible with explicit unknown before a source answers", () =>
 check("label shows 5h/w/m with monthly", () =>
   assert.equal(shown?.label, "5h ≤43% · w ≤10% · m ≤4% · observe"));
 check("rows are 5h/w/m with reset date and time in the label", () => {
-  assert.deepEqual(report.gui.rows?.map((r) => r.id), ["rolling", "weekly", "monthly"]);
-  for (const row of report.gui.rows ?? []) {
+  const windowRows = (report.gui.rows ?? []).filter((r) => r.id !== "hint");
+  assert.deepEqual(windowRows.map((r) => r.id), ["rolling", "weekly", "monthly"]);
+  for (const row of windowRows) {
     assert.match(String(row.label), /^(5h|w |m ) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
     assert.match(String(row.detail), /^≤\d+%$/);
   }
+  assert.ok((report.gui.rows ?? []).some((r) => r.id === "hint"));
 });
 
 const failing = loadGui({ rpc: async () => { throw new Error("rpc down"); } });

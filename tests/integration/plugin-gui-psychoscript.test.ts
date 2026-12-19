@@ -127,15 +127,20 @@ describe("Psychoscript GUI pill", () => {
     assert.ok(shown);
     // Whole percents never show a fake ".0"; tenths only with real precision.
     assert.equal(shown.label, "5h ≤43% · w ≤10% · m ≤4% · observe");
-    assert.deepEqual(shown.rows?.map((r) => r.id), ["rolling", "weekly", "monthly"]);
+    const windowRows = (shown.rows ?? []).filter((r) => r.id !== "hint");
+    assert.deepEqual(windowRows.map((r) => r.id), ["rolling", "weekly", "monthly"]);
     // Clicking the pill shows each limit's reset date AND time in the
     // wide label column (the detail column truncates it).
-    for (const row of shown.rows ?? []) {
+    for (const row of windowRows) {
       assert.match(String(row.label), /^(5h|w |m ) · \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
       assert.match(String(row.detail), /^≤\d+%$/);
     }
     // Icon colour follows the bound against the thresholds.
-    assert.deepEqual(shown.rows?.map((r) => r.tone), ["success", "warning", "danger"]);
+    assert.deepEqual(windowRows.map((r) => r.tone), ["success", "warning", "danger"]);
+    // Advisory hint: monthly is the tightest window at 4% (<= 5% block).
+    const hint = (shown.rows ?? []).find((r) => r.id === "hint");
+    assert.equal(hint?.detail, "m: switch model or wrap up");
+    assert.equal(hint?.tone, "danger");
   });
 
   test("a warn-mode row below the block threshold never promises a block", async () => {
@@ -148,7 +153,7 @@ describe("Psychoscript GUI pill", () => {
     await flush();
     const view = gui.pills[0]?.show({});
     assert.equal(view?.tone, "warning");
-    assert.equal(view?.rows?.[0]?.tone, "warning");
+    assert.equal(view?.rows?.find((r) => r.id === "weekly")?.tone, "warning");
   });
 
   test("the window half stays inert on an unsupported host", async () => {
@@ -159,6 +164,30 @@ describe("Psychoscript GUI pill", () => {
     const nextMajor = loadGui({ hostVersion: "3.0.0" });
     await flush();
     assert.equal(nextMajor.pills.length, 1);
+  });
+
+  test("the advisory hint follows the scarce window, the reset and data quality", async () => {
+    const healthy = loadGui({ rpc: async () => indicatorState([{ key: "weekly", bound: "80000000" }]) });
+    await flush();
+    assert.equal(healthy.pills[0]?.show({})?.rows?.some((r) => r.id === "hint"), false);
+
+    const soon = indicatorState([{ key: "weekly", bound: "1000000" }]) as {
+      windows: Array<{ resetsAtMs?: number }>;
+    };
+    soon.windows[0]!.resetsAtMs = Date.now() + 5 * 60_000;
+    const waiting = loadGui({ rpc: async () => soon });
+    await flush();
+    assert.equal(waiting.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.detail,
+      "w: reset soon, wait");
+
+    const partial = indicatorState([{ key: "weekly", bound: "40000000" }]) as {
+      partialBlind: boolean;
+    };
+    partial.partialBlind = true;
+    const labelled = loadGui({ rpc: async () => partial });
+    await flush();
+    assert.equal(labelled.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.detail,
+      "partial quota data");
   });
 
   test("a failed RPC shows explicit unknown with a status row, never a wrong value", async () => {
@@ -191,9 +220,10 @@ describe("Psychoscript GUI pill", () => {
     expiredState.windows[0]!.resetsAtMs = Date.now() - 1000;
     const expired = loadGui({ rpc: async () => expiredState });
     await flush();
-    assert.match(String(expired.pills[0]?.show({})?.rows?.[0]?.label), /^5h · /);
-    assert.equal(expired.pills[0]?.show({})?.rows?.[0]?.detail, "expired");
-    assert.equal(expired.pills[0]?.show({})?.rows?.[0]?.tone, "warning");
+    const expiredRow = expired.pills[0]?.show({})?.rows?.find((r) => r.id === "rolling");
+    assert.match(String(expiredRow?.label), /^5h · /);
+    assert.equal(expiredRow?.detail, "expired");
+    assert.equal(expiredRow?.tone, "warning");
 
     const staleState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
       observedAtMs: number;
@@ -203,7 +233,7 @@ describe("Psychoscript GUI pill", () => {
     staleState.hardStaleMs = 1;
     const stale = loadGui({ rpc: async () => staleState });
     await flush();
-    assert.match(String(stale.pills[0]?.show({})?.rows?.[0]?.detail), / · stale$/);
+    assert.match(String(stale.pills[0]?.show({})?.rows?.find((r) => r.id === "rolling")?.detail), / · stale$/);
 
     // A usable window older than the TTL is stale too, not only at hard-stale.
     const agedState = indicatorState([{ key: "rolling", bound: "50000000" }]) as {
@@ -216,7 +246,7 @@ describe("Psychoscript GUI pill", () => {
     agedState.hardStaleMs = 3_600_000;
     const aged = loadGui({ rpc: async () => agedState });
     await flush();
-    assert.match(String(aged.pills[0]?.show({})?.rows?.[0]?.detail), / · stale$/);
+    assert.match(String(aged.pills[0]?.show({})?.rows?.find((r) => r.id === "rolling")?.detail), / · stale$/);
   });
 
   test("a rejected close never surfaces as an unhandled rejection", async () => {

@@ -10,6 +10,8 @@ const SCALE = 1_000_000;
 const TEN_PERCENT = 10_000_000;
 const CLOCK_TICK_SECONDS = 1;
 const HEADLINE_KEYS = ["rolling", "weekly", "monthly"];
+// Below this, waiting for the reset is cheaper than switching away.
+const HINT_RESET_SOON_MS = 15 * 60_000;
 
 function shortLabel(key) {
   if (key === "rolling") return "5h";
@@ -238,6 +240,35 @@ module.exports = plugin.defineWindow((ctx) => {
       if (Number.isFinite(warn) && percent <= warn) return "warning";
       return "success";
     };
+    // Advisory strategy: preserve the scarce window, unless the reset is
+    // so near that waiting is cheaper than switching. Derived only from
+    // this answer; it never picks a model or performs an action.
+    const hintOf = () => {
+      if (state === null || !answered) return undefined;
+      if (hardDead) return { detail: "quota data stale", tone: "warning" };
+      if (state.partialBlind === true) return { detail: "partial quota data", tone: "warning" };
+      const usable = windows.filter(
+        (w) => w && w.remainingBoundScaled !== undefined &&
+          (w.resetsAtMs === undefined || w.resetsAtMs > now),
+      );
+      if (usable.length === 0) return undefined;
+      const tightest = usable.reduce((a, b) =>
+        Number(b.remainingBoundScaled) < Number(a.remainingBoundScaled) ? b : a);
+      const bound = Number(tightest.remainingBoundScaled);
+      const key = shortLabel(tightest.key);
+      const resetInMs = tightest.resetsAtMs !== undefined ? tightest.resetsAtMs - now : undefined;
+      if (resetInMs !== undefined && resetInMs <= HINT_RESET_SOON_MS &&
+          Number.isFinite(warn) && bound <= warn * SCALE) {
+        return { detail: `${key}: reset soon, wait`, tone: "warning" };
+      }
+      if (Number.isFinite(block) && bound <= block * SCALE) {
+        return { detail: `${key}: switch model or wrap up`, tone: "danger" };
+      }
+      if (Number.isFinite(warn) && bound <= warn * SCALE) {
+        return { detail: `${key}: watch quota`, tone: "warning" };
+      }
+      return undefined;
+    };
     const rows = windows.filter(Boolean).map((w) => {
       const expired = w.resetsAtMs !== undefined && w.resetsAtMs <= now;
       // Same TTL rule as the pill's own suffix, for every window state.
@@ -261,6 +292,10 @@ module.exports = plugin.defineWindow((ctx) => {
           (stale ? " · stale" : "");
       return { id: String(w.key), label, icon: "clock", tone: toneOf(w, expired, stale), detail };
     });
+    const hint = hintOf();
+    if (hint !== undefined) {
+      rows.unshift({ id: "hint", label: "Hint", icon: "clock", tone: hint.tone, detail: hint.detail });
+    }
     if (rows.length > 0) return rows;
     return [{
       id: "status",
