@@ -62,17 +62,25 @@ export function buildTariffReport(input: TariffReportInput): TariffReport {
       ? { date: "date" in boundary ? boundary.date : utcDate(boundary.atMs), provenance: PROVENANCE[boundary.method] ?? boundary.method,
           ...("date" in boundary ? { precision: "date" as const } : {}) }
       : undefined;
+  // One validation for both the date-only and the exact path: a
+  // non-finite/unsafe call time must never turn into `true`.
+  const callTimeMs =
+    input.callTimeMs !== undefined &&
+    Number.isSafeInteger(input.callTimeMs) &&
+    input.callTimeMs >= 0
+      ? input.callTimeMs
+      : undefined;
   let newTariffApplies: boolean | undefined;
-  if (input.callTimeMs !== undefined && boundary.status === "resolved") {
+  if (callTimeMs !== undefined && boundary.status === "resolved") {
     const launch = input.boundary.launch;
     const launchMs = launch?.covered && launch.refreshConfirmed ? launch.atMs : 0;
     if ("date" in boundary) {
       const dateStart = Date.parse(`${boundary.date}T00:00:00Z`);
-      if (input.callTimeMs < launchMs || input.callTimeMs < dateStart - 14 * 3_600_000) newTariffApplies = false;
-      else if (input.callTimeMs >= dateStart + 36 * 3_600_000) newTariffApplies = true;
+      if (callTimeMs < launchMs || callTimeMs < dateStart - 14 * 3_600_000) newTariffApplies = false;
+      else if (callTimeMs >= dateStart + 36 * 3_600_000) newTariffApplies = true;
       // The claimed day and possible civil timezone remain unknown.
     } else {
-      newTariffApplies = isNewTariffEffective(input.callTimeMs, launchMs, boundary.atMs);
+      newTariffApplies = isNewTariffEffective(callTimeMs, launchMs, boundary.atMs);
     }
   }
   return {

@@ -39,6 +39,9 @@ describe("tariff report composition", () => {
     assert.equal(buildTariffReport({ ...base, callTimeMs: Date.UTC(2026, 0, 9, 9) }).newTariffApplies, false);
     assert.equal(buildTariffReport({ ...base, callTimeMs: Date.UTC(2026, 0, 11) }).newTariffApplies, undefined);
     assert.equal(buildTariffReport({ ...base, callTimeMs: Date.UTC(2026, 0, 11, 12) }).newTariffApplies, true);
+    // An unsafe/non-finite call time never becomes a `true`.
+    assert.equal(buildTariffReport({ ...base, callTimeMs: Number.POSITIVE_INFINITY }).newTariffApplies, undefined);
+    assert.equal(buildTariffReport({ ...base, callTimeMs: Number.MAX_SAFE_INTEGER + 1 }).newTariffApplies, undefined);
     const unreliable = buildTariffReport({ ...base, boundary: { ...base.boundary, clockReliable: false } });
     assert.deepEqual(unreliable.boundary, { status: "unknown", reason: "clock_or_interval" });
   });

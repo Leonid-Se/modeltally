@@ -1281,6 +1281,27 @@ describe("phase iii dated rules, retraction and separate acceptedAt", () => {
     ]), { status: "unknown", reason: "invalid_rule_graph" });
   });
 
+  test("predicate identity cannot be spoofed, dangling supersedes is invalid, scan is bounded", () => {
+    const resolve = (rules: RuleAssertionInput[], extra?: { predicateInputs?: Record<string, string> }) =>
+      resolveTariffRuleFactorAt({
+        rules, atMs: FETCHED_AT, providerId: "opencode", modelId: "m1", sourceKind: "zen",
+        ...(extra?.predicateInputs !== undefined ? { predicateInputs: extra.predicateInputs } : {}),
+      });
+    const spoof = rule("spoof", 10_000, {
+      valueJson: JSON.stringify({
+        factorScaled: 10_000,
+        when: { op: "eq", field: "providerId", value: "evil" },
+      }),
+    });
+    // The canonical provider wins over a caller-supplied predicate input.
+    assert.equal(resolve([spoof], { predicateInputs: { providerId: "evil" } }).status, "none");
+    assert.deepEqual(resolve([rule("a", 10_000, { supersedes: "missing" })]),
+      { status: "unknown", reason: "invalid_rule_graph" });
+    const many = Array.from({ length: 10_001 }, (_, i) =>
+      rule(`r-${i}`, 10_000, { scopeJson: '{"modelId":"other"}' }));
+    assert.deepEqual(resolve(many), { status: "unknown", reason: "rule_limit" });
+  });
+
   test("rule limit is scoped and agreeing rules retain bounded provenance", () => {
     const irrelevant = Array.from({ length: 2050 }, (_, i) =>
       rule(`other-${i}`, 0, { scopeJson: '{"modelId":"another-model"}' }));

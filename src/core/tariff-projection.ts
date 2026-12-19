@@ -57,10 +57,14 @@ export function selectProjectionAsOf(input: {
   for (const basis of order) {
     const facts = byBasis.get(basis);
     if (facts === undefined) continue;
+    // retractedAtMs is a LOCAL retraction time: it may hide a fact only
+    // in the accepted-clock view, never in the source-recorded one.
     const hiddenIds = new Set(
-      facts
-        .filter((fact) => fact.retractedAtMs !== undefined && fact.retractedAtMs <= input.asOfMs)
-        .map((fact) => fact.id),
+      input.clock === "accepted"
+        ? facts
+            .filter((fact) => fact.retractedAtMs !== undefined && fact.retractedAtMs <= input.asOfMs)
+            .map((fact) => fact.id)
+        : [],
     );
     const selection = selectCorrectionAsOf({
       facts,

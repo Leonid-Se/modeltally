@@ -55,6 +55,8 @@ export type TariffRuleFactor =
   | { readonly status: "unknown"; readonly reason: string };
 
 const MAX_RULES = 2048;
+/** Bound on input rows scanned, not only on rules that end up relevant. */
+const MAX_SCANNED_RULES = 10_000;
 const MAX_RULE_JSON = 64 * 1024;
 const MAX_RULE_ID = 4096;
 const MAX_RATE_OVERRIDES = 256;
@@ -243,6 +245,10 @@ export function resolveTariffRuleFactorAt(input: {
   if (!Number.isSafeInteger(input.atMs) || input.atMs < 0) {
     return { status: "unknown", reason: "invalid_time" };
   }
+  if (input.rules.length > MAX_SCANNED_RULES) {
+    return { status: "unknown", reason: "rule_limit" };
+  }
+  const suppliedIds = new Set(input.rules.map((row) => row.id));
   const relevant = new Map<string, RuleAssertionInput>();
   const matched = new Map<string, number>();
   const explicitFactors = new Map<string, number>();
@@ -276,6 +282,15 @@ export function resolveTariffRuleFactorAt(input: {
     while (node !== undefined && !complete.has(node.id)) {
       if (seen.has(node.id)) return { status: "unknown", reason: "invalid_rule_graph" };
       seen.add(node.id);
+      if (
+        node.supersedes !== undefined &&
+        !relevant.has(node.supersedes) &&
+        !suppliedIds.has(node.supersedes)
+      ) {
+        // A dangling correction reference is an incomplete graph, not
+        // the end of the chain.
+        return { status: "unknown", reason: "invalid_rule_graph" };
+      }
       node = node.supersedes === undefined ? undefined : relevant.get(node.supersedes);
     }
     for (const id of [...seen].reverse()) complete.add(id);
@@ -297,11 +312,13 @@ export function resolveTariffRuleFactorAt(input: {
       return { status: "unknown", reason: "invalid_rule_value" };
     }
     if (value.when !== undefined) {
+      // Caller inputs first: the canonical identity always wins, so a
+      // predicate cannot be made to match another model/provider/source.
       const verdict = evaluateTariffPredicate(value.when, {
+        ...(input.predicateInputs ?? {}),
         providerId: input.providerId,
         modelId: input.modelId,
         sourceKind: input.sourceKind,
-        ...(input.predicateInputs ?? {}),
       });
       if (verdict === "unknown") return { status: "unknown", reason: "predicate_unknown" };
       if (!verdict) continue;
