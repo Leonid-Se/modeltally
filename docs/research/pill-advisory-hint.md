@@ -106,11 +106,12 @@ variants.
 - Window keys are the pill's short labels: `5h`, `w`, `m`.
 - The hint row is `Hint · {body}` in the wide label column; the muted detail
   column truncated it.
-- One colour signal on the collapsed pill: the icon tone carries the **mode**
-  (observe neutral, warn warning, block danger). The label adds a short plain
-  token `obs` / `warn` / `block`; the full word stays in `title`. No second
-  coloured glyph: a green observe circle beside the yellow quota clock read as
-  a contradiction.
+- One colour signal on the collapsed pill: the icon tone carries quota
+  **severity**, and a short plain token carries the **mode** (`obs` / `warn` /
+  `block`; the full word stays in `title`). No second coloured glyph: a green
+  observe circle beside the yellow quota clock read as a contradiction. A
+  mode-coloured icon was tried and rejected by the owner because observe made
+  the icon grey/dead; the token already distinguishes the mode.
 - `off` is the kill switch: the GUI half returns before registering anything,
   so there is no pill at all (the server keeps only the status tool). It is not
   a grey pill and not a synonym for `observe`.

@@ -228,13 +228,25 @@ module.exports = plugin.defineWindow((ctx) => {
     stopped = true;
   });
 
-  // One colour signal on the collapsed pill: the icon carries the MODE.
-  // Per-window severity stays in the menu rows.
-  const toneFor = () => {
-    if (state === null) return undefined;
-    if (state.mode === "block") return "danger";
-    if (state.mode === "warn") return "warning";
-    return undefined; // observe/off: neutral icon
+  // One colour signal on the collapsed pill: the icon carries quota
+  // SEVERITY; the plain token next to it carries the MODE. A grey icon in
+  // observe looked dead, and a second coloured mode badge contradicted it.
+  const toneFor = (windows, tightest) => {
+    if (state === null || state.source === "host-limits" || tightest === undefined) {
+      return undefined;
+    }
+    const bound = Number(tightest.remainingBoundScaled);
+    const thresholds = state.thresholds || {};
+    const warn = Number(thresholds.warnRemainingPercent);
+    const block = Number(thresholds.blockRemainingPercent);
+    if (state.action === "block") return "danger";
+    if (state.action === "warn") return "warning";
+    if (state.action === "observe") {
+      return state.decision === "allow" ? "success" : "warning";
+    }
+    if (Number.isFinite(block) && bound <= block * SCALE) return "danger";
+    if (Number.isFinite(warn) && bound <= warn * SCALE) return "warning";
+    return "success";
   };
 
   // The menu always has content: every known window with its reset date
@@ -423,7 +435,7 @@ module.exports = plugin.defineWindow((ctx) => {
         ? `${state.source === "host-limits" ? "host " : ""}${headline}${suffix}`
         : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`;
     const label = `${modeToken(mode)} · ${quotaLabel}`;
-    const tone = toneFor();
+    const tone = toneFor(live, tightest);
     return {
       label,
       title: `${mode} · ${quotaLabel}`,
