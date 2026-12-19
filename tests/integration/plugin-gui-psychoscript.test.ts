@@ -110,9 +110,9 @@ function loadGui(options: {
     divider: (): FakeUiNode => ({ kind: "divider" }),
   };
   const sandbox = {
-    require: (id: string) => (id === "@opencode/plugin" ? pluginModule : {}),
+    require: (id: string) =>
+      id === "@opencode/plugin" ? pluginModule : id === "@rune/ui" ? ui : {},
     task: { delay: (seconds: number) => { runDelays.push(seconds); } },
-    ui,
     module: moduleRecord,
     exports: moduleRecord.exports,
     console,
@@ -149,7 +149,7 @@ function indicatorState(windows: Array<{ key: string; bound: string }>): Record<
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe("Psychoscript GUI pill", () => {
-  test("visible with explicit unknown before an answer, then shows 5h/w/m with monthly", async () => {
+  test("visible with explicit unknown before an answer, then shows 5h/w in the capsule and all windows in the menu", async () => {
     const { pills } = loadGui({
       rpc: async () => indicatorState([
         { key: "rolling", bound: "42300000" },
@@ -166,7 +166,7 @@ describe("Psychoscript GUI pill", () => {
     const shown = pill.show({});
     assert.ok(shown);
     // Whole percents never show a fake ".0"; tenths only with real precision.
-    assert.equal(shown.label, "obs · 5h ≤43% · w ≤10% · m ≤4%");
+    assert.equal(shown.label, "obs · 5h≤43% · w≤10%");
     const windowRows = (shown.rows ?? []).filter((r) => r.id !== "hint");
     assert.deepEqual(windowRows.map((r) => r.id), ["rolling", "weekly", "monthly"]);
     // Clicking the pill shows each limit's reset date AND time in the

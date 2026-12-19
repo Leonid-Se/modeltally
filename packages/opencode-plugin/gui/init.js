@@ -5,11 +5,18 @@
 // gate decision or action. CommonJS only.
 
 const plugin = require("@opencode/plugin");
+// `ui` is the "@rune/ui" module (default export), not a global and not
+// part of "@opencode/plugin". Absent on hosts without the 2.6.4 SDK.
+let ui;
+try { ui = require("@rune/ui"); } catch { ui = undefined; }
 
 const SCALE = 1_000_000;
 const TEN_PERCENT = 10_000_000;
 const CLOCK_TICK_SECONDS = 1;
 const HEADLINE_KEYS = ["rolling", "weekly", "monthly"];
+// The collapsed capsule is narrow: only the two short windows fit; the
+// monthly window stays in the menu.
+const CAPSULE_KEYS = ["rolling", "weekly"];
 // Below this, waiting for the reset is cheaper than switching away.
 const HINT_RESET_SOON_MS = 15 * 60_000;
 
@@ -418,13 +425,13 @@ module.exports = plugin.defineWindow((ctx) => {
       Number(b.remainingBoundScaled) < Number(a.remainingBoundScaled) ? b : a,
     );
     const order = (k) => {
-      const i = HEADLINE_KEYS.indexOf(k);
-      return i < 0 ? HEADLINE_KEYS.length : i;
+      const i = CAPSULE_KEYS.indexOf(k);
+      return i < 0 ? CAPSULE_KEYS.length : i;
     };
-    const headline = live
-      .filter((w) => HEADLINE_KEYS.indexOf(w.key) >= 0)
+    const capsule = live.filter((w) => CAPSULE_KEYS.indexOf(w.key) >= 0);
+    const headline = (capsule.length > 0 ? capsule : [tightest])
       .sort((a, b) => order(a.key) - order(b.key))
-      .map((w) => `${shortLabel(w.key)} ≤${formatBound(w.remainingBoundScaled)}`)
+      .map((w) => `${shortLabel(w.key)}≤${formatBound(w.remainingBoundScaled)}`)
       .join(" · ");
     const partial = state.partialBlind === true;
     const stale = ageMs !== undefined && Number.isFinite(state.ttlMs) && ageMs >= state.ttlMs;
@@ -433,7 +440,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const quotaLabel =
       headline !== ""
         ? `${state.source === "host-limits" ? "host " : ""}${headline}${suffix}`
-        : `${shortLabel(tightest.key)} ≤${formatBound(tightest.remainingBoundScaled)}${suffix}`;
+        : `${shortLabel(tightest.key)}≤${formatBound(tightest.remainingBoundScaled)}${suffix}`;
     const label = `${modeToken(mode)} · ${quotaLabel}`;
     const tone = toneFor(live, tightest);
     return {
@@ -454,7 +461,7 @@ module.exports = plugin.defineWindow((ctx) => {
         : tone === "success" ? "status-success"
           : "text-weak";
   const renderMenu = () => {
-    if (typeof ui === "undefined") return undefined;
+    if (ui === undefined) return undefined;
     const rows = menuRows();
     // Vertical budget is small: no header, tight gaps, one line per window.
     const children = [];
