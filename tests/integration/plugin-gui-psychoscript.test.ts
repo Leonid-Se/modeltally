@@ -41,6 +41,8 @@ function loadGui(options: {
   readonly pluginOptions?: Record<string, unknown>;
   readonly rpc?: (rpcId: string, method: string) => Promise<unknown>;
   readonly hostVersion?: string;
+  readonly modelPaid?: boolean;
+  readonly composerModel?: { providerID: string; modelID: string };
 }): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[]; dispose: () => void } {
   const source = readFileSync(join(process.cwd(), "packages", "opencode-plugin", "gui", "init.js"), "utf8");
   const pills: PillSpec[] = [];
@@ -56,15 +58,22 @@ function loadGui(options: {
   };
   const ctx = {
     options: options.pluginOptions ?? {},
-    GetService: (name: string) => (name === "App"
-      ? { Version: options.hostVersion ?? "2.6.4" }
-      : {
-          RpcAsync: async (rpcId: string, method: string, payload: unknown) => {
-            calls.push({ rpcId, method, payload });
-            const json = options.rpc !== undefined ? await options.rpc(rpcId, method) : undefined;
-            return json === undefined ? { ok: false } : { ok: true, json };
-          },
-        }),
+    GetService: (name: string) => {
+      if (name === "App") return { Version: options.hostVersion ?? "2.6.4" };
+      if (name === "Composer") return { Model: () => options.composerModel ?? null };
+      if (name === "Models") {
+        return {
+          Get: () => (options.modelPaid === undefined ? undefined : { paid: options.modelPaid }),
+        };
+      }
+      return {
+        RpcAsync: async (rpcId: string, method: string, payload: unknown) => {
+          calls.push({ rpcId, method, payload });
+          const json = options.rpc !== undefined ? await options.rpc(rpcId, method) : undefined;
+          return json === undefined ? { ok: false } : { ok: true, json };
+        },
+      };
+    },
     CreateSignal: makeSignal,
     Disposing: { Connect: (cb: () => void) => { disposing.push(cb); } },
     AddComposerPill: (spec: PillSpec) => { pills.push(spec); },
@@ -139,7 +148,8 @@ describe("Psychoscript GUI pill", () => {
     assert.deepEqual(windowRows.map((r) => r.tone), ["success", "warning", "danger"]);
     // Advisory hint: monthly is the tightest window at 4% (<= 5% block).
     const hint = (shown.rows ?? []).find((r) => r.id === "hint");
-    assert.equal(hint?.detail, "m: switch model or wrap up");
+    // No host model price in this harness: never promise a cheaper switch.
+    assert.equal(hint?.label, "Hint · m: wrap up or wait reset");
     assert.equal(hint?.tone, "danger");
   });
 
@@ -154,6 +164,22 @@ describe("Psychoscript GUI pill", () => {
     const view = gui.pills[0]?.show({});
     assert.equal(view?.tone, "warning");
     assert.equal(view?.rows?.find((r) => r.id === "weekly")?.tone, "warning");
+  });
+
+  test("the hint knows a free model has nothing cheaper to switch to", async () => {
+    const state = indicatorState([{ key: "weekly", bound: "1000000" }]);
+    const hintFor = async (modelPaid?: boolean) => {
+      const gui = loadGui({
+        rpc: async () => state,
+        composerModel: { providerID: "opencode", modelID: "m1" },
+        ...(modelPaid !== undefined ? { modelPaid } : {}),
+      });
+      await flush();
+      return gui.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label;
+    };
+    assert.equal(await hintFor(true), "Hint · w: switch or wrap up");
+    assert.equal(await hintFor(false), "Hint · w: free model, wrap up or wait");
+    assert.equal(await hintFor(undefined), "Hint · w: wrap up or wait reset");
   });
 
   test("the window half stays inert on an unsupported host", async () => {
@@ -177,8 +203,8 @@ describe("Psychoscript GUI pill", () => {
     soon.windows[0]!.resetsAtMs = Date.now() + 5 * 60_000;
     const waiting = loadGui({ rpc: async () => soon });
     await flush();
-    assert.equal(waiting.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.detail,
-      "w: reset soon, wait");
+    assert.equal(waiting.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label,
+      "Hint · w: reset soon, wait");
 
     const partial = indicatorState([{ key: "weekly", bound: "40000000" }]) as {
       partialBlind: boolean;
@@ -186,8 +212,8 @@ describe("Psychoscript GUI pill", () => {
     partial.partialBlind = true;
     const labelled = loadGui({ rpc: async () => partial });
     await flush();
-    assert.equal(labelled.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.detail,
-      "partial quota data");
+    assert.equal(labelled.pills[0]?.show({})?.rows?.find((r) => r.id === "hint")?.label,
+      "Hint · partial quota data");
   });
 
   test("a failed RPC shows explicit unknown with a status row, never a wrong value", async () => {

@@ -128,6 +128,22 @@ module.exports = plugin.defineWindow((ctx) => {
   const pollSeconds = pollRaw >= 10 && pollRaw <= 600 ? pollRaw : 30;
 
   const Server = ctx.GetService("Server");
+  // Whether the model in the composer costs anything (host catalog).
+  // Unknown is kept as undefined: never promise a cheaper switch.
+  const hostModelPaid = () => {
+    try {
+      const composer = ctx.GetService("Composer");
+      const current = composer && typeof composer.Model === "function" ? composer.Model() : null;
+      if (current === null || current === undefined) return undefined;
+      const models = ctx.GetService("Models");
+      const info = models && typeof models.Get === "function"
+        ? models.Get(current.providerID, current.modelID)
+        : undefined;
+      return info && typeof info.paid === "boolean" ? info.paid : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const changed = ctx.CreateSignal();
   const clock = ctx.CreateSignal();
 
@@ -262,7 +278,17 @@ module.exports = plugin.defineWindow((ctx) => {
         return { detail: `${key}: reset soon, wait`, tone: "warning" };
       }
       if (Number.isFinite(block) && bound <= block * SCALE) {
-        return { detail: `${key}: switch model or wrap up`, tone: "danger" };
+        const paid = hostModelPaid();
+        // A free model has nothing cheaper to switch to; an unknown price
+        // is not a reason to promise that switching helps.
+        return {
+          detail: paid === false
+            ? `${key}: free model, wrap up or wait`
+            : paid === true
+              ? `${key}: switch or wrap up`
+              : `${key}: wrap up or wait reset`,
+          tone: "danger",
+        };
       }
       if (Number.isFinite(warn) && bound <= warn * SCALE) {
         return { detail: `${key}: watch quota`, tone: "warning" };
@@ -294,7 +320,9 @@ module.exports = plugin.defineWindow((ctx) => {
     });
     const hint = hintOf();
     if (hint !== undefined) {
-      rows.unshift({ id: "hint", label: "Hint", icon: "clock", tone: hint.tone, detail: hint.detail });
+      // The wide label column carries the text; the muted detail column
+      // truncates it (the owner could not read the advice).
+      rows.unshift({ id: "hint", label: `Hint · ${hint.detail}`, icon: "clock", tone: hint.tone });
     }
     if (rows.length > 0) return rows;
     return [{
