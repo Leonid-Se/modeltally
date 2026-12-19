@@ -106,8 +106,14 @@ variants.
 - Window keys are the pill's short labels: `5h`, `w`, `m`.
 - The hint row is `Hint · {body}` in the wide label column; the muted detail
   column truncated it.
-- The collapsed pill carries a one-character mode marker instead of a word:
-  `◦` observe, `!` warn, `■` block, `×` off; the full word stays in `title`.
+- One colour signal on the collapsed pill: the icon tone carries the **mode**
+  (observe neutral, warn warning, block danger). The label adds a short plain
+  token `obs` / `warn` / `block`; the full word stays in `title`. No second
+  coloured glyph: a green observe circle beside the yellow quota clock read as
+  a contradiction.
+- `off` is the kill switch: the GUI half returns before registering anything,
+  so there is no pill at all (the server keeps only the status tool). It is not
+  a grey pill and not a synonym for `observe`.
 - `paid`/`free` comes from `Composer.Model()` plus `Models.Get()` in the host
   GUI catalog; unknown is kept unknown.
 - Per-window icon tone follows the bound (capped by mode); staleness is a data
