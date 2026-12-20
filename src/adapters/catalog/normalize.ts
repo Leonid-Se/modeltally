@@ -175,6 +175,13 @@ function collectUtcDays(node: unknown): Set<number> | "invalid" {
  * or "invalid" when it cannot be represented exactly (several bounds,
  * malformed date node, unparseable value).
  */
+function mentionsKey(node: unknown, key: string): boolean {
+  if (Array.isArray(node)) return node.some((el) => mentionsKey(el, key));
+  if (!isRecord(node)) return false;
+  if (node[key] !== undefined) return true;
+  return Object.values(node).some((value) => mentionsKey(value, key));
+}
+
 function dateGteOf(node: unknown): string | undefined | "invalid" {
   const gtes: string[] = [];
   let invalid = false;
@@ -236,8 +243,13 @@ function parseDateMultipliers(
     const when = entry["when"];
     if (typeof factor !== "number") {
       if (isRecord(factor)) {
-        // A record factor is a modality/batch adjustment. With a
-        // time/date condition the two cannot be separated.
+        // A batch-scoped rule never applies to local calls.
+        if (isRecord(when) && mentionsKey(when, "batch")) continue;
+        // A record factor is a modality adjustment. A `text` factor
+        // applies to the token kinds we price, so it must not be
+        // silently dropped; other modalities do not price here.
+        if (Object.hasOwn(factor, "text")) return undefined;
+        // With a time/date condition the two cannot be separated.
         if (isRecord(when) && (hasUtcCondition(when) || dateGteOf(when) !== undefined)) {
           return undefined;
         }
@@ -294,34 +306,45 @@ function windowsUnion(a: WindowSet, b: WindowSet): WindowSet {
 /** Exact UTC-hour windows of a `when` tree, or invalid when not exact. */
 function windowsOf(node: unknown): WindowSet {
   if (Array.isArray(node)) {
-    // Arrays are conjunctions: pair sibling {gte} and {lt} bounds, then
-    // intersect everything else. More than one of each is ambiguous.
-    let start: string | undefined;
-    let end: string | undefined;
-    const rest: unknown[] = [];
+    // Arrays are conjunctions. Hour bounds may be split across elements
+    // ({utc_days, utc_hours:{gte}} + {utc_hours:{lt}}), so gather every
+    // gte/lt first: exactly one of each pairs, anything else is ambiguous.
+    const gtes = new Set<string>();
+    const lts = new Set<string>();
+    let hasHours = false;
     for (const el of node) {
-      const hours =
-        isRecord(el) && Object.keys(el).length === 1 && isRecord(el["utc_hours"])
-          ? el["utc_hours"]
-          : undefined;
-      const gte = hours !== undefined ? hhmm(hours["gte"]) : undefined;
-      const lt = hours !== undefined ? hhmm(hours["lt"]) : undefined;
-      if (gte !== undefined && lt === undefined) {
-        if (start !== undefined) return { windows: [], invalid: true };
-        start = gte;
-      } else if (lt !== undefined && gte === undefined) {
-        if (end !== undefined) return { windows: [], invalid: true };
-        end = lt;
-      } else {
-        rest.push(el);
+      if (!isRecord(el) || el["utc_hours"] === undefined) continue;
+      hasHours = true;
+      const hours = el["utc_hours"];
+      if (!isRecord(hours)) return { windows: [], invalid: true };
+      if (Object.keys(hours).some((k) => k !== "gte" && k !== "lt")) {
+        return { windows: [], invalid: true };
+      }
+      if (hours["gte"] !== undefined) {
+        const gte = hhmm(hours["gte"]);
+        if (gte === undefined) return { windows: [], invalid: true };
+        gtes.add(gte);
+      }
+      if (hours["lt"] !== undefined) {
+        const lt = hhmm(hours["lt"]);
+        if (lt === undefined) return { windows: [], invalid: true };
+        lts.add(lt);
       }
     }
     let acc: WindowSet = EMPTY_WINDOWS;
-    if (start !== undefined || end !== undefined) {
-      if (start === undefined || end === undefined) return { windows: [], invalid: true };
-      acc = { windows: [{ start, end }], invalid: false };
+    if (hasHours) {
+      if (gtes.size !== 1 || lts.size !== 1) return { windows: [], invalid: true };
+      acc = { windows: [{ start: [...gtes][0]!, end: [...lts][0]! }], invalid: false };
     }
-    for (const el of rest) acc = windowsIntersect(acc, windowsOf(el));
+    for (const el of node) {
+      if (!isRecord(el) || el["utc_hours"] === undefined) {
+        acc = windowsIntersect(acc, windowsOf(el));
+        continue;
+      }
+      const rest = { ...el };
+      delete rest["utc_hours"];
+      if (Object.keys(rest).length > 0) acc = windowsIntersect(acc, windowsOf(rest));
+    }
     return acc;
   }
   if (!isRecord(node)) return EMPTY_WINDOWS;
@@ -364,8 +387,11 @@ function parseTimeMultipliers(
     const when = entry["when"];
     if (typeof factor !== "number") {
       if (isRecord(factor)) {
-        // A record factor is a modality/batch adjustment. With a
-        // time/date condition the two cannot be separated.
+        // A batch-scoped rule never applies to local calls.
+        if (isRecord(when) && mentionsKey(when, "batch")) continue;
+        // A `text` factor applies to the token kinds we price: unknown.
+        if (Object.hasOwn(factor, "text")) return undefined;
+        // With a time/date condition the two cannot be separated.
         if (isRecord(when) && (hasUtcCondition(when) || dateGteOf(when) !== undefined)) {
           return undefined;
         }

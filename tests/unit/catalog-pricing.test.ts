@@ -1137,6 +1137,20 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
     }]);
     assert.equal(union.timeMultipliers[0]?.utcWindows.length, 2);
     assert.equal(timeFactorScaledAt(union, Date.UTC(2026, 0, 5, 6, 30)), 20_000);
+    // Bounds split across a mixed all element still pair exactly.
+    const mixed = normalize([{
+      factor: 2,
+      when: {
+        all: [
+          { utc_days: { in: ["mon"] }, utc_hours: { gte: "09:00" } },
+          { utc_hours: { lt: "17:00" } },
+        ],
+      },
+    }]);
+    assert.deepEqual(mixed.timeMultipliers[0]?.utcDays, [1]);
+    assert.deepEqual(mixed.timeMultipliers[0]?.utcWindows, [{ start: "09:00", end: "17:00" }]);
+    assert.equal(timeFactorScaledAt(mixed, Date.UTC(2026, 0, 5, 10)), 20_000); // Monday
+    assert.equal(timeFactorScaledAt(mixed, Date.UTC(2026, 0, 6, 10)), 10_000); // Tuesday
     // all of two windows is an intersection we do not guess.
     assert.equal(normalize([{
       factor: 2, when: { all: [hours("01:00", "04:00"), hours("06:00", "10:00")] },
@@ -1239,6 +1253,8 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
       [{ factor: 2, when: { utc_days: { in: ["constructor"] }, utc_hours: hours } }],
       // A day condition of the wrong shape is not "no restriction".
       [{ factor: 2, when: { utc_days: "mon", utc_hours: hours } }],
+      // A text-modality factor applies to the token kinds we price.
+      [{ factor: { text: 0.5 } }],
     ]) {
       assert.equal(normalize(multipliers).rates.length, 0, JSON.stringify(multipliers));
     }
