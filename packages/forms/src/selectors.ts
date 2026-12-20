@@ -3,7 +3,9 @@
 // independently of the browser; failures never echo raw values.
 
 import { isArtifactId, isOpaqueId, type OpaqueId } from "./contract.js";
-import { decodePageCursorValue, validIsoTimestampMs } from "./selector-rules.js";
+import {
+  decodePageCursorValue, validIsoTimestampMs, validTokenValue,
+} from "./selector-rules.js";
 import { isSelectorField, type SelectorField } from "./messages.js";
 import { STATUS_SECTION_NAMES, type StatusSectionName } from "./contract.js";
 import {
@@ -47,15 +49,13 @@ export function firstUnknownKey(
   return undefined;
 }
 
+/**
+ * Bounded token shared with the client route parser
+ * (selector-rules): no edge whitespace, controls, or backslash —
+ * client and server accept exactly the same token values.
+ */
 export function isBoundedToken(value: string): boolean {
-  if (value.length === 0 || value.length > 256) return false;
-  // No leading/trailing whitespace, no control characters.
-  if (value !== value.trim()) return false;
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
+  return validTokenValue(value);
 }
 
 /**

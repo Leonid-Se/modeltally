@@ -202,9 +202,17 @@ export interface PlanReadInputs {
   readonly invalidPriceVersionIds: readonly string[];
   /** Versions whose stored kind text is not subscription|free_period. */
   readonly invalidKindVersionIds: readonly string[];
-  /** Revisions with no selected priced fact (missing contributors),
-   * provider + message time only; used for coverage honesty. */
-  readonly unpricedFacts: readonly { readonly providerId?: string; readonly timestampMs: number }[];
+  /** Candidate-population revisions with no selected priced fact
+   * (missing contributors): latest revision per (device, message)
+   * with the same fork guard as listPricedFacts, so superseded
+   * pre-fork/older copies never double-count as separate spend. */
+  readonly unpricedFacts: readonly {
+    readonly providerId?: string;
+    readonly deviceId?: string;
+    readonly timestampMs: number;
+  }[];
+  /** The unpriced candidate list was cut at the configured bound. */
+  readonly unpricedTruncated: boolean;
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
 }
@@ -249,6 +257,8 @@ export interface OpenFormsReadOptions {
   };
   /** Owner privacy policy layers for the F2 applied level. */
   readonly privacy?: PrivacyPolicyConfig;
+  /** Bound for the F4 unpriced-candidate list (default 100000). */
+  readonly unpricedLimit?: number;
 }
 
 function safeCount(value: unknown): number {
@@ -791,16 +801,39 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         }
         const selectedFacts = current.store.listPricedFacts(tx);
         const pricedRevisionIds = new Set(selectedFacts.map((f) => String(f.revisionId)));
-        const unpricedFacts = queryAll(
+        // Same logical population as listPricedFacts: latest revision
+        // per (device, message) with the fork guard, so older copies
+        // of a priced message and pre-fork duplicates never reappear
+        // as separate unpriced contributions. Fetch limit+1 rows so
+        // truncation is detected instead of silently dropping late
+        // missing contributors.
+        const unpricedLimit =
+          options.unpricedLimit !== undefined &&
+          Number.isSafeInteger(options.unpricedLimit) && options.unpricedLimit > 0
+            ? options.unpricedLimit : 100_000;
+        const candidateRows = queryAll(
           tx,
-          `SELECT revision_id, provider_id, time_created FROM src_message_revision
-           ORDER BY time_created ASC LIMIT 100000`,
-        ).flatMap((r) => {
+          `SELECT r.revision_id, r.provider_id, r.device_id, r.time_created
+           FROM src_message_revision r
+           WHERE NOT EXISTS (
+             SELECT 1 FROM src_session s
+             WHERE s.device_id = r.device_id AND s.id = r.session_id
+               AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created)
+             AND NOT EXISTS (
+             SELECT 1 FROM src_message_revision newer
+             WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
+               AND newer.rowid > r.rowid)
+           ORDER BY r.time_created ASC, r.rowid ASC LIMIT ${unpricedLimit + 1}`,
+        );
+        const unpricedTruncated = candidateRows.length > unpricedLimit;
+        const unpricedFacts = candidateRows.slice(0, unpricedLimit).flatMap((r) => {
           if (pricedRevisionIds.has(String(r["revision_id"]))) return [];
           const timestampMs = safeMs(r["time_created"]);
           if (timestampMs === undefined) return [];
           return [{
             ...(typeof r["provider_id"] === "string" ? { providerId: r["provider_id"] } : {}),
+            ...(typeof r["device_id"] === "string" && r["device_id"] !== ""
+              ? { deviceId: r["device_id"] } : {}),
             timestampMs,
           }];
         });
@@ -823,6 +856,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           invalidKindVersionIds,
           residuals,
           unpricedFacts,
+          unpricedTruncated,
           deviceId: current.store.deviceId(tx) ?? undefined,
         };
       });

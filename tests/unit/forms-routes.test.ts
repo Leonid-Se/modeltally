@@ -153,6 +153,16 @@ describe("hash route parser", () => {
     ]), Date.UTC(2026, 5, 1)).kind, "invalid");
     const goodBounds = "#/spend?from=2026-01-01T00%3A00%3A00Z&to=2026-02-01T00%3A00%3A00Z";
     assert.equal(parseHash(goodBounds).kind, "route");
+    // Future `from` without explicit `to`: server defaults `to` to
+    // read time and rejects; the client mirrors with its clock.
+    assert.equal(parseHash("#/spend?from=2099-01-01T00%3A00%3A00Z&provider=secret").kind, "invalid");
+    assert.equal(parseSpendSelectors(m([
+      ["from", "2099-01-01T00:00:00Z"], ["provider", "secret"],
+    ]), Date.UTC(2026, 5, 1)).kind, "invalid");
+    // Backslash tokens: rejected identically on both sides.
+    assert.equal(parseHash("#/plan?provider=p%5Cx").kind, "invalid");
+    assert.equal(parsePlanSelectors(m([["provider", "p\\x"]]), 1000).kind, "invalid");
+    assert.equal(parseHash("#/models/p%5Cx/model-a").kind, "invalid");
   });
   test("buildHash re-encodes segments and query values", () => {
     assert.equal(buildHash(["models", "prov", "a/b c"]), "#/models/prov/a%2Fb%20c");

@@ -1989,6 +1989,18 @@ function RouteView(props: { readonly route: ParsedRoute }) {
       : undefined);
   const renderEnvelope = (rawEnv: ViewEnvelope<unknown>) => {
     const env = rawEnv as unknown as EnvelopeLike;
+    // Server rejected the selectors: show only the generic state.
+    // Views must not re-render filter fields prefilled from the
+    // unapproved hash values in this state.
+    if (env.error?.code === "invalid_selector") {
+      return (
+        <section aria-label="Invalid filters">
+          <h2>Invalid link or filters</h2>
+          <EnvelopeMessages env={env} />
+          <p>Adjust the filters above or use the navigation.</p>
+        </section>
+      );
+    }
     if (props.route.name === "quota") {
       return <QuotaView env={rawEnv as ViewEnvelope<QuotaData>} />;
     }

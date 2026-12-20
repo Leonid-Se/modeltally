@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, SNAPSHOT_ID, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, snapshot as seedSnapshot, pricedLine, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 import { buildPlan } from "../../packages/forms/src/f4.js";
+import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
+import { PRICE_GENERATION, serializeCostLines } from "../../src/core/pricing.js";
 
 describe("F4 plan, windows and limits", () => {
   test("episodes, gaps, plan windows with pace, denominators, eras", async () => {
@@ -323,6 +325,7 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       invalidPriceVersionIds: [],
       invalidKindVersionIds: [PV1],
       unpricedFacts: [],
+      unpricedTruncated: false,
       residuals: [],
       deviceId: DEVICE,
     }, { kind: "ok", asOfMs: NOW });
@@ -625,6 +628,107 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     );
     assert.equal(derived?.basis, "derived_from_provider_resetsAt");
     assert.equal(derived?.observationId, "obs-usable-001");
+  });
+
+  test("all-history bounds include earlier unpriced revisions (partial, not known)", () => {
+    const env = buildPlan(NOW, unitInputs({
+      facts: [unitFact({ timestampMs: T0 + 2000 })],
+      unpricedFacts: [{ providerId: "opencode-go", deviceId: DEVICE, timestampMs: T0 - DAY }],
+    }), { kind: "ok", asOfMs: NOW });
+    assert.equal(env.data?.windows.data?.[0]?.basis, "all_history_no_plan");
+    assert.equal(env.data?.windows.completeness, "partial");
+    assert.ok(env.data?.windows.data?.[0]?.computedShare !== undefined);
+  });
+
+  test("explicit provider filter scopes union coverage (other provider ignored)", () => {
+    const env = buildPlan(NOW, unitInputs({
+      facts: [
+        unitFact({}),
+        unitFact({
+          revisionId: "rev-zen-2", factId: "fact-zen-00002",
+          deviceId: DEVICE2, providerId: "opencode", modelId: "zen-model",
+          snapshotId: "snap-zen-missing", timestampMs: T0 + 2000,
+        }),
+      ],
+      unpricedFacts: [{ providerId: "opencode", deviceId: DEVICE2, timestampMs: T0 + 3000 }],
+    }), { kind: "ok", asOfMs: NOW, provider: "opencode-go" });
+    assert.deepEqual([...(env.coverage?.devicesIncluded ?? [])], [DEVICE]);
+    assert.equal(env.coverage?.complete, true);
+    assert.equal((env.provenance.devices ?? []).some((d) => d.deviceId === DEVICE2), false);
+  });
+
+  test("facade unpriced population: latest-per-message, fork guard, truncation, device", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.saveSnapshot(tx, seedSnapshot(SNAPSHOT_ID, T0, "hash-facade"));
+        const insertRevision = (
+          revisionId: string, deviceId: string, messageId: string,
+          sessionId: string, atMs: number,
+        ) => {
+          tx.execute(
+            `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+               session_id, source_type, seq, time_created, time_updated, provider_id, model_id,
+               variant, stored_cost_text, raw_data, raw_hash, created_at)
+             VALUES (?, ?, ?, 1, ?, 'assistant', 1, ?, ?, 'opencode-go', 'model-a', NULL,
+               NULL, '{}', ?, ?)`,
+            [revisionId, deviceId, messageId, sessionId, atMs, atMs, `hash-${revisionId}`, atMs],
+          );
+        };
+        tx.execute(
+          `INSERT INTO src_session(device_id, id, fork_session_id, time_created, time_updated)
+           VALUES (?, 'sess-a', NULL, ?, ?)`,
+          [DEVICE, T0, T0],
+        );
+        tx.execute(
+          `INSERT INTO src_session(device_id, id, fork_session_id, time_created, time_updated)
+           VALUES (?, 'sess-fork', 'parent-1', ?, ?)`,
+          [DEVICE, T0 + 5000, T0 + 5000],
+        );
+        // Older revision of a priced message: not a separate contribution.
+        insertRevision("rev-old", DEVICE, "msg-pair", "sess-a", T0);
+        insertRevision("rev-new", DEVICE, "msg-pair", "sess-a", T0 + 1000);
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-new" as never,
+          normVersion: "normgen-test1", algoVersion: PRICE_GENERATION,
+          snapshotId: SNAPSHOT_ID, exactScaledUsd: 1_000_000n * 1_000_000n * 10_000n,
+          linesJson: serializeCostLines({
+            completeness: "full",
+            lines: [pricedLine(1_000_000n, 1_000_000n * 1_000_000n * 10_000n)],
+            unknownLines: [],
+          }),
+          pricingBasis: "at_time", factId: "fact-facade-001",
+          recordedAtMs: T0 + 1100, acceptedAtMs: T0 + 1200,
+        });
+        // Pre-fork duplicate revision: excluded by the fork guard.
+        insertRevision("rev-fork", DEVICE, "msg-fork", "sess-fork", T0 + 2000);
+        // Genuinely unpriced latest revision on the second device.
+        insertRevision("rev-unpriced", DEVICE2, "msg-lonely", "sess-a", T0 + 3000);
+      });
+    } finally {
+      opened.database.close();
+    }
+    const port = openFormsReadPort({ sidecarPath, sourceConfigured: false });
+    try {
+      const inputs = port.planInputs();
+      assert.deepEqual(inputs.unpricedFacts.map((u) => u.timestampMs), [T0 + 3000]);
+      assert.equal(inputs.unpricedFacts[0]?.deviceId, DEVICE2);
+      assert.equal(inputs.unpricedTruncated, false);
+    } finally {
+      port.close();
+    }
+    const limited = openFormsReadPort({
+      sidecarPath, sourceConfigured: false, unpricedLimit: 1,
+    });
+    try {
+      const inputs = limited.planInputs();
+      assert.equal(inputs.unpricedTruncated, true);
+    } finally {
+      limited.close();
+    }
   });
 });
 

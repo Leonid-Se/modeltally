@@ -331,10 +331,16 @@ the dated models/plan/rules/tariff projections; `stored`, `inEffect`,
 `superseded`, `conflict`, `category`, `provider`, `model` for `#/rules`;
 `section` and typed `id` for `#/status` and `#/transfer`). The server
 validates selectors, bounds, identifiers, clocks and combinations
-independently. Malformed encodings, unknown/repeated keys and invalid
-values get a generic invalid-filter state. Never reflect raw hash text into
-the DOM, links, messages or commands; render filters from known controls or
-validated values only.
+independently and remains the authority. Client and server share
+one dependency-free rule module (`selector-rules.ts`) for value
+shapes (timestamps, page cursors, spend bounds incl. the default
+`to` = read time, tokens); the client's clock only approximates
+that default for far-future bounds. Malformed encodings,
+unknown/repeated keys and invalid values get a generic
+invalid-filter state, and a view must not re-render filter fields
+prefilled from values the server rejected. Never reflect raw hash
+text into the DOM, links, messages or commands; render filters
+from known controls or validated values only.
 
 Open links directly and use the same route parser on initial load and
 `hashchange`, including Back/Forward. User navigation or an applied filter

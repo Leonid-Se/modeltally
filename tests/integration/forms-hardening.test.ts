@@ -288,6 +288,14 @@ describe("hardening: client static accessibility surface", () => {
     assert.ok(clientSource.includes('?? "Unavailable."'));
   });
 
+  test("server invalid_selector renders only the generic invalid-filter state", () => {
+    // RouteView short-circuits invalid_selector envelopes before any
+    // route view (and its hash-prefilled filter forms) can render
+    // the unapproved values.
+    assert.ok(clientSource.includes('env.error?.code === "invalid_selector"'));
+    assert.ok(clientSource.includes("Invalid link or filters"));
+  });
+
   test("plan episode links carry provider and skip future episodes; report fallback distinguishes empty", () => {
     assert.ok(clientSource.includes("provider: e.provider"));
     assert.ok(clientSource.includes("e.fromMs <= (props.env.generatedAtMs ?? e.fromMs)"));

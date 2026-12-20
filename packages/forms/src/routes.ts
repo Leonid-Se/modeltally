@@ -145,10 +145,16 @@ function queryValuesValid(routeName: RouteName, query: Readonly<Record<string, s
         return false;
     }
   }
-  // Spend bounds ordering mirrors the server selector exactly.
+  // Spend bounds ordering mirrors the server selector exactly,
+  // including its default `to` = read time: a `from` in the future
+  // (without an explicit `to`) is invalid on both sides. The
+  // client clock only approximates the server read time here; the
+  // server remains authoritative for near-boundary values.
   const fromMs = query["from"] !== undefined ? validIsoTimestampMs(query["from"]) : undefined;
   const toMs = query["to"] !== undefined ? validIsoTimestampMs(query["to"]) : undefined;
   if (!isoBoundsOrdered(fromMs, toMs)) return false;
+  if (routeName === "spend" && query["to"] === undefined && fromMs !== undefined &&
+      fromMs >= Date.now()) return false;
   return true;
 }
 

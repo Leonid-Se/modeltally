@@ -265,6 +265,8 @@ export function buildPlan(
   for (const u of inputs.unpricedFacts) {
     if (u.providerId === selectedProvider && u.timestampMs <= asOfMs) {
       missingShareTimestamps.push(u.timestampMs);
+      if (u.deviceId !== undefined && isOpaqueId(u.deviceId)) deviceSet.add(u.deviceId);
+      else if (u.deviceId === undefined) unattributed = true;
     }
   }
   const devicesIncluded = [...deviceSet].sort();
@@ -280,6 +282,11 @@ export function buildPlan(
   let unionMissing = 0;
   for (const f of inputs.facts) {
     if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) continue;
+    // Union scope follows the requested provider filter: with an
+    // explicit provider, other providers' contributions never claim
+    // or break this view's coverage. Without a filter, the union is
+    // every provider actually present in the sections above.
+    if (sel.provider !== undefined && f.providerId !== sel.provider) continue;
     if (f.deviceId === undefined) unionUnattributed = true;
     else if (isOpaqueId(String(f.deviceId))) unionSet.add(String(f.deviceId));
     if (factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans) === undefined) {
@@ -287,10 +294,14 @@ export function buildPlan(
     }
   }
   for (const u of inputs.unpricedFacts) {
-    if (u.timestampMs <= asOfMs) unionMissing++;
+    if (u.timestampMs > asOfMs) continue;
+    if (sel.provider !== undefined && u.providerId !== sel.provider) continue;
+    unionMissing++;
+    if (u.deviceId !== undefined && isOpaqueId(u.deviceId)) unionSet.add(u.deviceId);
+    else if (u.deviceId === undefined) unionUnattributed = true;
   }
   const unionDevices = [...unionSet].sort();
-  const unionComplete = !unionUnattributed && unionMissing === 0;
+  const unionComplete = !unionUnattributed && unionMissing === 0 && !inputs.unpricedTruncated;
   const unionDeviceEntries = [
     ...unionDevices.map((id) => ({
       deviceId: id,
@@ -391,8 +402,16 @@ export function buildPlan(
     // only. No spec, reset, countdown or pace is shown.
     const providerFacts = inputs.facts.filter((f) =>
       f.providerId === selectedProvider && safeMs(f.timestampMs) && f.timestampMs <= asOfMs);
-    const fromMs = providerFacts.length > 0
-      ? Math.max(0, Math.min(...providerFacts.map((f) => f.timestampMs))) : 0;
+    // History bounds cover the whole selected population, including
+    // unpriced revisions (an earlier unpriced row must not fall
+    // outside the window the completeness check then ignores).
+    const unpricedInScope = inputs.unpricedFacts.filter((u) =>
+      u.providerId === selectedProvider && u.timestampMs <= asOfMs);
+    const boundCandidates = [
+      ...providerFacts.map((f) => f.timestampMs),
+      ...unpricedInScope.map((u) => u.timestampMs),
+    ];
+    const fromMs = boundCandidates.length > 0 ? Math.max(0, Math.min(...boundCandidates)) : 0;
     const shares = computedModelShares({
       facts: providerFacts, snapshots: inputs.snapshots,
       tierKey: tierInfo.tier, plans: inputs.plans,
@@ -405,7 +424,8 @@ export function buildPlan(
     }];
     // A partial computed share over an incomplete fact set is
     // disclosed, never presented as a complete known total.
-    const missingInHistory = missingShareTimestamps.some((t) => t >= fromMs);
+    const missingInHistory = inputs.unpricedTruncated ||
+      missingShareTimestamps.some((t) => t >= fromMs);
     windowsSection = missingInHistory
       ? partialSection(views, [makeUnknown("share", "insufficient_evidence")], sectionOpts())
       : knownSection(views, sectionOpts());
