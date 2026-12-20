@@ -61,11 +61,46 @@ function modeToken(mode) {
   return "obs";
 }
 
+const WINDOW_STATES = ["usable", "fresh_no_reset", "blind", "absent"];
+const isTime = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+// Strict mirror of the wire contract: a malformed answer must be treated as
+// unknown, never reach rendering with missing fields (that used to throw and
+// make the pill disappear).
 function isState(value) {
-  return (
-    value !== null && typeof value === "object" && !Array.isArray(value) &&
-    value.v === 1 && Array.isArray(value.windows)
-  );
+  if (value === null || typeof value !== "object" || Array.isArray(value) || value.v !== 1) return false;
+  if (value.source !== "gate" && value.source !== "host-limits") return false;
+  if (!["warn", "block", "observe", "off"].includes(value.mode)) return false;
+  if (!["allow", "warn", "block"].includes(value.decision)) return false;
+  if (!["allow", "warn", "block", "observe"].includes(value.action)) return false;
+  if (typeof value.reason !== "string") return false;
+  if (typeof value.partialBlind !== "boolean") return false;
+  const thresholds = value.thresholds;
+  if (
+    thresholds === null || typeof thresholds !== "object" ||
+    typeof thresholds.warnRemainingPercent !== "number" ||
+    typeof thresholds.blockRemainingPercent !== "number"
+  ) return false;
+  if (!isTime(value.publishedAtMs)) return false;
+  if (typeof value.ttlMs !== "number" || value.ttlMs <= 0) return false;
+  if (typeof value.hardStaleMs !== "number" || value.hardStaleMs < value.ttlMs) return false;
+  if (value.observedAtMs !== undefined && !isTime(value.observedAtMs)) return false;
+  if (!Array.isArray(value.windows) || value.windows.length > 64) return false;
+  const keys = new Set();
+  for (const w of value.windows) {
+    if (w === null || typeof w !== "object" || Array.isArray(w)) return false;
+    if (typeof w.key !== "string" || w.key.length === 0 || w.key.length > 64 || keys.has(w.key)) return false;
+    keys.add(w.key);
+    if (!WINDOW_STATES.includes(w.state)) return false;
+    if (w.resetsAtMs !== undefined && !isTime(w.resetsAtMs)) return false;
+    if (w.state === "usable" && w.resetsAtMs === undefined) return false;
+    if (w.state === "fresh_no_reset" && w.resetsAtMs !== undefined) return false;
+    if (w.state === "usable" || w.state === "fresh_no_reset") {
+      if (typeof w.remainingBoundScaled !== "string" ||
+          !/^(?:0|[1-9]\d{0,8})$/.test(w.remainingBoundScaled)) return false;
+    } else if (w.remainingBoundScaled !== undefined) return false;
+  }
+  return true;
 }
 
 // Same host contract as the server half: 2.6.1 or newer within major 2
@@ -96,11 +131,26 @@ module.exports = plugin.defineWindow((ctx) => {
       const launchId = id();
       const runId = id();
       let disposed = false;
+      let launchSucceeded = false;
+      let closePending = false;
       let queue = Promise.resolve();
       const send = (method, payload) => {
         queue = queue.then(async () => {
           try { await server.RpcAsync("modeltally-observer", method, payload); } catch { /* fail open */ }
         });
+      };
+      // Close is only meaningful after a committed launch: sending it while
+      // launch is in flight would be rejected as uncovered and then lost.
+      const sendClose = () => {
+        try {
+          Promise.resolve(server.RpcAsync("modeltally-observer", "close", {
+            input: { launchId, atMs: Date.now() },
+          })).catch(() => {});
+        } catch { /* observer is independent of the indicator */ }
+      };
+      const onLaunchSuccess = () => {
+        launchSucceeded = true;
+        if (closePending) sendClose();
       };
       // A launch can lose the lease to a previous plugin instance for
       // up to its TTL: retry a few times instead of losing the launch.
@@ -112,7 +162,8 @@ module.exports = plugin.defineWindow((ctx) => {
               input: { runId, launchId, anchor: "window", atMs: Date.now() },
             });
             const ok = res && res.json ? res.json.ok !== false : true;
-            if (!ok && attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
+            if (ok) onLaunchSuccess();
+            else if (attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
           } catch {
             if (attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
           }
@@ -131,15 +182,11 @@ module.exports = plugin.defineWindow((ctx) => {
       ctx.Disposing.Connect(() => {
         if (disposed) return;
         disposed = true;
+        closePending = true;
         // Close must not wait behind a queued heartbeat: the window can
-        // be gone before the queue drains. Best-effort, fail open.
-        try {
-          // Both a synchronous throw and a rejected promise are
-          // swallowed: the window is going away, nothing may surface.
-          Promise.resolve(server.RpcAsync("modeltally-observer", "close", {
-            input: { launchId, atMs: Date.now() },
-          })).catch(() => {});
-        } catch { /* observer is independent of the indicator */ }
+        // be gone before the queue drains. If launch is still in flight,
+        // onLaunchSuccess sends it as soon as the launch is committed.
+        if (launchSucceeded) sendClose();
       });
     } catch { /* observer is independent of the indicator */ }
   }
@@ -272,14 +319,16 @@ module.exports = plugin.defineWindow((ctx) => {
     const block = Number(thresholds.blockRemainingPercent);
     const warn = Number(thresholds.warnRemainingPercent);
     const toneOf = (w, expired) => {
+      // Host limits are explicitly unjudged: no severity claim.
+      if (state !== null && state.source === "host-limits") return undefined;
       // Staleness is a data-quality notice (hint row), not a reason to
       // repaint every window the same colour.
       if (expired || w.remainingBoundScaled === undefined) return "warning";
       const percent = Number(w.remainingBoundScaled) / SCALE;
-      // The row's colour must not promise a stronger action than the
-      // mode will take: in warn mode nothing blocks, so no danger.
-      const dangerCap = state !== null && state.action === "warn" ? "warning" : "danger";
-      if (Number.isFinite(block) && percent <= block) return dangerCap;
+      // Colour is SEVERITY (how little is left); the mode token says what
+      // the plugin will do about it. A red 1% row in observe is not a
+      // promise to block.
+      if (Number.isFinite(block) && percent <= block) return "danger";
       if (Number.isFinite(warn) && percent <= warn) return "warning";
       return "success";
     };
@@ -403,6 +452,8 @@ module.exports = plugin.defineWindow((ctx) => {
         !hasRpc && !hasRequest ? "quota no-rpc" : lastStatus === "" ? "quota ?" : `quota ${lastStatus}`;
       return { label, icon: "clock", rows: menuRows() };
     }
+    // A server-reported off mode has no pill either.
+    if (state.mode === "off") return undefined;
     const now = Date.now();
     const observed = state.observedAtMs;
     const ageMs = observed === undefined ? undefined : now - observed;

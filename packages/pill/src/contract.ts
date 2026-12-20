@@ -93,7 +93,7 @@ export function isQuotaIndicatorState(value: unknown): value is QuotaIndicatorSt
   if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs <= 0) return false;
   if (typeof hardStaleMs !== "number" || !Number.isFinite(hardStaleMs) || hardStaleMs < ttlMs) return false;
   if (!validTime(publishedAtMs)) return false;
-  if (!Array.isArray(windows)) return false;
+  if (!Array.isArray(windows) || windows.length > 64) return false;
   // Closed shapes: unknown fields are malformed for v1, never guessed at.
   const allowedStateKeys = new Set([
     "v", "source", "mode", "inert", "decision", "action", "reason", "partialBlind",
@@ -101,8 +101,10 @@ export function isQuotaIndicatorState(value: unknown): value is QuotaIndicatorSt
     "hardStaleMs", "publishedAtMs",
   ]);
   if (!Object.keys(value).every((k) => allowedStateKeys.has(k))) return false;
+  const keys = new Set<string>();
   return windows.every((w: unknown) => {
-    if (!isRecord(w) || !isNonEmptyString(w.key)) return false;
+    if (!isRecord(w) || !isNonEmptyString(w.key) || w.key.length > 64 || keys.has(w.key)) return false;
+    keys.add(w.key);
     const allowedWindowKeys = new Set(["key", "state", "remainingBoundScaled", "resetsAtMs"]);
     if (!Object.keys(w).every((k) => allowedWindowKeys.has(k))) return false;
     if (!WINDOW_STATES.includes(w.state as IndicatorWindowState)) return false;

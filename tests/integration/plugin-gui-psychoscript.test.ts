@@ -60,10 +60,18 @@ function loadGui(options: {
   readonly hostVersion?: string;
   readonly modelPaid?: boolean;
   readonly composerModel?: { providerID: string; modelID: string };
-}): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[]; dispose: () => void } {
+  readonly requestAsync?: boolean;
+}): {
+  pills: PillSpec[];
+  calls: HostCall[];
+  requests: Array<{ method: string; path: string; body: unknown }>;
+  runDelays: number[];
+  dispose: () => void;
+} {
   const source = readFileSync(join(process.cwd(), "packages", "pill", "gui", "init.js"), "utf8");
   const pills: PillSpec[] = [];
   const calls: HostCall[] = [];
+  const requests: Array<{ method: string; path: string; body: unknown }> = [];
   const runDelays: number[] = [];
   const disposing: Array<() => void> = [];
   let setup: ((ctx: unknown) => void) | undefined;
@@ -84,6 +92,17 @@ function loadGui(options: {
         };
       }
       return {
+        ...(options.requestAsync === true
+          ? {
+              RequestAsync: async (method: string, path: string, body: unknown) => {
+                requests.push({ method, path, body });
+                const json = options.rpc !== undefined
+                  ? await options.rpc("modeltally-indicator", "getIndicator")
+                  : undefined;
+                return json === undefined ? { ok: false } : { ok: true, json };
+              },
+            }
+          : {}),
         RpcAsync: async (rpcId: string, method: string, payload: unknown) => {
           calls.push({ rpcId, method, payload });
           const json = options.rpc !== undefined ? await options.rpc(rpcId, method) : undefined;
@@ -120,7 +139,7 @@ function loadGui(options: {
   vm.runInNewContext(source, sandbox, { filename: "gui/init.js" });
   assert.ok(setup, "gui/init.js did not export a window half");
   setup(ctx);
-  return { pills, calls, runDelays, dispose: () => { for (const cb of disposing) cb(); } };
+  return { pills, calls, requests, runDelays, dispose: () => { for (const cb of disposing) cb(); } };
 }
 
 function indicatorState(windows: Array<{ key: string; bound: string }>): Record<string, unknown> {
@@ -185,7 +204,7 @@ describe("Psychoscript GUI pill", () => {
     assert.equal(hint?.tone, "warning");
   });
 
-  test("a warn-mode row below the block threshold never promises a block", async () => {
+  test("severity colour is not weakened by warn mode", async () => {
     const state = indicatorState([{ key: "weekly", bound: "4000000" }]) as {
       action: string; decision: string; mode: string;
     };
@@ -196,7 +215,8 @@ describe("Psychoscript GUI pill", () => {
     await flush();
     const view = gui.pills[0]?.show({});
     assert.equal(view?.tone, "warning");
-    assert.equal(view?.rows?.find((r) => r.id === "weekly")?.tone, "warning");
+    // 4% is at the block threshold: red is severity, the token is the mode.
+    assert.equal(view?.rows?.find((r) => r.id === "weekly")?.tone, "danger");
     // The mode word lives in the accessible title, not as a second
     // coloured glyph next to the icon.
     assert.match(String(view?.title), /^warn · /);
@@ -321,8 +341,8 @@ describe("Psychoscript GUI pill", () => {
       observedAtMs: number;
       hardStaleMs: number;
     };
-    staleState.observedAtMs = Date.now() - 10_000_000;
-    staleState.hardStaleMs = 1;
+    // Past hardStaleMs but with the real ttl/hard ordering.
+    staleState.observedAtMs = Date.now() - 4_000_000;
     const stale = loadGui({ rpc: async () => staleState });
     await flush();
     const staleView = stale.pills[0]?.show({});
@@ -353,6 +373,56 @@ describe("Psychoscript GUI pill", () => {
     await flush();
     gui.dispose();
     await flush();
+  });
+
+  test("a malformed indicator answer never throws or replaces the unknown view", async () => {
+    const gui = loadGui({
+      rpc: async () => ({ v: 1, windows: [{ resetsAtMs: Date.now() }] }),
+    });
+    await flush();
+    assert.match(String(gui.pills[0]?.show({})?.label), /^quota /);
+    assert.doesNotThrow(() => gui.pills[0]?.renderMenu?.({}, {}));
+  });
+
+  test("a server off answer hides the pill", async () => {
+    const off = indicatorState([]) as { mode: string };
+    off.mode = "off";
+    const gui = loadGui({ rpc: async () => off });
+    await flush();
+    assert.equal(gui.pills[0]?.show({}), undefined);
+  });
+
+  test("the documented RequestAsync path posts the input wrapper", async () => {
+    const gui = loadGui({
+      requestAsync: true,
+      rpc: async () => indicatorState([{ key: "rolling", bound: "50000000" }]),
+    });
+    await flush();
+    assert.ok(gui.requests.length >= 1);
+    // The body object comes from the vm realm, so compare it structurally.
+    assert.equal(gui.requests[0]?.method, "POST");
+    assert.equal(gui.requests[0]?.path, "/api/rpc/modeltally-indicator/getIndicator");
+    assert.deepEqual(JSON.parse(JSON.stringify(gui.requests[0]?.body)), { input: {} });
+    assert.equal(gui.calls.some((c) => c.rpcId === "modeltally-indicator"), false);
+  });
+
+  test("close is sent after an in-flight launch commits on dispose", async () => {
+    let releaseLaunch!: (value: unknown) => void;
+    const launchPending = new Promise((resolve) => { releaseLaunch = resolve; });
+    const gui = loadGui({
+      pluginOptions: { observationEnabled: true },
+      rpc: async (rpcId, method) => {
+        if (rpcId === "modeltally-observer" && method === "launch") return launchPending;
+        return { ok: true };
+      },
+    });
+    await flush();
+    gui.dispose();
+    // A close before the launch committed would be rejected as uncovered.
+    assert.equal(gui.calls.some((c) => c.method === "close"), false);
+    releaseLaunch({ ok: true });
+    await flush();
+    assert.equal(gui.calls.some((c) => c.method === "close"), true);
   });
 
   test("observer close is sent directly on dispose, not queued", async () => {

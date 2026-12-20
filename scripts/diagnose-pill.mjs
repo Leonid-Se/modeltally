@@ -121,7 +121,7 @@ if (!report.manifest.exists) {
   report.manifest.id = /^id = "([^"]+)"/m.exec(manifest)?.[1];
   report.manifest.contract = /^contract = "([^"]+)"/m.exec(manifest)?.[1];
   report.manifest.capabilities = /^capabilities = \[(.*)\]/m.exec(manifest)?.[1];
-  check("manifest id", () => assert.equal(report.manifest.id, "modeltally"));
+  check("manifest id", () => assert.equal(report.manifest.id, "modeltally-pill"));
   check("manifest declares server-write", () =>
     assert.match(String(report.manifest.capabilities), /server-write/));
 }
