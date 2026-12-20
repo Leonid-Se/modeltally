@@ -117,8 +117,9 @@ variants.
   a grey pill and not a synonym for `observe`.
 - `paid`/`free` comes from `Composer.Model()` plus `Models.Get()` in the host
   GUI catalog; unknown is kept unknown.
-- Per-window icon tone follows the bound (capped by mode); staleness is a data
-  notice, not a repaint of every row.
+- Per-window icon tone follows the bound (severity: success/warning/danger);
+  the mode is the plain token, so a red row in observe is not a promise to
+  block. Staleness is a data notice, not a repaint of every row.
 - Source: `packages/opencode-plugin/gui/init.js` (`hintOf`, `menuRows`,
   `viewNow`); tests `tests/integration/plugin-gui-psychoscript.test.ts`.
 
