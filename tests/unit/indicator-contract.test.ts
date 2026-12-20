@@ -28,4 +28,17 @@ describe("quota indicator contract (packages/pill)", () => {
       ...state, windows: [{ key: "x", state: "blind", remainingBoundScaled: "1" }],
     }), false); // blind windows carry no bound
   });
+
+  test("window list is bounded, unique and key-bounded", () => {
+    const base = indicatorFromLimits(undefined, { nowMs: 1000 });
+    const w = { key: "k", state: "usable" as const, remainingBoundScaled: "1", resetsAtMs: 2000 };
+    assert.equal(isQuotaIndicatorState({ ...base, windows: [w] }), true);
+    assert.equal(isQuotaIndicatorState({
+      ...base, windows: Array.from({ length: 65 }, (_, i) => ({ ...w, key: `k${i}` })),
+    }), false);
+    assert.equal(isQuotaIndicatorState({ ...base, windows: [w, w] }), false);
+    assert.equal(isQuotaIndicatorState({
+      ...base, windows: [{ ...w, key: "k".repeat(65) }],
+    }), false);
+  });
 });

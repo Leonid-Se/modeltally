@@ -62,33 +62,47 @@ function modeToken(mode) {
 }
 
 const WINDOW_STATES = ["usable", "fresh_no_reset", "blind", "absent"];
-const isTime = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const MAX_TIME = 8_640_000_000_000_000;
+const isTime = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_TIME;
+const validThresholds = (t) =>
+  t !== null && typeof t === "object" && !Array.isArray(t) &&
+  typeof t.warnRemainingPercent === "number" && typeof t.blockRemainingPercent === "number" &&
+  t.blockRemainingPercent >= 0 && t.blockRemainingPercent < t.warnRemainingPercent &&
+  t.warnRemainingPercent <= 100 &&
+  Object.keys(t).every((k) => k === "warnRemainingPercent" || k === "blockRemainingPercent");
 
 // Strict mirror of the wire contract: a malformed answer must be treated as
 // unknown, never reach rendering with missing fields (that used to throw and
-// make the pill disappear).
+// make the pill disappear). Closed shapes, same as the contract.
 function isState(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value) || value.v !== 1) return false;
+  const allowedStateKeys = new Set([
+    "v", "source", "mode", "inert", "decision", "action", "reason", "partialBlind",
+    "windows", "tightestWindow", "thresholds", "observedAtMs", "staleAgeMs", "ttlMs",
+    "hardStaleMs", "publishedAtMs",
+  ]);
+  if (!Object.keys(value).every((k) => allowedStateKeys.has(k))) return false;
   if (value.source !== "gate" && value.source !== "host-limits") return false;
   if (!["warn", "block", "observe", "off"].includes(value.mode)) return false;
+  if (value.inert !== undefined && !(typeof value.inert === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value.inert))) return false;
   if (!["allow", "warn", "block"].includes(value.decision)) return false;
   if (!["allow", "warn", "block", "observe"].includes(value.action)) return false;
-  if (typeof value.reason !== "string") return false;
+  if (typeof value.reason !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(value.reason)) return false;
   if (typeof value.partialBlind !== "boolean") return false;
-  const thresholds = value.thresholds;
-  if (
-    thresholds === null || typeof thresholds !== "object" ||
-    typeof thresholds.warnRemainingPercent !== "number" ||
-    typeof thresholds.blockRemainingPercent !== "number"
-  ) return false;
-  if (!isTime(value.publishedAtMs)) return false;
-  if (typeof value.ttlMs !== "number" || value.ttlMs <= 0) return false;
-  if (typeof value.hardStaleMs !== "number" || value.hardStaleMs < value.ttlMs) return false;
+  if (value.tightestWindow !== undefined &&
+      (typeof value.tightestWindow !== "string" || value.tightestWindow.trim() === "")) return false;
+  if (!validThresholds(value.thresholds)) return false;
   if (value.observedAtMs !== undefined && !isTime(value.observedAtMs)) return false;
+  if (value.staleAgeMs !== undefined && !isTime(value.staleAgeMs)) return false;
+  if (!isTime(value.publishedAtMs)) return false;
+  if (typeof value.ttlMs !== "number" || !Number.isFinite(value.ttlMs) || value.ttlMs <= 0) return false;
+  if (typeof value.hardStaleMs !== "number" || !Number.isFinite(value.hardStaleMs) || value.hardStaleMs < value.ttlMs) return false;
   if (!Array.isArray(value.windows) || value.windows.length > 64) return false;
   const keys = new Set();
+  const allowedWindowKeys = new Set(["key", "state", "remainingBoundScaled", "resetsAtMs"]);
   for (const w of value.windows) {
     if (w === null || typeof w !== "object" || Array.isArray(w)) return false;
+    if (!Object.keys(w).every((k) => allowedWindowKeys.has(k))) return false;
     if (typeof w.key !== "string" || w.key.length === 0 || w.key.length > 64 || keys.has(w.key)) return false;
     keys.add(w.key);
     if (!WINDOW_STATES.includes(w.state)) return false;
@@ -97,7 +111,8 @@ function isState(value) {
     if (w.state === "fresh_no_reset" && w.resetsAtMs !== undefined) return false;
     if (w.state === "usable" || w.state === "fresh_no_reset") {
       if (typeof w.remainingBoundScaled !== "string" ||
-          !/^(?:0|[1-9]\d{0,8})$/.test(w.remainingBoundScaled)) return false;
+          !/^(?:0|[1-9]\d{0,8})$/.test(w.remainingBoundScaled) ||
+          Number(w.remainingBoundScaled) > 100_000_000) return false;
     } else if (w.remainingBoundScaled !== undefined) return false;
   }
   return true;
@@ -161,7 +176,9 @@ module.exports = plugin.defineWindow((ctx) => {
             const res = await server.RpcAsync("modeltally-observer", "launch", {
               input: { runId, launchId, anchor: "window", atMs: Date.now() },
             });
-            const ok = res && res.json ? res.json.ok !== false : true;
+            // Require an explicit success: an ambiguous/empty answer is
+            // not proof that the launch was committed.
+            const ok = res && res.json ? res.json.ok !== false : false;
             if (ok) onLaunchSuccess();
             else if (attempt < 6) task.delay(30, () => launchWithRetry(attempt + 1));
           } catch {
@@ -184,9 +201,11 @@ module.exports = plugin.defineWindow((ctx) => {
         disposed = true;
         closePending = true;
         // Close must not wait behind a queued heartbeat: the window can
-        // be gone before the queue drains. If launch is still in flight,
-        // onLaunchSuccess sends it as soon as the launch is committed.
-        if (launchSucceeded) sendClose();
+        // be gone before the queue drains. Send it now even without a
+        // confirmed launch (covers a committed launch whose response was
+        // lost; an uncovered close is rejected harmlessly), and again
+        // from onLaunchSuccess if the launch commits later.
+        sendClose();
       });
     } catch { /* observer is independent of the indicator */ }
   }

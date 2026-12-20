@@ -9,6 +9,8 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { describe, test } from "node:test";
 
+import { isQuotaIndicatorState } from "../../packages/pill/src/contract.js";
+
 interface PillView {
   readonly label?: string;
   readonly title?: string;
@@ -375,6 +377,27 @@ describe("Psychoscript GUI pill", () => {
     await flush();
   });
 
+  test("the GUI accepts exactly the contract-valid answers", async () => {
+    const good = indicatorState([{ key: "rolling", bound: "50000000" }]);
+    const window = (good.windows as Array<Record<string, unknown>>)[0]!;
+    const variants: Array<[string, unknown]> = [
+      ["valid", good],
+      ["extra key", { ...good, extra: 1 }],
+      ["bad threshold", { ...good, thresholds: { warnRemainingPercent: 5, blockRemainingPercent: 20 } }],
+      ["huge bound", { ...good, windows: [{ ...window, remainingBoundScaled: "999999999" }] }],
+      ["huge time", { ...good, publishedAtMs: Number.MAX_SAFE_INTEGER }],
+      ["duplicate window", { ...good, windows: [window, window] }],
+      ["unknown window key", { ...good, windows: [{ ...window, extra: 1 }] }],
+    ];
+    for (const [name, payload] of variants) {
+      const contractOk = isQuotaIndicatorState(payload);
+      const gui = loadGui({ rpc: async () => payload });
+      await flush();
+      const guiOk = (gui.pills[0]?.show({})?.rows ?? []).some((r) => r.id === "rolling");
+      assert.equal(guiOk, contractOk, name);
+    }
+  });
+
   test("a malformed indicator answer never throws or replaces the unknown view", async () => {
     const gui = loadGui({
       rpc: async () => ({ v: 1, windows: [{ resetsAtMs: Date.now() }] }),
@@ -418,11 +441,12 @@ describe("Psychoscript GUI pill", () => {
     });
     await flush();
     gui.dispose();
-    // A close before the launch committed would be rejected as uncovered.
-    assert.equal(gui.calls.some((c) => c.method === "close"), false);
+    const early = gui.calls.filter((c) => c.method === "close").length;
+    // The early close may be rejected as uncovered; the one after the
+    // committed launch must still be sent.
     releaseLaunch({ ok: true });
     await flush();
-    assert.equal(gui.calls.some((c) => c.method === "close"), true);
+    assert.ok(gui.calls.filter((c) => c.method === "close").length > early);
   });
 
   test("observer close is sent directly on dispose, not queued", async () => {
