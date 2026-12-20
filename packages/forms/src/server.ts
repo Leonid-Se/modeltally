@@ -1,0 +1,355 @@
+// Loopback-only, GET-only HTTP shell (design §2.2/§4.5): node:http,
+// no framework, no CORS, Host/Origin validated against the actual
+// bound port, framing denied, no-store on everything. The browser
+// receives only DTO JSON plus the built static client from the same
+// exact origin.
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type {
+  Section, SidecarStatusData, SourceStatusData, StatusShellData,
+  ViewEnvelope,
+} from "./contract.js";
+import {
+  aggregateEnvelope, makeError, makeUnknown, validateViewEnvelope, wholeFailure,
+} from "./envelope.js";
+import type { ResourceCode } from "./messages.js";
+import type { FormsReadPort } from "./read-facade.js";
+import { parseRawQuery, parseStatusSelectors } from "./selectors.js";
+
+export interface FormsServerOptions {
+  readonly readPort: FormsReadPort;
+  readonly port?: number;
+  readonly staticDir?: string;
+  readonly now?: () => number;
+}
+
+export interface StartedFormsServer {
+  readonly server: Server;
+  readonly port: number;
+  readonly origin: string;
+  close(): Promise<void>;
+}
+
+/** Built client dir relative to this module (installed package, not cwd). */
+export function resolveStaticDir(): string | undefined {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    // Compiled: <pkg>/dist/packages/forms/src -> <pkg>/packages/forms/dist
+    join(here, "..", "..", "..", "..", "packages", "forms", "dist"),
+    // Source run: <pkg>/packages/forms/src -> <pkg>/packages/forms/dist
+    join(here, "..", "..", "..", "packages", "forms", "dist"),
+    // Inside the forms package itself.
+    join(here, "..", "dist"),
+    join(here, "..", "..", "dist"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, "index.html"))) return resolve(candidate);
+  }
+  return undefined;
+}
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+};
+
+function setSecurityHeaders(res: ServerResponse): void {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  );
+}
+
+function sendJson(res: ServerResponse, status: number, env: ViewEnvelope<unknown>): void {
+  const body = JSON.stringify(env);
+  res.statusCode = status;
+  setSecurityHeaders(res);
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", Buffer.byteLength(body));
+  res.end(body);
+}
+
+function sendText(res: ServerResponse, status: number, text: string): void {
+  res.statusCode = status;
+  setSecurityHeaders(res);
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("Content-Length", Buffer.byteLength(text));
+  res.end(text);
+}
+
+function hostAllowed(req: IncomingMessage, actualPort: number): boolean {
+  const host = req.headers.host;
+  if (typeof host !== "string" || host === "") return false;
+  let hostname: string;
+  let portPart: string | undefined;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    if (end < 0) return false;
+    hostname = host.slice(1, end);
+    portPart = host[end + 1] === ":" ? host.slice(end + 2) : undefined;
+  } else {
+    const colon = host.lastIndexOf(":");
+    if (colon >= 0) {
+      hostname = host.slice(0, colon);
+      portPart = host.slice(colon + 1);
+    } else {
+      hostname = host;
+    }
+  }
+  const nameOk = hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  // Browsers send the explicit port for a non-default origin port.
+  const portOk = portPart !== undefined && Number(portPart) === actualPort;
+  return nameOk && portOk;
+}
+
+function originAllowed(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  if (typeof origin !== "string") return false;
+  // Same-origin browser requests echo scheme://Host exactly.
+  return origin === `http://${req.headers.host ?? ""}`;
+}
+
+interface HandlerContext {
+  readonly options: FormsServerOptions;
+  readonly staticDir: string | undefined;
+  readonly nowMs: () => number;
+}
+
+function failureEnvelope(
+  ctx: HandlerContext,
+  field: "host" | "origin" | "method" | "selector" | "section" | "id" | "from" | "to" | "asOf" | "clock" | "basis" | "provider" | "model" | "device" | "page" | "variant" | "taskClass" | "stored" | "inEffect" | "superseded" | "conflict" | "category" | "tier",
+  code: "invalid_selector",
+  nowMs: number,
+): ViewEnvelope<unknown> {
+  return wholeFailure(
+    [makeUnknown("view", "request_failed")],
+    makeError(code, { field }),
+    { asOfMs: nowMs, generatedAtMs: nowMs, provenance: { sourceKinds: ["sidecar"] } },
+  );
+}
+
+function notFoundEnvelope(ctx: HandlerContext, resource: ResourceCode, nowMs: number): ViewEnvelope<unknown> {
+  void ctx;
+  return wholeFailure(
+    [makeUnknown("view", "request_failed")],
+    makeError("not_found", { resource }),
+    { asOfMs: nowMs, generatedAtMs: nowMs, provenance: { sourceKinds: ["sidecar"] } },
+  );
+}
+
+function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const opts = {
+    asOfMs: nowMs, generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar", "local_config"] as const },
+  };
+  const parsed = parseRawQuery(rawSearch);
+  if (!parsed.ok) {
+    return { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: parsed.field }),
+      opts,
+    ) };
+  }
+  const selectors = parseStatusSelectors(parsed.params);
+  if (selectors.kind === "invalid") {
+    return { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: selectors.field }),
+      opts,
+    ) };
+  }
+  const readPort = ctx.options.readPort;
+  if (selectors.kind === "summary") {
+    const source: Section<SourceStatusData> = readPort.sourceSection(nowMs);
+    const sidecar: Section<SidecarStatusData> = readPort.sidecarSection(nowMs);
+    const data: StatusShellData = { source, sidecar };
+    return { status: 200, env: aggregateEnvelope(data, [source, sidecar], opts) };
+  }
+  if (selectors.kind === "section") {
+    if (selectors.section === "source" || selectors.section === "sidecar") {
+      const result = selectors.section === "source"
+        ? readPort.sourceSection(nowMs)
+        : readPort.sidecarSection(nowMs);
+      const data = { section: selectors.section, result };
+      return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+    }
+    // Other status sections arrive with the F5 slice; fail honestly.
+    return { status: 404, env: notFoundEnvelope(ctx, "status", nowMs) };
+  }
+  // catalogDetail arrives with the F5 slice.
+  return { status: 404, env: notFoundEnvelope(ctx, "catalog_snapshot", nowMs) };
+}
+
+async function handleStatic(
+  ctx: HandlerContext,
+  res: ServerResponse,
+  pathname: string,
+): Promise<void> {
+  const staticDir = ctx.staticDir;
+  if (staticDir === undefined) {
+    sendText(res, 404, "Not found\n");
+    return;
+  }
+  let fileName: string | undefined;
+  if (pathname === "/" || pathname === "/index.html") {
+    fileName = "index.html";
+  } else if (pathname.startsWith("/assets/")) {
+    const rest = pathname.slice("/assets/".length);
+    if (rest === "" || rest.includes("/") || rest.includes("\\") || rest.includes("..")) {
+      sendText(res, 404, "Not found\n");
+      return;
+    }
+    fileName = join("assets", rest);
+  } else if (pathname === "/favicon.ico") {
+    fileName = "favicon.ico";
+  }
+  if (fileName === undefined) {
+    sendText(res, 404, "Not found\n");
+    return;
+  }
+  const ext = extname(fileName);
+  const mime = MIME[ext];
+  if (mime === undefined) {
+    sendText(res, 404, "Not found\n");
+    return;
+  }
+  const fullPath = resolve(join(staticDir, fileName));
+  const root = resolve(staticDir);
+  if (fullPath !== root && !fullPath.startsWith(`${root}\\`) && !fullPath.startsWith(`${root}/`)) {
+    sendText(res, 404, "Not found\n");
+    return;
+  }
+  try {
+    const body = await readFile(fullPath);
+    res.statusCode = 200;
+    setSecurityHeaders(res);
+    res.setHeader("Content-Type", mime);
+    res.setHeader("Content-Length", body.length);
+    res.end(body);
+  } catch {
+    sendText(res, 404, "Not found\n");
+  }
+}
+
+export function createFormsServer(options: FormsServerOptions): Server {
+  const staticDir = options.staticDir ?? resolveStaticDir();
+  const nowMs = options.now ?? (() => Date.now());
+  const ctx: HandlerContext = { options, staticDir, nowMs };
+  const server = createServer((req, res) => {
+    void (async () => {
+      try {
+        const address = server.address();
+        const actualPort = typeof address === "object" && address !== null ? address.port : (options.port ?? 0);
+        if (!hostAllowed(req, actualPort)) {
+          if (req.method === "HEAD") { res.statusCode = 403; setSecurityHeaders(res); res.end(); return; }
+          sendJson(res, 403, failureEnvelope(ctx, "host", "invalid_selector", nowMs()));
+          return;
+        }
+        if (!originAllowed(req)) {
+          if (req.method === "HEAD") { res.statusCode = 403; setSecurityHeaders(res); res.end(); return; }
+          sendJson(res, 403, failureEnvelope(ctx, "origin", "invalid_selector", nowMs()));
+          return;
+        }
+        if (req.method !== "GET") {
+          res.setHeader("Allow", "GET");
+          if (req.method === "HEAD") {
+            res.statusCode = 405;
+            setSecurityHeaders(res);
+            res.setHeader("Content-Length", "0");
+            res.end();
+            return;
+          }
+          sendJson(res, 405, failureEnvelope(ctx, "method", "invalid_selector", nowMs()));
+          return;
+        }
+        let url: URL;
+        try {
+          url = new URL(req.url ?? "/", "http://127.0.0.1");
+        } catch {
+          sendText(res, 404, "Not found\n");
+          return;
+        }
+        const pathname = url.pathname;
+        if (pathname === "/api/v1" || pathname.startsWith("/api/v1/")) {
+          const segments = pathname.split("/").filter((s) => s !== "");
+          // /api/v1/<resource>/...
+          const resource = segments[2];
+          if (resource === "status" && segments.length === 3) {
+            const handled = handleStatus(ctx, url.search);
+            if (!validateViewEnvelope(handled.env)) {
+              sendJson(res, 500, wholeFailure(
+                [makeUnknown("view", "request_failed")],
+                makeError("internal_error"),
+                { asOfMs: nowMs(), generatedAtMs: nowMs(), provenance: { sourceKinds: ["sidecar"] } },
+              ));
+              return;
+            }
+            sendJson(res, handled.status, handled.env);
+            return;
+          }
+          if (resource === "quota" || resource === "spend" || resource === "models" ||
+              resource === "plan" || resource === "rules" || resource === "transfer") {
+            // Implemented in later slices (F1 quota/spend next); until
+            // then answer honestly, never a fake empty success.
+            sendJson(res, 404, notFoundEnvelope(
+              ctx,
+              resource === "models" ? "model_list" : resource === "quota" ? "quota" : resource === "spend" ? "spend" : resource === "plan" ? "plan" : resource === "rules" ? "rules" : "transfer_artifact",
+              nowMs(),
+            ));
+            return;
+          }
+          sendJson(res, 404, notFoundEnvelope(ctx, "view", nowMs()));
+          return;
+        }
+        await handleStatic(ctx, res, pathname);
+      } catch {
+        try {
+          if (!res.headersSent) {
+            sendJson(res, 500, wholeFailure(
+              [makeUnknown("view", "request_failed")],
+              makeError("internal_error"),
+              { asOfMs: nowMs(), generatedAtMs: nowMs(), provenance: { sourceKinds: ["sidecar"] } },
+            ));
+          } else {
+            res.end();
+          }
+        } catch { /* connection already gone */ }
+      }
+    })();
+  });
+  return server;
+}
+
+export async function startFormsServer(options: FormsServerOptions): Promise<StartedFormsServer> {
+  const server = createFormsServer(options);
+  const port = options.port ?? 0;
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => resolvePromise());
+  });
+  const address = server.address();
+  const actualPort = typeof address === "object" && address !== null ? address.port : port;
+  return {
+    server,
+    port: actualPort,
+    origin: `http://127.0.0.1:${actualPort}`,
+    close: () => new Promise<void>((resolvePromise) => {
+      server.close(() => resolvePromise());
+    }),
+  };
+}

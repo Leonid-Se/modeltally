@@ -67,6 +67,7 @@ import type {
   UserMessageFact,
   UserMessageFactInput,
 } from "../core/ports.js";
+import { serveFormsCommand } from "../../packages/forms/src/serve.js";
 
 interface Args {
   readonly positionals: string[];
@@ -596,6 +597,7 @@ Commands:
   recommend [--task-class C] [--manual-only] [--host-models provider/model,...]
   signals compute [--dry-run]  (automatic outcome signals; dry-run previews without writing)
   export --out F | import --file F
+  forms serve --sidecar PATH --db PATH [--port N]  (read-only local web forms; port 0 = OS-assigned)
   backup --out F.db
   delete-all --confirm
   version
@@ -664,6 +666,38 @@ async function main(): Promise<void> {
     } finally {
       opened.database.close();
     }
+    return;
+  }
+
+  if (command === "forms" && sub === "serve") {
+    const formsConfig = loadConfig(
+      flag(args, "config") || process.env["MODELTALLY_CONFIG"],
+    );
+    const explicitDb = flag(args, "db") ?? formsConfig.paths?.opencodeDb ?? undefined;
+    const resolvedForms = resolvePaths({
+      ...(explicitDb !== undefined ? { explicitDbPath: explicitDb } : {}),
+      ...(flag(args, "sidecar") !== undefined
+        ? { explicitSidecarPath: flag(args, "sidecar") }
+        : formsConfig.paths?.sidecarDb != null
+          ? { explicitSidecarPath: formsConfig.paths.sidecarDb }
+          : {}),
+      env: process.env,
+      homeDir: homedir(),
+      cwd: process.cwd(),
+      exists: existsSync,
+    });
+    const portRaw = flag(args, "port") ?? "0";
+    const port = Number(portRaw);
+    if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+      fail("forms serve: --port must be an integer in [0, 65535]");
+    }
+    const sourcePath = explicitDb ?? resolvedForms.sourceDbPath;
+    await serveFormsCommand({
+      sidecarPath: resolvedForms.sidecarDbPath,
+      ...(sourcePath !== undefined ? { sourcePath } : {}),
+      sourceConfigured: sourcePath !== undefined,
+      port,
+    });
     return;
   }
 
@@ -1690,7 +1724,7 @@ async function main(): Promise<void> {
       return;
     }
 
-    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|compare|signals|export|import|backup|delete-all|journal|outcome|recommend)`);
+    fail(`unknown command: ${command} (doctor|ingest|catalog|price|plan|reconcile|report|sync|compare|signals|export|import|backup|delete-all|journal|outcome|recommend|forms)`);
   } finally {
     opened.database.close();
   }

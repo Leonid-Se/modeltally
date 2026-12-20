@@ -1,0 +1,76 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+
+import { buildHash, parseHash } from "../../packages/forms/src/routes.js";
+import { parseIsoTimestampMs, parseStatusSelectors } from "../../packages/forms/src/selectors.js";
+
+describe("hash route parser", () => {
+  test("empty fragment opens quota; nine routes parse", () => {
+    assert.deepEqual(parseHash("").kind, "route");
+    const quota = parseHash("#/quota");
+    assert.equal(quota.kind === "route" && quota.route.name, "quota");
+    for (const [hash, name] of [
+      ["#/spend", "spend"], ["#/models", "models"], ["#/plan", "plan"],
+      ["#/rules", "rules"], ["#/status", "status"], ["#/transfer", "transfer"],
+    ] as const) {
+      const p = parseHash(hash);
+      assert.equal(p.kind, "route", hash);
+      if (p.kind === "route") assert.equal(p.route.name, name);
+    }
+    const card = parseHash("#/models/opencode-go/deepseek%2Fflash?asOf=2026-01-01T00%3A00%3A00Z");
+    assert.equal(card.kind, "route");
+    if (card.kind === "route") {
+      assert.equal(card.route.name, "modelCard");
+      assert.equal(card.route.pathParams["model"], "deepseek/flash");
+    }
+    const rule = parseHash("#/rules/01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    assert.equal(rule.kind === "route" && rule.route.name, "ruleDetail");
+  });
+  test("unknown route is not_found; malformed/unknown/repeated keys are invalid without raw echo", () => {
+    assert.equal(parseHash("#/nope").kind, "not_found");
+    assert.equal(parseHash("#/models/onlyprovider").kind, "not_found");
+    assert.equal(parseHash("#/quota?x=1").kind, "invalid");
+    assert.equal(parseHash("#/spend?from=1&from=2").kind, "invalid");
+    assert.equal(parseHash("#/spend?bogus=<script>").kind, "invalid");
+    assert.equal(parseHash("#/models/%ZZ/x").kind, "invalid");
+    assert.equal(parseHash("#/spend?section=fact").kind, "invalid");
+    assert.equal(parseHash("#/spend?id=abc").kind, "invalid");
+    assert.equal(parseHash("#/spend?section=fact&id=abc&from=2026-01-01T00%3A00%3A00Z").kind, "invalid");
+    assert.equal(parseHash("#/status?id=abc").kind, "invalid");
+    assert.equal(parseHash("#/status?section=identity&id=abc").kind, "invalid");
+    const okDetail = parseHash("#/spend?section=revision&id=rev-1&clock=recorded");
+    assert.equal(okDetail.kind, "route");
+    const invalid = parseHash("#/spend?bogus=<script>alert(1)</script>");
+    assert.equal(invalid.kind, "invalid");
+    assert.equal(JSON.stringify(invalid).includes("<script>"), false);
+  });
+  test("buildHash re-encodes segments and query values", () => {
+    assert.equal(buildHash(["models", "prov", "a/b c"]), "#/models/prov/a%2Fb%20c");
+    assert.equal(buildHash(["spend"], { provider: "a+b c" }), "#/spend?provider=a%2Bb+c");
+    const round = parseHash(buildHash(["spend"], { provider: "a+b c" }));
+    assert.equal(round.kind === "route" && round.route.query["provider"], "a+b c");
+  });
+});
+
+describe("selector validation", () => {
+  test("ISO timestamps need explicit offset, real dates, safe range", () => {
+    assert.equal(parseIsoTimestampMs("2026-01-01T00:00:00Z"), Date.UTC(2026, 0, 1));
+    assert.equal(parseIsoTimestampMs("2026-01-01T03:00:00+03:00"), Date.UTC(2026, 0, 1));
+    assert.equal(parseIsoTimestampMs("2026-01-01T00:00:00.500Z"), Date.UTC(2026, 0, 1) + 500);
+    assert.equal(parseIsoTimestampMs("2026-01-01T00:00:00"), undefined);
+    assert.equal(parseIsoTimestampMs("2026-02-30T00:00:00Z"), undefined);
+    assert.equal(parseIsoTimestampMs("garbage"), undefined);
+    assert.equal(parseIsoTimestampMs("1960-01-01T00:00:00Z"), undefined);
+    assert.equal(parseIsoTimestampMs("2026-01-01T00:00:00.0001Z"), undefined);
+  });
+  test("status selectors: summary/section/detail/invalid", () => {
+    const m = (entries: [string, string][]) => new Map(entries);
+    assert.deepEqual(parseStatusSelectors(m([])), { kind: "summary" });
+    assert.deepEqual(parseStatusSelectors(m([["section", "source"]])), { kind: "section", section: "source" });
+    assert.deepEqual(parseStatusSelectors(m([["section", "bogus"]])), { kind: "invalid", field: "section" });
+    assert.deepEqual(parseStatusSelectors(m([["id", "abc"]])), { kind: "invalid", field: "id" });
+    assert.deepEqual(parseStatusSelectors(m([["section", "catalog"], ["id", "snap-1"]])), { kind: "catalogDetail", id: "snap-1" });
+    assert.deepEqual(parseStatusSelectors(m([["section", "catalog"], ["id", "bad id!"]])), { kind: "invalid", field: "id" });
+    assert.deepEqual(parseStatusSelectors(m([["wat", "1"]])), { kind: "invalid", field: "selector" });
+  });
+});
