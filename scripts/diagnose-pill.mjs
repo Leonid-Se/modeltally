@@ -20,7 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import vm from "node:vm";
 
-const packageDir = join(process.cwd(), "packages", "opencode-plugin");
+const packageDir = join(process.cwd(), "packages", "pill");
 const manifestPath = join(packageDir, "gui", "plugin.toml");
 const initPath = join(packageDir, "gui", "init.js");
 

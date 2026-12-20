@@ -6,12 +6,10 @@
   "description": "OpenCode server plugin: quota-aware warn/block/observe gate over provider /usage (see docs/research/plugin-enforce.md).",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.ts",
-    "./gui-experimental": "./gui/plugin.toml"
+    ".": "./src/index.ts"
   },
   "files": [
-    "src",
-    "gui"
+    "src"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit -p ../../tsconfig.json"

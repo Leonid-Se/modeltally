@@ -1,8 +1,8 @@
 # OpenCode Desktop GUI part (Psychoscript, host 2.6.1+): zero-build
 # CommonJS source plus this manifest. The legacy .cjs bundle is no
 # longer loaded by OpenCode Desktop.
-id = "modeltally"
-name = "ModelTally"
+id = "modeltally-pill"
+name = "ModelTally Pill"
 version = "0.0.1"
 contract = "1.0"
 description = "Quota-aware ModelTally composer pill (remaining limits by window)"

@@ -61,7 +61,7 @@ function loadGui(options: {
   readonly modelPaid?: boolean;
   readonly composerModel?: { providerID: string; modelID: string };
 }): { pills: PillSpec[]; calls: HostCall[]; runDelays: number[]; dispose: () => void } {
-  const source = readFileSync(join(process.cwd(), "packages", "opencode-plugin", "gui", "init.js"), "utf8");
+  const source = readFileSync(join(process.cwd(), "packages", "pill", "gui", "init.js"), "utf8");
   const pills: PillSpec[] = [];
   const calls: HostCall[] = [];
   const runDelays: number[] = [];

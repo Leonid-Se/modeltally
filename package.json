@@ -24,8 +24,7 @@
     "test": "tsc -p tsconfig.json && node --test dist/tests/",
     "verify": "npm run typecheck && npm run lint && npm run test && npm run build && npm run verify:plugin-compiled",
     "verify:plugin-compiled": "node scripts/verify-plugin-compiled.mjs",
-    "diagnose:pill": "node scripts/diagnose-pill.mjs",
-    "sync:pill-gui": "node scripts/sync-pill-gui.mjs"
+    "diagnose:pill": "node scripts/diagnose-pill.mjs"
   },
   "devDependencies": {
     "@opencode/plugin": "^2.6.4",
