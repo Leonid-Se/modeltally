@@ -669,3 +669,61 @@ Per form:
 - F6: v3 exports preview counts and checksum; v2 imports are accepted; v4 is
   refused; a checksum mismatch is an error; imported snapshots are shown
   archived and imported rules unverified.
+
+---
+
+## 7. Identity and deferred multi-installation exchange
+
+Exchange between installations is deferred, but the identity model and the
+few hooks that are expensive to add later are fixed now.
+
+### 7.1 Three identity levels, never collapsed
+
+1. **Installation (machine)** = `meta.device_id`, a random opaque ULID. It is
+   never derived from machine name, user name, MAC address or API key, and a
+   backup restores it. A label such as "laptop" belongs to this level only.
+2. **Subscription / account** = provider + tier + plan episode. A
+   subscription can have an owner and can be used from several
+   installations. `residual_observation.account_scope` is an opaque provider
+   label (today the literal `opencode-go`), not an account identity.
+3. **Owner** = a person or profile that owns one or more subscriptions. It is
+   not a machine and not an account.
+
+What exists today: level 1 explicitly, fragments of level 2 in `plan` /
+`plan_version` / `account_scope`. An owner is absent from the data and is
+never inferred from a device, a key or a catalog.
+
+### 7.2 Lay in now
+
+1. Keep `device_id` as the installation identity and `account_scope` as an
+   opaque account label. No owner or account table is added to the sidecar.
+2. Fix a local-only `identity` config section (v1): installation labels,
+   subscription labels and owner labels. It lives in the config file, never in
+   the sidecar and never in an export.
+3. Make these DTO fields mandatory: `provenance.deviceIds`, `coverage`,
+   `origin: "local" | "imported"` and, for imported data, `sourceDeviceId`.
+   Identifiers stay opaque strings; only the UI shortens them.
+4. Decide that labels never travel: export carries the opaque device id in its
+   envelope and nothing about owners or subscriptions.
+5. Decide that any future exchange reuses the versioned envelope and the
+   idempotent import, and never applies last-write-wins to immutable facts.
+
+### 7.3 Deferred
+
+Network listener, authentication, TLS and sync; owner/account tables; a
+global account registry; machine fingerprints; automatic trust of imported
+data; a `device rotate` command; any new write command. A cloned sidecar
+carries the same `device_id`, so a backup is restored rather than merged; the
+rotate decision is the owner's.
+
+Why this avoids a later format change: the sidecar already has the hooks
+(`device_id` on every exchange-relevant row, `account_scope TEXT`,
+`plan_version_id` on facts), the config is versioned and additive, the export
+envelope is versioned, and DTO v1 ignores unknown optional fields. If a
+genuinely new table is ever required, the project rule applies instead: one
+current layout, no migrations, rebuild from source or a one-time conversion.
+
+Where it shows: F5 gets an "Installations and subscriptions" panel (device
+fingerprint, local label or "no local label", this installation vs imported);
+F1 shows coverage chips; F6 shows the envelope device fingerprint and the
+import's `sourceDeviceId`. The HMAC secret and any API key are never shown.
