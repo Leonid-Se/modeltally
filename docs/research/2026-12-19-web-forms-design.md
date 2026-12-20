@@ -172,7 +172,7 @@ deep-linkable and browser back/forward works:
 /plan                      F4 plan, episodes, windows, denominators, eras
 /rules                     F3 list (?status=&category=&provider=&model=)
 /rules/:id                 F3 rule detail and approval panel
-/health                    F5 source, sidecar, catalog, ingest, observations,
+/status                    F5 source, sidecar, catalog, ingest, observations,
                            retention, launches, generations
 /transfer                  F6 export/import preview and reports
 ```
@@ -238,7 +238,7 @@ not).
 compact version.
 
 **Navigation.** From `/quota` window rows to the residual observation and to
-`/health#catalog`; from spend rows to the fact detail (provenance, lines,
+`/status#catalog`; from spend rows to the fact detail (provenance, lines,
 unknown dimensions); from model rows to `/models/:provider/:model`.
 
 **Accessibility.** Windows as a real table with a caption; remaining values
@@ -286,7 +286,7 @@ hidden. *Error*: unreadable sidecar or malformed snapshot row.
 **Where.** Standalone web app; deep link from F1 and F3.
 
 **Navigation.** `/models/:provider/:model?asOf=…`; links to snapshot detail
-in `/health`, to rules scoped to this model, and to the matching recommend
+in `/status`, to rules scoped to this model, and to the matching recommend
 group.
 
 **Accessibility.** Rate ladder as a table with kind/unit/tier columns;
@@ -364,12 +364,12 @@ invalid windows JSON → the version is shown invalid and not used.
 **Where.** Standalone web app; the pill menu shows the compact windows.
 
 **Navigation.** `/plan`; links to each episode's facts in `/spend`, to
-`/health` for residual observations.
+`/status` for residual observations.
 
 **Accessibility.** Timeline as an ordered list with dates in text; tables
 with captions; "estimated" always a word, not a color.
 
-### F5. Data health and audit
+### F5. Data status and audit
 
 **Purpose.** Decide whether the numbers can be trusted and what is missing.
 
@@ -404,7 +404,7 @@ foreign-key failure, source missing.
 
 **Where.** Standalone web app.
 
-**Navigation.** `/health#source`, `#sidecar`, `#catalog`, `#ingest`,
+**Navigation.** `/status#source`, `#sidecar`, `#catalog`, `#ingest`,
 `#observations`, `#retention`, `#launches`, `#generations`.
 
 **Accessibility.** Status table with text in every cell; long ids in
@@ -440,7 +440,7 @@ above.
 
 **Where.** Standalone web app.
 
-**Navigation.** `/transfer`; links from `/health` and `/rules`.
+**Navigation.** `/transfer`; links from `/status` and `/rules`.
 
 **Accessibility.** The report is a table with a summary line; error text is
 specific and actionable; file paths wrap.
