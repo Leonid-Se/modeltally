@@ -49,6 +49,30 @@ export function isoToWallInput(iso: string, offsetEastMinutes?: number): string 
   return seconds === 0 ? base : `${base}:${pad(seconds)}`;
 }
 
+/**
+ * Human local rendering of an instant: medium date + time with the
+ * short zone name appended. NOTE: combining dateStyle/timeStyle
+ * with timeZoneName in ONE Intl call throws "Invalid option" in
+ * V8 (Chromium and Node) — that throw during render left every
+ * view stuck on its loading fallback (live-browser regression).
+ * Format styles first, then append the zone from formatToParts.
+ * Falls back to the ISO string on any Intl failure.
+ */
+export function formatLocalWithZone(ms: number): string {
+  const d = new Date(ms);
+  const iso = d.toISOString();
+  try {
+    const base = new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium", timeStyle: "medium",
+    }).format(d);
+    const zone = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" })
+      .formatToParts(d).find((part) => part.type === "timeZoneName")?.value;
+    return zone !== undefined ? `${base} (${zone})` : base;
+  } catch {
+    return iso;
+  }
+}
+
 /** Runtime-local offset (east of UTC, minutes) for a wall time. */
 export function localOffsetEastMinutes(wall: string): number {
   const parsed = new Date(wall.length === 16 ? `${wall}:00` : wall);

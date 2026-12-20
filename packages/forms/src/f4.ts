@@ -262,18 +262,59 @@ export function buildPlan(
     }
     usagePoints.push({ timestampMs: f.timestampMs, sharePercentScaled: share });
   }
+  for (const u of inputs.unpricedFacts) {
+    if (u.providerId === selectedProvider && u.timestampMs <= asOfMs) {
+      missingShareTimestamps.push(u.timestampMs);
+    }
+  }
   const devicesIncluded = [...deviceSet].sort();
   const coverageComplete = !unattributed && usagePoints.length > 0;
 
+  // Union scope for outer/eras/denominators coverage: denominators
+  // and eras aggregate every provider, so their coverage and
+  // provenance.devices must name the actual union of device inputs
+  // (not only the selected provider's), with missing contributors
+  // from any provider breaking completeness.
+  const unionSet = new Set<string>();
+  let unionUnattributed = false;
+  let unionMissing = 0;
+  for (const f of inputs.facts) {
+    if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) continue;
+    if (f.deviceId === undefined) unionUnattributed = true;
+    else if (isOpaqueId(String(f.deviceId))) unionSet.add(String(f.deviceId));
+    if (factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans) === undefined) {
+      unionMissing++;
+    }
+  }
+  for (const u of inputs.unpricedFacts) {
+    if (u.timestampMs <= asOfMs) unionMissing++;
+  }
+  const unionDevices = [...unionSet].sort();
+  const unionComplete = !unionUnattributed && unionMissing === 0;
+  const unionDeviceEntries = [
+    ...unionDevices.map((id) => ({
+      deviceId: id,
+      origin: (inputs.deviceId !== undefined && id === String(inputs.deviceId)
+        ? "local" : "imported") as "local" | "imported",
+      ...(inputs.deviceId === undefined || id !== String(inputs.deviceId)
+        ? { sourceDeviceId: id } : {}),
+    })),
+    ...(unionUnattributed ? [{ origin: "unknown" as const }] : []),
+  ];
+
   // A derived grid needs a usable stored reset per window key:
-  // recognized status, safe reset strictly after its observation.
-  // Any residual without one falls back to all-history (no grid).
+  // recognized status, an observation available at asOf
+  // (observedAtMs <= asOfMs — never a future observation for a
+  // historical slice), and a reset still ahead of asOf. An expired
+  // reset is historical evidence at most, not a live countdown:
+  // without a usable reset the view falls back to all-history.
   const residualsForScope = inputs.residuals.filter((r) => r.accountScope === selectedProvider);
   const usableResetByKey = new Map<string, (typeof residualsForScope)[number]>();
   for (const r of residualsForScope) {
     if (r.status !== "ok") continue;
     if (!safeMs(r.resetsAtMs) || !safeMs(r.observedAtMs)) continue;
-    if (r.resetsAtMs <= r.observedAtMs) continue;
+    if (r.observedAtMs > asOfMs) continue;
+    if (r.resetsAtMs <= asOfMs) continue;
     if (!isOpaqueId(r.observationId)) continue;
     if (!usableResetByKey.has(r.windowKey)) usableResetByKey.set(r.windowKey, r);
   }
@@ -362,7 +403,12 @@ export function buildPlan(
       toMs: asOfMs,
       ...(shares.length > 0 ? { computedShare: percent(totalComputedShare(shares)) } : {}),
     }];
-    windowsSection = knownSection(views, sectionOpts());
+    // A partial computed share over an incomplete fact set is
+    // disclosed, never presented as a complete known total.
+    const missingInHistory = missingShareTimestamps.some((t) => t >= fromMs);
+    windowsSection = missingInHistory
+      ? partialSection(views, [makeUnknown("share", "insufficient_evidence")], sectionOpts())
+      : knownSection(views, sectionOpts());
   }
 
   // Denominators: episode override -> fact's catalog snapshot ->
@@ -418,10 +464,19 @@ export function buildPlan(
       }
     }
   }
+  const denomOpts = sectionOpts({
+    coverage: {
+      scope: "selection",
+      devicesIncluded: unionDevices,
+      unattributed: unionUnattributed,
+      complete: unionComplete,
+    },
+    provenance: { sourceKinds: ["sidecar"], devices: unionDeviceEntries },
+  });
   const denominatorsSection: Section<readonly DenominatorRowView[]> =
     denominatorRows.some((r) => r.source === "missing")
-      ? partialSection(denominatorRows, [makeUnknown("denominator", "insufficient_evidence")], sectionOpts())
-      : knownSection(denominatorRows, sectionOpts());
+      ? partialSection(denominatorRows, [makeUnknown("denominator", "insufficient_evidence")], denomOpts)
+      : knownSection(denominatorRows, denomOpts);
 
   // Eras: counterfactual shares are labelled comparison assumptions
   // and never feed the quota/window totals above.
@@ -471,10 +526,11 @@ export function buildPlan(
         notices: hasCounterfactual ? [makeNotice("counterfactual_excluded", "warning")] : [],
         coverage: {
           scope: "selection",
-          devicesIncluded,
-          unattributed,
-          complete: coverageComplete,
+          devicesIncluded: unionDevices,
+          unattributed: unionUnattributed,
+          complete: unionComplete,
         },
+        provenance: { sourceKinds: ["sidecar"], devices: unionDeviceEntries },
       }));
 
   const sections = [episodesSection, gapsSection, windowsSection, denominatorsSection, erasSection];
@@ -492,22 +548,13 @@ export function buildPlan(
     generatedAtMs: nowMs,
     provenance: {
       sourceKinds: ["sidecar"],
-      devices: [
-        ...devicesIncluded.map((id) => ({
-          deviceId: id,
-          origin: (inputs.deviceId !== undefined && id === String(inputs.deviceId)
-            ? "local" : "imported") as "local" | "imported",
-          ...(inputs.deviceId === undefined || id !== String(inputs.deviceId)
-            ? { sourceDeviceId: id } : {}),
-        })),
-        ...(unattributed ? [{ origin: "unknown" as const }] : []),
-      ],
+      devices: unionDeviceEntries,
     },
     coverage: {
       scope: "selection",
-      devicesIncluded,
-      unattributed,
-      complete: coverageComplete,
+      devicesIncluded: unionDevices,
+      unattributed: unionUnattributed,
+      complete: unionComplete,
     },
   });
 }

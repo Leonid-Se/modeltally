@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch } from "solid-js";
 import { render } from "solid-js/web";
 import {
   buildHash, parseHash,
@@ -12,7 +12,7 @@ import type {
   ViewEnvelope,
 } from "../../src/contract.js";
 import {
-  isoToWallInput, localOffsetEastMinutes, wallTimeToIso,
+  formatLocalWithZone, isoToWallInput, localOffsetEastMinutes, wallTimeToIso,
 } from "../../src/datetime.js";
 import "./styles.css";
 
@@ -1292,11 +1292,10 @@ function ModelCardLink(props: { readonly provider?: string; readonly model?: str
 }
 
 function TimeText(props: { readonly ms: number }) {
-  const d = new Date(props.ms);
-  const iso = d.toISOString();
-  const local = d.toLocaleString(undefined, {
-    dateStyle: "medium", timeStyle: "medium", timeZoneName: "short",
-  });
+  const iso = new Date(props.ms).toISOString();
+  // formatLocalWithZone avoids the V8 "Invalid option" throw from
+  // combining style+timeZoneName in one Intl call (round-6 blocker).
+  const local = formatLocalWithZone(props.ms);
   return <time dateTime={iso} title={iso}>{`${local} (${iso})`}</time>;
 }
 
@@ -1964,10 +1963,9 @@ function TransferView(props: { readonly route: ParsedRoute; readonly env: ViewEn
 }
 
 function RouteView(props: { readonly route: ParsedRoute }) {
-  // Specialized views (status/quota/spend) render their sections;
-  // routes whose forms arrive in later slices show the envelope's
-  // honest error/unknown state and nothing more.
   const [state, setState] = createSignal<FetchState>({ kind: "loading" });
+  // Fetch the routed envelope once per route change; late responses
+  // for a previous route are discarded via the effect cleanup.
   createEffect(() => {
     const route = props.route;
     setState({ kind: "loading" });
@@ -1985,48 +1983,57 @@ function RouteView(props: { readonly route: ParsedRoute }) {
       .catch(() => { if (!cancelled) setState({ kind: "network_error" }); });
     onCleanup(() => { cancelled = true; });
   });
+  const envelope = createMemo(() =>
+    state().kind === "envelope"
+      ? (state() as { env: ViewEnvelope<unknown> }).env
+      : undefined);
+  const renderEnvelope = (rawEnv: ViewEnvelope<unknown>) => {
+    const env = rawEnv as unknown as EnvelopeLike;
+    if (props.route.name === "quota") {
+      return <QuotaView env={rawEnv as ViewEnvelope<QuotaData>} />;
+    }
+    if (props.route.name === "spend") {
+      return <SpendView route={props.route} env={rawEnv as ViewEnvelope<SpendResponseData>} />;
+    }
+    if (props.route.name === "status") {
+      return <StatusView env={env} route={props.route} />;
+    }
+    if (props.route.name === "models") {
+      return <ModelsView route={props.route} env={rawEnv as ViewEnvelope<ModelListData>} />;
+    }
+    if (props.route.name === "modelCard") {
+      return <ModelCardView route={props.route} env={rawEnv as ViewEnvelope<ModelCardData>} />;
+    }
+    if (props.route.name === "plan") {
+      return <PlanView route={props.route} env={rawEnv as ViewEnvelope<PlanData>} />;
+    }
+    if (props.route.name === "rules") {
+      return <RulesView route={props.route} env={rawEnv as ViewEnvelope<RuleListData>} />;
+    }
+    if (props.route.name === "ruleDetail") {
+      return <RuleDetailView env={rawEnv as ViewEnvelope<RuleDetailData>} />;
+    }
+    if (props.route.name === "transfer") {
+      return <TransferView route={props.route} env={rawEnv as ViewEnvelope<TransferResponseData>} />;
+    }
+    return (
+      <>
+        <EnvelopeMessages env={env} />
+        <p>This view is not available in this build.</p>
+      </>
+    );
+  };
+  // Switch/Match (keyed) invokes renderEnvelope with the arrived
+  // envelope value; an eagerly evaluated IIFE child would capture
+  // the initial loading state forever (the round-5 Loading bug).
   return (
-    <Show when={state().kind === "envelope"} fallback={
+    <Switch fallback={
       <p role="status">{state().kind === "loading" ? "Loading…" : "The data could not be loaded."}</p>
     }>
-      {(() => {
-        const rawEnv = (state() as { env: ViewEnvelope<unknown> }).env;
-        const env = rawEnv as unknown as EnvelopeLike;
-        if (props.route.name === "quota") {
-          return <QuotaView env={rawEnv as ViewEnvelope<QuotaData>} />;
-        }
-        if (props.route.name === "spend") {
-          return <SpendView route={props.route} env={rawEnv as ViewEnvelope<SpendResponseData>} />;
-        }
-        if (props.route.name === "status") {
-          return <StatusView env={env} route={props.route} />;
-        }
-        if (props.route.name === "models") {
-          return <ModelsView route={props.route} env={rawEnv as ViewEnvelope<ModelListData>} />;
-        }
-        if (props.route.name === "modelCard") {
-          return <ModelCardView route={props.route} env={rawEnv as ViewEnvelope<ModelCardData>} />;
-        }
-        if (props.route.name === "plan") {
-          return <PlanView route={props.route} env={rawEnv as ViewEnvelope<PlanData>} />;
-        }
-        if (props.route.name === "rules") {
-          return <RulesView route={props.route} env={rawEnv as ViewEnvelope<RuleListData>} />;
-        }
-        if (props.route.name === "ruleDetail") {
-          return <RuleDetailView env={rawEnv as ViewEnvelope<RuleDetailData>} />;
-        }
-        if (props.route.name === "transfer") {
-          return <TransferView route={props.route} env={rawEnv as ViewEnvelope<TransferResponseData>} />;
-        }
-        return (
-          <>
-            <EnvelopeMessages env={env} />
-            <p>This view is not available in this build.</p>
-          </>
-        );
-      })()}
-    </Show>
+      <Match when={envelope()} keyed>
+        {(env) => renderEnvelope(env)}
+      </Match>
+    </Switch>
   );
 }
 

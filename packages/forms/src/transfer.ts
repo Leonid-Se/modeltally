@@ -146,13 +146,18 @@ export const EXPORT_ENTITIES: ReadonlySet<string> = new Set([
 ]);
 /**
  * Import-report table allowlist: the real importable export tables
- * plus their `<table>_dropped_existing_snapshot` counter keys.
+ * plus `<table>_dropped_existing_snapshot` counters for exactly the
+ * five snapshot-child tables import drops (sidecar importTables).
  * A regex alone would accept secret-shaped names
- * (`secret_password_abc`), so membership is explicit.
+ * (`secret_password_abc`), so membership is explicit; a dropped
+ * counter for any other table (e.g. `price_snapshot_...`) is dropped.
  */
+const DROPPED_SNAPSHOT_TABLES = [
+  "price_rate", "model_alias", "go_monthly_usage", "peak_multiplier", "model_privacy",
+] as const;
 export const REPORT_TABLES: ReadonlySet<string> = new Set([
   ...EXPORT_ENTITIES,
-  ...[...EXPORT_ENTITIES].map((t) => `${t}_dropped_existing_snapshot`),
+  ...DROPPED_SNAPSHOT_TABLES.map((t) => `${t}_dropped_existing_snapshot`),
 ]);
 /** Real cursors are rowid strings or opaque ids — never paths. */
 const CURSOR_RE = /^[A-Za-z0-9_-]{1,128}$/;

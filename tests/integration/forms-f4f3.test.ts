@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { T0, DAY, NOW, DEVICE, PLAN_ID, PV1, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { buildPlan } from "../../packages/forms/src/f4.js";
 
 describe("F4 plan, windows and limits", () => {
   test("episodes, gaps, plan windows with pace, denominators, eras", async () => {
@@ -321,6 +322,7 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       invalidPlanVersionIds: [PV1],
       invalidPriceVersionIds: [],
       invalidKindVersionIds: [PV1],
+      unpricedFacts: [],
       residuals: [],
       deviceId: DEVICE,
     }, { kind: "ok", asOfMs: NOW });
@@ -522,6 +524,107 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       await started.close();
       readPort.close();
     }
+  });
+
+  // Direct buildPlan units for Terra scenarios that the seeded
+  // fixtures cannot express (missing snapshots, second provider,
+  // historical resets) without fighting schema CHECKs.
+  const goSnapshot = {
+    id: "snap-go-0001", sourceKind: "go", sourceUrl: "https://example.invalid/x",
+    fetchedAtMs: T0, contentHash: "h",
+    models: [{
+      providerId: "opencode-go", modelId: "model-a", aliases: [],
+      rates: [{
+        kind: "input", unit: "tokens",
+        usdMicrosPerMillionTokens: 1_000_000n, tierMinContextTokens: 0,
+      }],
+      goMonthlyUsageUsdMicros: { go: 10_000_000n },
+      timeMultipliers: [],
+    }],
+  } as never;
+  const unitFact = (overrides: Record<string, unknown>): never => ({
+    revisionId: "rev-unit-x", factId: "fact-unit-x", deviceId: DEVICE,
+    messageId: "msg-unit-x", providerId: "opencode-go", modelId: "model-a",
+    timestampMs: T0 + 1000, snapshotId: "snap-go-0001",
+    pricingBasis: "at_time", completeness: "full",
+    exactScaledUsd: 10_000_000_000n, unknownLines: [],
+    algoVersion: "pricegen-test", normVersion: "normgen-test",
+    ...overrides,
+  } as never);
+  const unitInputs = (overrides: Record<string, unknown>): never => ({
+    facts: [], snapshots: [goSnapshot], plans: [],
+    invalidPlanVersionIds: [], invalidPriceVersionIds: [], invalidKindVersionIds: [],
+    residuals: [], unpricedFacts: [], deviceId: DEVICE,
+    ...overrides,
+  } as never);
+
+  test("all-history: missing snapshot, partial fact and unpriced revision make it partial, never complete", () => {
+    const env = buildPlan(NOW, unitInputs({
+      facts: [
+        unitFact({}),
+        unitFact({ revisionId: "rev-missing", factId: "fact-missing1", snapshotId: "snap-missing-1", timestampMs: T0 + 2000 }),
+        unitFact({
+          revisionId: "rev-partial", factId: "fact-partial1",
+          completeness: "partial", knownExactScaledUsd: 5_000_000_000n,
+          exactScaledUsd: undefined, timestampMs: T0 + 3000,
+        }),
+      ],
+      unpricedFacts: [{ providerId: "opencode-go", timestampMs: T0 + 4000 }],
+    }), { kind: "ok", asOfMs: NOW });
+    assert.equal(env.data?.windows.data?.[0]?.basis, "all_history_no_plan");
+    assert.equal(env.data?.windows.completeness, "partial");
+    assert.ok(env.data?.windows.unknown?.some((u) =>
+      u.code === "share" && u.reason === "insufficient_evidence"));
+    assert.equal(env.coverage?.complete, false);
+  });
+
+  test("two providers: outer coverage/provenance name the union, complete stays false", () => {
+    const env = buildPlan(NOW, unitInputs({
+      facts: [
+        unitFact({}),
+        unitFact({
+          revisionId: "rev-zen-1", factId: "fact-zen-00001",
+          deviceId: DEVICE2, providerId: "opencode", modelId: "zen-model",
+          snapshotId: "snap-zen-missing", timestampMs: T0 + 2000,
+        }),
+      ],
+    }), { kind: "ok", asOfMs: NOW });
+    const included = [...(env.coverage?.devicesIncluded ?? [])].sort();
+    assert.deepEqual(included, [DEVICE, DEVICE2].sort());
+    assert.equal(env.coverage?.complete, false);
+    const devices = env.provenance.devices ?? [];
+    assert.ok(devices.some((d) => d.deviceId === DEVICE && d.origin === "local"));
+    assert.ok(devices.some((d) => d.deviceId === DEVICE2 && d.origin === "imported" &&
+      d.sourceDeviceId === DEVICE2));
+    const zenEra = env.data?.eras.data?.find((e) => e.eraId.startsWith("opencode/zen-model/"));
+    assert.ok(zenEra !== undefined && zenEra.devicesIncluded.includes(DEVICE2));
+  });
+
+  test("derived resets must be observed by asOf and still ahead of asOf", () => {
+    const residual = (observedAtMs: number, resetsAtMs: number, id: string): never => ({
+      observationId: id, accountScope: "opencode-go", kind: "observed",
+      observedAtMs, windowKey: "monthly", percentScaled: 10_000_000n,
+      resetsAtMs, status: "ok", payloadPercent: undefined,
+    } as never);
+    // Observation in the future relative to the historical slice.
+    const future = buildPlan(NOW, unitInputs({
+      residuals: [residual(3000, 4000, "obs-future-001")],
+    }), { kind: "ok", asOfMs: 2000 });
+    assert.equal(future.data?.windows.data?.[0]?.basis, "all_history_no_plan");
+    // Reset already passed at the slice time: not a live grid.
+    const expired = buildPlan(NOW, unitInputs({
+      residuals: [residual(1000, 1500, "obs-expired-01")],
+    }), { kind: "ok", asOfMs: 2000 });
+    assert.equal(expired.data?.windows.data?.[0]?.basis, "all_history_no_plan");
+    // Observed before the slice, reset still ahead of it: derived.
+    const usable = buildPlan(NOW, unitInputs({
+      residuals: [residual(1000, 5000, "obs-usable-001")],
+    }), { kind: "ok", asOfMs: 3000 });
+    const derived = (usable.data?.windows.data ?? []).find(
+      (w) => w.basis === "derived_from_provider_resetsAt",
+    );
+    assert.equal(derived?.basis, "derived_from_provider_resetsAt");
+    assert.equal(derived?.observationId, "obs-usable-001");
   });
 });
 

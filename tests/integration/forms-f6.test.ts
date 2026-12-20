@@ -247,7 +247,7 @@ describe("F6 transfer preview and report", () => {
     const sidecarPath = join(root, "sidecar.db");
     seedMain(sidecarPath);
     const reportPath = writeArtifact(root, "cli-report.json", JSON.stringify({
-      imported: { msg_cost: 3, price_snapshot_dropped_existing_snapshot: 1 },
+      imported: { msg_cost: 3, price_rate_dropped_existing_snapshot: 1 },
       sourceDeviceId: DEVICE,
       cursor: "42",
     }));
@@ -261,7 +261,7 @@ describe("F6 transfer preview and report", () => {
       assert.equal(view.cursor, "42");
       assert.deepEqual(view.imported, [
         { table: "msg_cost", count: "3" },
-        { table: "price_snapshot_dropped_existing_snapshot", count: "1" },
+        { table: "price_rate_dropped_existing_snapshot", count: "1" },
       ]);
       assert.equal("matchedPreview" in view, false);
       assert.equal(r.body.includes("matchedPreview"), false);
@@ -469,7 +469,10 @@ describe("F6 transfer preview and report", () => {
       imported: {
         secret_password_abc: 1,
         msg_cost: 2,
-        price_snapshot_dropped_existing_snapshot: 3,
+        price_rate_dropped_existing_snapshot: 3,
+        // Not a real dropped counter (only the five snapshot-child
+        // tables produce one): dropped, never echoed.
+        price_snapshot_dropped_existing_snapshot: 4,
       },
       sourceDeviceId: DEVICE,
       cursor: "42",
@@ -481,9 +484,10 @@ describe("F6 transfer preview and report", () => {
       assert.equal(r.env.data.result.completeness, "partial");
       assert.deepEqual(r.env.data.result.data.imported, [
         { table: "msg_cost", count: "2" },
-        { table: "price_snapshot_dropped_existing_snapshot", count: "3" },
+        { table: "price_rate_dropped_existing_snapshot", count: "3" },
       ]);
       assert.equal(r.body.includes("secret_password_abc"), false);
+      assert.equal(r.body.includes("price_snapshot_dropped_existing_snapshot"), false);
     } finally {
       await started.close();
       readPort.close();

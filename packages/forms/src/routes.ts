@@ -6,6 +6,11 @@
 // Decode once; never reflect raw hash text anywhere — parse results
 // carry validated fields only, and failures carry no raw input.
 
+import {
+  ARTIFACT_ID_RE, OPAQUE_ID_RE, isoBoundsOrdered, isValidPageCursor,
+  validIsoTimestampMs, validTokenValue,
+} from "./selector-rules.js";
+
 export type RouteName =
   | "quota" | "spend" | "models" | "modelCard" | "plan" | "rules"
   | "ruleDetail" | "status" | "transfer";
@@ -78,51 +83,16 @@ export function transferQueryComboValid(q: Readonly<Record<string, string>>): bo
   return false;
 }
 
-// --- Value validation (mirrors the server selectors, design §4.6).
+// --- Value validation (shared rules in selector-rules.ts, also
+// used by the server selectors so client/server parity is exact).
 // parseHash must never hand raw path/query values to a view: a
 // route is only returned when every path parameter and query value
 // passes the same shape rules the server enforces. Values are
 // rejected as a whole (generic invalid), never echoed. ---
-const CONTROL_RE = /[\u0000-\u001f\u007f]/;
-const OPAQUE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const ARTIFACT_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
-const PAGE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 const STATUS_SECTION_VALUES = new Set([
   "source", "sidecar", "identity", "catalog", "ingest", "observations",
   "retention", "launches", "generations", "counts",
 ]);
-
-function validTokenValue(value: string): boolean {
-  return value.length > 0 && value.length <= 256 && value === value.trim() &&
-    !CONTROL_RE.test(value) && !value.includes("\\");
-}
-
-function validIsoTimestamp(value: string): boolean {
-  const m = ISO_TIMESTAMP_RE.exec(value);
-  if (m === null) return false;
-  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
-  const hour = Number(m[4]), minute = Number(m[5]), second = Number(m[6]);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
-    return false;
-  }
-  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
-  const d = new Date(utcMs);
-  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day ||
-      d.getUTCHours() !== hour || d.getUTCMinutes() !== minute || d.getUTCSeconds() !== second) {
-    return false;
-  }
-  const offset = m[8] as string;
-  if (offset !== "Z") {
-    const oh = Number(offset.slice(1, 3)), om = Number(offset.slice(4, 6));
-    if (oh > 23 || om > 59) return false;
-  }
-  if (m[7] !== undefined) {
-    const digits = m[7].slice(1);
-    if (digits.length > 3 && /[1-9]/.test(digits.slice(3))) return false;
-  }
-  return true;
-}
 
 function queryValuesValid(routeName: RouteName, query: Readonly<Record<string, string>>): boolean {
   for (const [key, value] of Object.entries(query)) {
@@ -130,7 +100,7 @@ function queryValuesValid(routeName: RouteName, query: Readonly<Record<string, s
       case "asOf":
       case "from":
       case "to":
-        if (!validIsoTimestamp(value)) return false;
+        if (validIsoTimestampMs(value) === undefined) return false;
         break;
       case "provider":
       case "model":
@@ -149,7 +119,7 @@ function queryValuesValid(routeName: RouteName, query: Readonly<Record<string, s
         } else if (!OPAQUE_ID_RE.test(value)) return false;
         break;
       case "page":
-        if (!PAGE_TOKEN_RE.test(value)) return false;
+        if (!isValidPageCursor(value)) return false;
         break;
       case "basis":
         if (!["at_time", "retroactive_estimate", "fallback_assumption", "no_usage"].includes(value)) return false;
@@ -175,6 +145,10 @@ function queryValuesValid(routeName: RouteName, query: Readonly<Record<string, s
         return false;
     }
   }
+  // Spend bounds ordering mirrors the server selector exactly.
+  const fromMs = query["from"] !== undefined ? validIsoTimestampMs(query["from"]) : undefined;
+  const toMs = query["to"] !== undefined ? validIsoTimestampMs(query["to"]) : undefined;
+  if (!isoBoundsOrdered(fromMs, toMs)) return false;
   return true;
 }
 

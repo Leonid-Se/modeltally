@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { buildHash, parseHash } from "../../packages/forms/src/routes.js";
-import { parseIsoTimestampMs, parseStatusSelectors } from "../../packages/forms/src/selectors.js";
+import {
+  parseIsoTimestampMs, parseModelListSelectors, parsePlanSelectors,
+  parseRulesListSelectors, parseSpendSelectors, parseStatusSelectors,
+} from "../../packages/forms/src/selectors.js";
+import { encodePageCursor } from "../../packages/forms/src/selectors.js";
 
 describe("hash route parser", () => {
   test("empty fragment opens quota; nine routes parse", () => {
@@ -126,6 +130,29 @@ describe("hash route parser", () => {
     // A space inside a token is display-safe and stays a valid route;
     // the server applies the same bounded-token rule.
     assert.equal(parseHash("#/models/p/a%20b").kind, "route");
+  });
+  test("client/server parity: page cursor shape, pre-epoch asOf, spend bounds order", () => {
+    const m = (entries: [string, string][]) => new Map(entries);
+    // Garbage page cursor: client and server both reject.
+    assert.equal(parseHash("#/models?page=secret_password_abc").kind, "invalid");
+    assert.equal(parseModelListSelectors(m([["page", "secret_password_abc"]])).kind, "invalid");
+    assert.equal(parseRulesListSelectors(m([["page", "secret_password_abc"]]), 1000).kind, "invalid");
+    // Real cursor round-trips on both sides.
+    const cursor = encodePageCursor(50);
+    assert.equal(parseHash(`#/models?page=${cursor}`).kind, "route");
+    assert.equal(parseModelListSelectors(m([["page", cursor]])).kind, "ok");
+    // Pre-epoch asOf: rejected by both (no negative ms).
+    assert.equal(parseHash("#/plan?asOf=1960-01-01T00%3A00%3A00Z").kind, "invalid");
+    assert.equal(parsePlanSelectors(m([["asOf", "1960-01-01T00:00:00Z"]]), 1000).kind, "invalid");
+    assert.equal(parseIsoTimestampMs("1960-01-01T00:00:00Z"), undefined);
+    // Spend bounds order: from >= to rejected by both.
+    const badBounds = "#/spend?from=2026-02-01T00%3A00%3A00Z&to=2026-01-01T00%3A00%3A00Z";
+    assert.equal(parseHash(badBounds).kind, "invalid");
+    assert.equal(parseSpendSelectors(m([
+      ["from", "2026-02-01T00:00:00Z"], ["to", "2026-01-01T00:00:00Z"],
+    ]), Date.UTC(2026, 5, 1)).kind, "invalid");
+    const goodBounds = "#/spend?from=2026-01-01T00%3A00%3A00Z&to=2026-02-01T00%3A00%3A00Z";
+    assert.equal(parseHash(goodBounds).kind, "route");
   });
   test("buildHash re-encodes segments and query values", () => {
     assert.equal(buildHash(["models", "prov", "a/b c"]), "#/models/prov/a%2Fb%20c");

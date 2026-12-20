@@ -202,6 +202,9 @@ export interface PlanReadInputs {
   readonly invalidPriceVersionIds: readonly string[];
   /** Versions whose stored kind text is not subscription|free_period. */
   readonly invalidKindVersionIds: readonly string[];
+  /** Revisions with no selected priced fact (missing contributors),
+   * provider + message time only; used for coverage honesty. */
+  readonly unpricedFacts: readonly { readonly providerId?: string; readonly timestampMs: number }[];
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
 }
@@ -786,6 +789,21 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           } as LatestResidualWindowRow);
           winsByObs.set(obsId, list);
         }
+        const selectedFacts = current.store.listPricedFacts(tx);
+        const pricedRevisionIds = new Set(selectedFacts.map((f) => String(f.revisionId)));
+        const unpricedFacts = queryAll(
+          tx,
+          `SELECT revision_id, provider_id, time_created FROM src_message_revision
+           ORDER BY time_created ASC LIMIT 100000`,
+        ).flatMap((r) => {
+          if (pricedRevisionIds.has(String(r["revision_id"]))) return [];
+          const timestampMs = safeMs(r["time_created"]);
+          if (timestampMs === undefined) return [];
+          return [{
+            ...(typeof r["provider_id"] === "string" ? { providerId: r["provider_id"] } : {}),
+            timestampMs,
+          }];
+        });
         const residuals: LatestResidualWindowRow[] = observations.flatMap((o) => {
           const observedAtMs = safeMs(o["observed_at"]);
           if (observedAtMs === undefined) return [];
@@ -797,13 +815,14 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           }));
         });
         return {
-          facts: current.store.listPricedFacts(tx),
+          facts: selectedFacts,
           snapshots: current.store.listSnapshots(tx),
           plans,
           invalidPlanVersionIds,
           invalidPriceVersionIds,
           invalidKindVersionIds,
           residuals,
+          unpricedFacts,
           deviceId: current.store.deviceId(tx) ?? undefined,
         };
       });

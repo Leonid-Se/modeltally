@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
-  formatUtcOffset, isoToWallInput, wallTimeToIso,
+  formatLocalWithZone, formatUtcOffset, isoToWallInput, wallTimeToIso,
 } from "../../packages/forms/src/datetime.js";
 import { parseIsoTimestampMs } from "../../packages/forms/src/selectors.js";
 
@@ -50,5 +50,19 @@ describe("spend filter datetime conversion", () => {
   test("invalid wall times are refused", () => {
     assert.throws(() => wallTimeToIso("2026-01-15 12:00", 0));
     assert.throws(() => wallTimeToIso("garbage", 0));
+  });
+
+  // Regression (live-browser blocker): V8 throws "Invalid option"
+  // when dateStyle/timeStyle combine with timeZoneName in one Intl
+  // call; that throw during render froze every view on Loading.
+  // formatLocalWithZone must never throw and must keep the zone.
+  test("formatLocalWithZone never throws in V8 and keeps date, time and zone", () => {
+    for (const ms of [0, Date.UTC(2026, 0, 15, 12), Date.UTC(2026, 6, 1, 23, 59, 59)]) {
+      const rendered = formatLocalWithZone(ms);
+      assert.equal(typeof rendered, "string");
+      assert.ok(rendered.length > 0);
+      assert.match(rendered, /\d{4}|\d{1,2}:\d{2}/);
+      assert.ok(rendered.includes("(") && rendered.includes(")"), rendered);
+    }
   });
 });

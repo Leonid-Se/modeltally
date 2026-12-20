@@ -622,8 +622,13 @@ subscription card names provider, tier and episode; account scope is an
   only for a locally declared association.
 
 **States.** *Empty*: no recorded plan → use `derived_from_provider_resetsAt`
-only with a stored usable reset, labeling any assumed grid inputs; otherwise
-show `all_history_no_plan` for computed aggregation, with no reset or pace.
+only with a stored usable reset — an observation available at the
+selected `asOf` (`observedAtMs <= asOf`) whose reset is still ahead of
+`asOf` (`resetsAtMs > asOf`); an expired reset is historical evidence
+at most, never a live countdown — labeling any assumed grid inputs;
+otherwise show `all_history_no_plan` for computed aggregation, with no
+reset or pace. Each derived row references the observation that
+supplied its reset.
 *Partial*: missing denominator means unknown share for that model; no
 provider observation means no observed usage, even when computed usage is
 available. *Stale*: show residual observation age and omit expired live

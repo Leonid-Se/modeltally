@@ -3,6 +3,7 @@
 // independently of the browser; failures never echo raw values.
 
 import { isArtifactId, isOpaqueId, type OpaqueId } from "./contract.js";
+import { decodePageCursorValue, validIsoTimestampMs } from "./selector-rules.js";
 import { isSelectorField, type SelectorField } from "./messages.js";
 import { STATUS_SECTION_NAMES, type StatusSectionName } from "./contract.js";
 import {
@@ -57,46 +58,13 @@ export function isBoundedToken(value: string): boolean {
   return true;
 }
 
-const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
-
 /**
  * Strict ISO 8601 timestamp with explicit offset -> safe UTC ms.
- * Rejects normalized dates (2026-02-30), missing offsets, unsafe or
- * pre-epoch values.
+ * Delegates to the shared selector-rules implementation so the
+ * browser route parser and the server can never disagree.
  */
 export function parseIsoTimestampMs(value: string): number | undefined {
-  const m = ISO_RE.exec(value);
-  if (m === null) return undefined;
-  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
-  const hour = Number(m[4]), minute = Number(m[5]), second = Number(m[6]);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
-    return undefined;
-  }
-  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
-  const d = new Date(utcMs);
-  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day ||
-      d.getUTCHours() !== hour || d.getUTCMinutes() !== minute || d.getUTCSeconds() !== second) {
-    return undefined;
-  }
-  const offset = m[8] as string;
-  let offsetMs = 0;
-  if (offset !== "Z") {
-    const sign = offset.startsWith("-") ? -1 : 1;
-    const oh = Number(offset.slice(1, 3)), om = Number(offset.slice(4, 6));
-    if (oh > 23 || om > 59) return undefined;
-    offsetMs = sign * (oh * 3_600_000 + om * 60_000);
-  }
-  let fracMs = 0;
-  if (m[7] !== undefined) {
-    const digits = m[7].slice(1);
-    fracMs = Number(digits.slice(0, 3).padEnd(3, "0"));
-    // Sub-millisecond precision cannot be represented; reject rather
-    // than silently truncate a stated instant.
-    if (digits.length > 3 && /[1-9]/.test(digits.slice(3))) return undefined;
-  }
-  const result = utcMs - offsetMs + fracMs;
-  if (!Number.isSafeInteger(result) || result < 0) return undefined;
-  return result;
+  return validIsoTimestampMs(value);
 }
 
 export function parseOpaqueIdParam(
@@ -252,17 +220,7 @@ export function encodePageCursor(offset: number): string {
   return Buffer.from(`v1:${offset}`, "utf8").toString("base64url");
 }
 export function decodePageCursor(value: string): number | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 64) return undefined;
-  let text: string;
-  try {
-    text = Buffer.from(value, "base64url").toString("utf8");
-  } catch {
-    return undefined;
-  }
-  const m = /^v1:(0|[1-9][0-9]*)$/.exec(text);
-  if (m === null) return undefined;
-  const n = Number(m[1]);
-  return Number.isSafeInteger(n) ? n : undefined;
+  return decodePageCursorValue(value);
 }
 
 export const PAGE_SIZE = 50;

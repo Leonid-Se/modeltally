@@ -295,6 +295,17 @@ describe("hardening: client static accessibility surface", () => {
     assert.ok(clientSource.includes('props.env.error.code.startsWith("artifact_")'));
   });
 
+  // Regression (live-browser blocker): RouteView must not evaluate
+  // its envelope content eagerly (IIFE child captured the loading
+  // state forever). Content must go through keyed Match/Switch,
+  // and TimeText formatting must avoid the V8 Invalid-option throw.
+  test("RouteView uses keyed Match (no eager IIFE child); TimeText avoids combined Intl styles", () => {
+    assert.equal(clientSource.includes("{(() => {"), false);
+    assert.ok(clientSource.includes("<Match when={envelope()} keyed>"));
+    assert.ok(clientSource.includes("formatLocalWithZone"));
+    assert.equal(clientSource.includes('timeZoneName: "short",\n  });'), false);
+  });
+
   test("status conveyed as text badges; unknown codes fall back to a generic message", () => {
     assert.ok(clientSource.includes('class="badge"'));
     assert.ok(clientSource.includes("completeness"));
