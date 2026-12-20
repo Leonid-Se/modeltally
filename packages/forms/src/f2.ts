@@ -38,6 +38,22 @@ function safeMs(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
 
+/**
+ * Display-safe catalog identifier: bounded, no controls, backslashes,
+ * URL schemes or leading path markers. Slash-containing model ids
+ * stay valid; path-like hostile ids are dropped, never echoed.
+ */
+function safeDisplayId(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0 || value.length > 256) return undefined;
+  if (value !== value.trim() || value.includes("\\") || value.includes("://")) return undefined;
+  if (value.startsWith("/") || value.startsWith("~")) return undefined;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return undefined;
+  }
+  return value;
+}
+
 export function eraOfModel(model: CatalogModel | undefined): "free" | "paid" | "unknown" {
   if (model === undefined || model.multiplierUnknown === true) return "unknown";
   if (model.rates.length === 0) return "unknown";
@@ -123,6 +139,9 @@ export function buildModelList(
   for (const snap of inputs.latestSnapshots) {
     for (const m of snap.models) {
       if (sel.provider !== undefined && m.providerId !== sel.provider) continue;
+      if (safeDisplayId(m.providerId) === undefined || safeDisplayId(m.modelId) === undefined) {
+        continue;
+      }
       const key = `${m.providerId}\u0000${m.modelId}`;
       if (!byKey.has(key)) {
         byKey.set(key, {
@@ -218,6 +237,7 @@ function buildAliases(
   }
   const byAlias = new Map<string, ModelAliasView>();
   const addEntry = (alias: string) => {
+    if (safeDisplayId(alias) === undefined) return;
     const owners = ownersByAlias.get(alias) ?? new Set<string>();
     byAlias.set(alias, {
       alias,
@@ -231,7 +251,7 @@ function buildAliases(
       for (const alias of m.aliases) addEntry(alias);
     }
   }
-  if (claimantsOfModel.size > 0) {
+  if (claimantsOfModel.size > 0 && safeDisplayId(model) !== undefined) {
     byAlias.set(model, {
       alias: model,
       ambiguous: claimantsOfModel.size > 1,

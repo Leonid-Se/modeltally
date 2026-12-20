@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { T0, DAY, DEVICE, PLAN_ID, PV1, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { T0, DAY, NOW, DEVICE, PLAN_ID, PV1, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 
 describe("F4 plan, windows and limits", () => {
   test("episodes, gaps, plan windows with pace, denominators, eras", async () => {
@@ -287,6 +287,44 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       await started.close();
       readPort.close();
     }
+  });
+
+  test("unknown stored kind text is invalid/omitted, never coerced to subscription", async () => {
+    // The current schema CHECKs kind, so a bogus value can only be
+    // exercised at the projection boundary (defense in depth for
+    // rows a future writer might produce): build the plan view
+    // directly with the facade's invalid-kind marker present.
+    const { buildPlan } = await import("../../packages/forms/src/f4.js");
+    const env = buildPlan(NOW, {
+      facts: [],
+      snapshots: [],
+      plans: [{
+        id: PLAN_ID,
+        providerId: "opencode-go",
+        tierKey: "go",
+        versions: [{
+          id: PV1,
+          version: 1,
+          monthlyPriceUsdMicros: 1_000_000n as never,
+          effectiveFromMs: T0,
+          kind: "bogus-kind" as never,
+          tierKey: "go",
+          windows: [{
+            key: "rolling", kind: "fixed", lengthMs: 18_000_000, anchorMs: T0, capPercent: 20,
+          }],
+        }],
+      }],
+      invalidPlanVersionIds: [PV1],
+      invalidPriceVersionIds: [],
+      invalidKindVersionIds: [PV1],
+      residuals: [],
+      deviceId: DEVICE,
+    }, { kind: "ok", asOfMs: NOW });
+    assert.equal(env.data?.episodes.data?.length, 0);
+    assert.equal(env.data?.windows.completeness, "unknown");
+    const body = JSON.stringify(env);
+    assert.equal(body.includes("bogus-kind"), false);
+    assert.equal(body.includes("derived_from_provider_resetsAt"), false);
   });
 
   test("rules page cursor walks all rows; garbage cursor is invalid_selector without echo", async () => {

@@ -270,6 +270,20 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       plain.readPort.close();
     }
 
+    const defaultLayer = await startForms(sidecarPath, {
+      privacy: { default: "shadow" },
+    });
+    try {
+      const cardDefault = await getJson(defaultLayer.started.origin,
+        "/api/v1/models/opencode-go/model-a");
+      // An owner default layer is still an owner declaration.
+      assert.equal(cardDefault.env.data.privacy.data.policySource, "owner");
+      assert.equal(cardDefault.env.data.privacy.data.appliedLevel, "shadow");
+    } finally {
+      await defaultLayer.started.close();
+      defaultLayer.readPort.close();
+    }
+
     const layered = await startForms(sidecarPath, {
       privacy: { groups: { "ZDR+": "deny" } },
     });
@@ -382,6 +396,10 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       assert.equal(r.status, 200);
       const observations = r.env.data.observations;
       assert.ok(observations.data !== undefined);
+      // The corrupt percent is disclosed, not silently dropped (nit 1).
+      assert.equal(observations.completeness, "partial");
+      assert.ok(observations.unknown.some((u: any) =>
+        u.code === "observations" && u.reason === "invalid_data"));
       const wins = observations.data.residualObservations[0].windows;
       assert.equal(wins.length, 1);
       assert.equal("usedPercent" in wins[0], false);

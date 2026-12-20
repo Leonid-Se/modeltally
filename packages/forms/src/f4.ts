@@ -146,6 +146,7 @@ export function buildPlan(
   });
 
   const invalidPriceVersions = new Set(inputs.invalidPriceVersionIds);
+  const invalidKindVersions = new Set(inputs.invalidKindVersionIds);
 
   // Episodes. A broken stored price is omitted (never shown as a
   // free 0) and marks the episodes section partial below.
@@ -153,6 +154,10 @@ export function buildPlan(
   let episodeInvalidPrice = false;
   for (const { plan, version } of episodes) {
     if (!isOpaqueId(version.id) || !isOpaqueId(plan.id)) continue;
+    // Unknown stored kind text: omit the episode entirely (the
+    // length mismatch below marks the section partial); never
+    // relabel it as a subscription.
+    if (invalidKindVersions.has(version.id)) continue;
     const providerTok = safeToken(plan.providerId);
     const tierTok = safeToken(version.tierKey);
     if (providerTok === undefined || tierTok === undefined || !safeMs(version.effectiveFromMs)) continue;
@@ -417,7 +422,9 @@ export function buildPlan(
           : undefined;
       eraViews.push({
         eraId: `${providerTok}/${modelTok}/${row.planVersionId ?? "unattributed"}`,
-        kind: row.kind === "unknown" ? "unknown" : row.kind,
+        kind: row.planVersionId !== undefined && invalidKindVersions.has(row.planVersionId)
+          ? "unknown"
+          : row.kind === "unknown" ? "unknown" : row.kind,
         ...(row.quotaSharePercentScaled !== undefined
           ? { ownShare: percent(row.quotaSharePercentScaled) } : {}),
         ...(row.counterfactual?.sharePercentScaled !== undefined

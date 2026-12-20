@@ -481,7 +481,10 @@ alongside clearly marked current host status and recommendation evidence.
   limited-region flag, provenance, the applied level (`advise`/`shadow`/
   `deny`), its policy source and any demotion reasons. Any applied level
   uses today's policy, labelled as such; built-in `UNK` is `deny`, though
-  owner policy may differ. Missing attributes never imply permission.
+  owner policy may differ. Explicit and default owner layers both
+  surface as `policySource: "owner"`; a `most_numerous` inference is
+  not an owner declaration for the model and surfaces as `"unknown"`.
+  Missing attributes never imply permission.
 - Host-allowed: true / false (`not_in_host_catalog`) / unreported. Show
   it first, independently of price or outcome rows, only from the same
   server's actual host catalog for the applicable context. Standalone v1

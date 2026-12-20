@@ -184,8 +184,12 @@ function buildIdentitySection(
       ...(safeMs(d.lastActivityMs) ? { lastActivityMs: d.lastActivityMs } : {}),
     });
   }
+  // This installation first, imported devices by id, and the
+  // unattributed aggregate always last (never sorted as "").
+  const deviceRank = (d: DeviceSeenView): number =>
+    d.deviceId === undefined ? 2 : d.deviceId === inputs.deviceId ? 0 : 1;
   devices.sort((a, b) =>
-    (a.deviceId === inputs.deviceId ? 0 : 1) - (b.deviceId === inputs.deviceId ? 0 : 1) ||
+    deviceRank(a) - deviceRank(b) ||
     String(a.deviceId ?? "").localeCompare(String(b.deviceId ?? "")));
   const subscriptions: SubscriptionLabelView[] = identity.subscriptions.map((s) => ({
     provider: s.provider,
@@ -330,7 +334,8 @@ function buildObservationsSection(
       : [],
   });
   const unknowns = [
-    ...(skipped > 0 ? [makeUnknown("observations", "invalid_data")] : []),
+    ...(skipped > 0 || inputs.residualPercentInvalid
+      ? [makeUnknown("observations", "invalid_data")] : []),
     // Bounded lists: an over-limit population is disclosed as
     // partial, never presented as a complete known list.
     ...(inputs.truncated.catalogObservations || inputs.truncated.interpretations ||

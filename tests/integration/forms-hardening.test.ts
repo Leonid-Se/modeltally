@@ -1,0 +1,250 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { request } from "node:http";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
+import type { CatalogSnapshot } from "../../src/core/catalog.js";
+import { validateViewEnvelope } from "../../packages/forms/src/envelope.js";
+import {
+  NOW, getJson, seedMain, startForms, tmpRoot,
+} from "../helpers/formsSeed.js";
+
+const HOSTILE_FORBIDDEN = [
+  "SECRET_RAW",
+  "SECRET_SOURCE_URL",
+  "SECRET_REASON",
+  "SECRET_STATUS",
+  "SECRET_SCOPE",
+  "SECRET_VALUE",
+  "SECRET_EVIDENCE_ID",
+  "SECRET_ALIAS_TOKEN",
+  "SECRET\\model-path",
+  "sess-secret",
+  "rawhash-secret",
+  "evil-kind-SECRET",
+];
+
+function seedHostileSnapshot(sidecarPath: string): void {
+  const snapshot: CatalogSnapshot = {
+    id: "snap-hostile-001" as never,
+    sourceKind: "zen",
+    sourceUrl: "https://example.invalid/zen?token=SECRET_SOURCE_URL_HOSTILE",
+    fetchedAtMs: NOW - 1000,
+    lastSeenAtMs: NOW - 1000,
+    contentHash: "hostile-hash",
+    models: [
+      {
+        providerId: "opencode",
+        modelId: "zen-model",
+        // Path-like hostile alias: display filtering must drop it.
+        aliases: ["/home/user/SECRET_ALIAS_TOKEN/file"],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 0n as never, tierMinContextTokens: 0,
+        }],
+        timeMultipliers: [],
+        privacy: { training: false, zdr: true },
+      },
+      {
+        providerId: "opencode",
+        modelId: "C:\\SECRET\\model-path",
+        aliases: [],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 0n as never, tierMinContextTokens: 0,
+        }],
+        timeMultipliers: [],
+      },
+    ],
+  };
+  const opened = openSidecar(sidecarPath, { create: true });
+  try {
+    opened.database.transaction((tx) => {
+      opened.store.saveSnapshot(tx, snapshot);
+    });
+  } finally {
+    opened.database.close();
+  }
+}
+
+interface RawResponse {
+  readonly status: number;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly body: string;
+}
+
+function rawRequest(port: number, opts: {
+  readonly method?: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+}): Promise<RawResponse> {
+  return new Promise((resolvePromise, reject) => {
+    const req = request({
+      host: "127.0.0.1",
+      port,
+      method: opts.method ?? "GET",
+      path: opts.path,
+      headers: opts.headers ?? {},
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolvePromise({
+        status: res.statusCode ?? 0,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString("utf8"),
+      }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+const SWEEP_PATHS = [
+  "/api/v1/quota",
+  "/api/v1/spend",
+  "/api/v1/spend?section=fact&id=fact-a-paid0001",
+  "/api/v1/spend?section=fact&id=missingfact1",
+  "/api/v1/models",
+  "/api/v1/models/opencode-go/model-a",
+  "/api/v1/models/opencode/zen-model",
+  "/api/v1/models/opencode/C%3A%5CSECRET%5Cmodel-path",
+  "/api/v1/plan",
+  "/api/v1/rules",
+  "/api/v1/rules/rule-imported-0001",
+  "/api/v1/rules/rule-unsupported1",
+  "/api/v1/status",
+  "/api/v1/status?section=observations",
+  "/api/v1/status?section=catalog&id=missing-snap-0001",
+  "/api/v1/transfer",
+  "/api/v1/transfer?section=export",
+  "/api/v1/transfer?section=import&id=notpicked1",
+  "/api/v1/models?page=garbage999",
+  "/api/v1/rules?stored=bogus999&inEffect=maybe999",
+];
+
+describe("hardening: hostile redaction and envelope invariants", () => {
+  test("no forbidden values or paths on any route; every envelope valid", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    seedHostileSnapshot(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      for (const path of SWEEP_PATHS) {
+        const r = await getJson(started.origin, path);
+        for (const forbidden of HOSTILE_FORBIDDEN) {
+          assert.equal(r.body.includes(forbidden), false,
+            `${path} leaked ${forbidden}`);
+        }
+        assert.equal(r.body.includes(root), false, `${path} leaked a filesystem path`);
+        assert.equal(validateViewEnvelope(r.env), true, `${path} envelope invalid`);
+      }
+      // Hostile catalog entries are dropped, never listed.
+      const list = await getJson(started.origin, "/api/v1/models");
+      const models = list.env.data.items.data.map((m: any) => m.model);
+      assert.equal(models.includes("zen-model"), true);
+      assert.ok(models.every((m: string) => !m.includes("SECRET")));
+
+      // Copied commands use placeholders only (spend audit command).
+      const fact = await getJson(started.origin, "/api/v1/spend?section=fact&id=fact-a-paid0001");
+      const audit = fact.env.data.detail.data.auditCommand as string;
+      assert.ok(audit.includes("--sidecar <sidecar>"));
+      assert.equal(audit.includes(root), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("GET-only on every resource family; HEAD included in 405 with Allow: GET", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const resources = [
+        "/api/v1/quota", "/api/v1/spend", "/api/v1/models",
+        "/api/v1/models/opencode-go/model-a", "/api/v1/plan",
+        "/api/v1/rules", "/api/v1/rules/rule-imported-0001",
+        "/api/v1/status", "/api/v1/status?section=counts",
+        "/api/v1/transfer", "/api/v1/transfer?section=import&id=x1",
+        "/",
+      ];
+      for (const path of resources) {
+        for (const method of ["POST", "PUT", "DELETE", "HEAD", "PATCH"]) {
+          const r = await rawRequest(started.port, { method, path });
+          assert.equal(r.status, 405, `${method} ${path}`);
+          assert.equal(r.headers["allow"], "GET", `${method} ${path}`);
+        }
+      }
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("transport: foreign Host/Origin rejected, no CORS, no-store, framing denied", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      for (const path of ["/api/v1/transfer", "/api/v1/models", "/api/v1/status"]) {
+        const res = await fetch(`${started.origin}${path}`, {
+          headers: { Origin: "http://evil.example" },
+        });
+        assert.equal(res.status, 403, path);
+        await res.text();
+      }
+      const foreignHost = await rawRequest(started.port, {
+        path: "/api/v1/transfer",
+        headers: { host: "evil.example:1234" },
+      });
+      assert.equal(foreignHost.status, 403);
+
+      const ok = await fetch(`${started.origin}/api/v1/transfer`);
+      assert.equal(ok.status, 200);
+      assert.match(ok.headers.get("cache-control") ?? "", /no-store/);
+      assert.equal(ok.headers.get("x-frame-options"), "DENY");
+      assert.equal(ok.headers.get("access-control-allow-origin"), null);
+      await ok.text();
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+});
+
+describe("hardening: client static accessibility surface", () => {
+  const clientSource = readFileSync(
+    join(process.cwd(), "packages/forms/client/src/main.tsx"), "utf8",
+  );
+
+  test("one h1, landmarks, breadcrumb nav, focus management, no modal traps", () => {
+    assert.equal((clientSource.match(/<h1[\s>]/g) ?? []).length, 1);
+    assert.ok(clientSource.includes('aria-label="Primary"'));
+    assert.ok(clientSource.includes("<main"));
+    assert.ok(clientSource.includes('aria-label="Breadcrumb"'));
+    assert.ok(clientSource.includes("mainEl?.focus"));
+    assert.equal(clientSource.includes('role="dialog"'), false);
+    assert.equal(clientSource.includes("innerHTML"), false);
+  });
+
+  test("status conveyed as text badges; unknown codes fall back to a generic message", () => {
+    assert.ok(clientSource.includes('class="badge"'));
+    assert.ok(clientSource.includes("completeness"));
+    assert.ok(clientSource.includes('?? "Unavailable."'));
+    // Cross-form links go through buildHash with fixed params.
+    for (const target of [
+      'buildHash(["status"], { section: "observations" })',
+      'buildHash(["status"], { section: "catalog" })',
+      'buildHash(["transfer"])',
+      'buildHash(["transfer"], {',
+    ]) {
+      assert.ok(clientSource.includes(target), `missing validated link builder: ${target}`);
+    }
+  });
+});

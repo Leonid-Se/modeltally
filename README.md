@@ -212,6 +212,10 @@ modeltally forms serve --sidecar <sidecar-db> --db <opencode-db> [--port N]
 - `--port` defaults to `0` (OS-assigned free port). The browser cannot
   choose paths or another server; all writes (approval, trust, import,
   export, backup) stay explicit CLI operations.
+- Accessibility: hash deep links restore validated views on
+  Back/Forward, every route is keyboard reachable with visible focus,
+  status is always conveyed in text (never color alone), and there
+  are no modal-only paths to data.
 - Optional transfer previews: repeatable
   `--transfer <id>=<path>` (a v2/v3 export envelope `.json`) and
   `--report <id>=<path>` (a CLI import success report `.json`). Ids are

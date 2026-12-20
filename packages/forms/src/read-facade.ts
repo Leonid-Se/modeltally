@@ -157,6 +157,8 @@ export interface StatusReadInputs {
     readonly payloadBlobs: boolean;
     readonly launches: boolean;
   };
+  /** A stored residual percent was not an integer string (omitted). */
+  readonly residualPercentInvalid: boolean;
   readonly catalogObservations: readonly CatalogObservationRow[];
   readonly interpretations: readonly InterpretationRow[];
   readonly residualObservations: readonly ResidualObservationRow[];
@@ -198,6 +200,8 @@ export interface PlanReadInputs {
   readonly invalidPlanVersionIds: readonly string[];
   /** Versions whose stored monthly price is not a valid non-negative integer string. */
   readonly invalidPriceVersionIds: readonly string[];
+  /** Versions whose stored kind text is not subscription|free_period. */
+  readonly invalidKindVersionIds: readonly string[];
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
 }
@@ -308,9 +312,11 @@ function lenientPlans(
   readonly plans: Plan[];
   readonly invalidPlanVersionIds: string[];
   readonly invalidPriceVersionIds: string[];
+  readonly invalidKindVersionIds: string[];
 } {
   const invalid = new Set<string>();
   const invalidPrice = new Set<string>();
+  const invalidKind = new Set<string>();
   const plans: Plan[] = [];
   for (const p of queryAll(tx, "SELECT id, provider_id, tier_key FROM plan ORDER BY id")) {
     const planId = String(p["id"]);
@@ -352,6 +358,13 @@ function lenientPlans(
         }
       }
       const kindRaw = v["kind"] == null ? "subscription" : String(v["kind"]);
+      // Unknown kind text is never coerced to subscription: the
+      // version is marked invalid (windows block invalid, episode
+      // omitted downstream) instead of being relabelled.
+      if (kindRaw !== "subscription" && kindRaw !== "free_period") {
+        invalidKind.add(versionId);
+        invalid.add(versionId);
+      }
       const priceRaw = String(v["monthly_price_usd_micros"] ?? "");
       // A broken price is omitted downstream (never coerced to a
       // free 0); the placeholder below is flagged per version.
@@ -379,6 +392,7 @@ function lenientPlans(
     plans,
     invalidPlanVersionIds: [...invalid],
     invalidPriceVersionIds: [...invalidPrice],
+    invalidKindVersionIds: [...invalidKind],
   };
 }
 
@@ -509,6 +523,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           "SELECT observation_id, window_key, percent_scaled, resets_at, status FROM residual_window",
         );
         const windowsByObs = new Map<string, LatestResidualWindowRow[]>();
+        let residualPercentInvalid = false;
         for (const w of windowRows) {
           const obsId = String(w["observation_id"]);
           const list = windowsByObs.get(obsId) ?? [];
@@ -520,6 +535,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
               percentScaled = BigInt(String(w["percent_scaled"]));
             } catch {
               percentScaled = undefined;
+              residualPercentInvalid = true;
             }
           }
           list.push({
@@ -606,6 +622,9 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         }
         // Bounded lists below are LIMITed; compare full table counts
         // so an overflow is disclosed as partial, never as complete.
+        // Counts run on every status read (not only at the limit)
+        // because fetched lengths are post-filter: a table can exceed
+        // its limit while invalid rows keep the kept list shorter.
         const tableCount = (table: string): number =>
           safeCount(queryAll(tx, `SELECT COUNT(*) AS c FROM ${table}`)[0]?.["c"]);
         const truncated = {
@@ -702,6 +721,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             .sort((a, b) => String(a.deviceId).localeCompare(String(b.deviceId))),
           unattributedActivity,
           truncated,
+          residualPercentInvalid,
           identityRaw: options.identityRaw,
           retentionSettings,
         };
@@ -730,13 +750,15 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
       const current = opened;
       return current.database.transaction((tx): PlanReadInputs => {
-        const { plans, invalidPlanVersionIds, invalidPriceVersionIds } = lenientPlans(tx);
+        const { plans, invalidPlanVersionIds, invalidPriceVersionIds, invalidKindVersionIds } =
+          lenientPlans(tx);
         return {
           facts: current.store.listPricedFacts(tx),
           snapshots: current.store.listSnapshots(tx),
           plans,
           invalidPlanVersionIds,
           invalidPriceVersionIds,
+          invalidKindVersionIds,
           residuals: current.store.listLatestResidualWindows(tx),
           deviceId: current.store.deviceId(tx) ?? undefined,
         };
