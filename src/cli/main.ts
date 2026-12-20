@@ -22,7 +22,12 @@ import { runIngest } from "../core/ingest.js";
 import { runPricing } from "../core/pricing-run.js";
 import { summarizeUnknownLines } from "../core/pricing.js";
 import { diffSnapshots, isSnapshotStale } from "../core/catalog.js";
-import { buildTariffReport } from "../core/tariff-report.js";
+import { buildTariffReportFromInputs } from "../core/tariff-report-read.js";
+import {
+  buildReportWindowSpecs,
+  mondayAnchorMs,
+  resolveReportTier,
+} from "../core/report-read.js";
 import { validateImportedTariffRule } from "../core/tariff-rules.js";
 import {
   policyForProvider,
@@ -49,7 +54,7 @@ import {
   tightestWindow,
   windowPace,
 } from "../core/plan.js";
-import { latestPlanVersionAt, windowInterval, type WindowSpec } from "../domain/plans.js";
+import { windowInterval } from "../domain/plans.js";
 import {
   buildExportEnvelope,
   verifyExportEnvelope,
@@ -564,13 +569,6 @@ function runSignalsCompute(
   });
 }
 
-function mondayAnchorMs(atMs: number): number {
-  const d = new Date(atMs);
-  const day = d.getUTCDay();
-  const diff = (day + 6) % 7;
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - diff);
-}
-
 const USAGE = `modeltally — usage accounting for OpenCode (phase 0)
 
 Commands:
@@ -812,43 +810,11 @@ async function main(): Promise<void> {
       const data = opened.database.transaction((tx) =>
         opened.store.tariffReportInputs(tx, revisionId as string, asOfMs),
       );
-      const visibleFacts = data.facts.filter((fact) =>
-        (clock === "accepted" ? fact.acceptedAtMs : fact.recordedAtMs) <= asOfMs);
-      const usage =
-        visibleFacts.some((f) => f.basis !== "no_usage")
-          ? ("positive" as const)
-          : visibleFacts.length > 0
-            ? ("none" as const)
-            : ("unknown" as const);
-      const nums = <T,>(values: readonly (T | undefined)[]): T[] =>
-        values.filter((v): v is T => v !== undefined);
-      const before = nums(data.boundary.map((b) => b.observedBeforeMs));
-      const after = nums(data.boundary.map((b) => b.observedAfterMs));
-      const official = nums(data.boundary.filter((b) => b.method === "official")
-        .map((b) => b.claimedEffectiveAtMs));
-      const officialDates = nums(data.boundary.filter((b) => b.method === "official")
-        .map((b) => b.claimedEffectiveDate));
-      const clockQualities = data.boundary.flatMap((b) => b.clockQualities);
-      const report = buildTariffReport({
+      const report = buildTariffReportFromInputs({
         revisionId: revisionId as string,
         asOfMs,
         clock,
-        facts: data.facts.map((f) => ({ ...f, id: f.factId })),
-        boundary: {
-          ...(before.length > 0 ? { observedBeforeMs: Math.max(...before) } : {}),
-          ...(after.length > 0 ? { observedAfterMs: Math.min(...after) } : {}),
-          ...(official.length > 0 ? { officialExactMs: official } : {}),
-          ...(officialDates.length > 0 ? { officialDates } : {}),
-          ...(data.launch !== undefined ? { launch: data.launch } : {}),
-          modelUsedInInterval: usage === "positive",
-          // A confirmed client refresh supplies a scoped launch fallback.
-          // Without it or an official date, local brackets alone are insufficient.
-          hiddenChangesPossible: official.length === 0 && officialDates.length === 0 &&
-            !(data.launch?.covered && data.launch.refreshConfirmed),
-          clockReliable: clockQualities.every((quality) => quality === "reliable"),
-          allowMidpoint: false,
-        },
-        usage,
+        inputs: data,
         ...(callTimeMs !== undefined ? { callTimeMs } : {}),
       });
       print(report);
@@ -1158,12 +1124,9 @@ async function main(): Promise<void> {
       // Latest plan version effective now for the Go provider:
       // report denominators/reconcile are Go-scoped, so another
       // provider's more recent plan must never supply the tier.
-      const version: Plan["versions"][number] | undefined = latestPlanVersionAt(
-        data.plans.filter((p) => p.providerId === "opencode-go"),
-        now,
-      )?.version;
-      const tierAssumed = flag(args, "tier") === undefined && version === undefined;
-      const tier = flag(args, "tier") ?? version?.tierKey ?? "go";
+      const { tier, tierAssumed, version } = resolveReportTier(
+        data.plans, flag(args, "tier"), now,
+      );
       const coverage: Coverage = {
         devicesIncluded: [...new Set(data.facts.map((fact) => fact.deviceId))].sort(),
         complete: hasFlag(args, "coverage-complete"),
@@ -1197,32 +1160,13 @@ async function main(): Promise<void> {
 
       // Window specs: stored plan wins; otherwise derive grids from
       // provider resetsAt (labelled); otherwise all-history (labelled).
-      const resetsOf = (key: string) =>
-        provider?.windows.find((w) => w.key === key)?.resetsAtMs;
-      let specs: readonly WindowSpec[];
-      let basis: string;
-      if (version !== undefined && version.windows.length > 0) {
-        specs = version.windows;
-        basis = "plan";
-      } else if (provider !== undefined) {
-        specs = [
-          { key: "rolling", kind: "fixed", lengthMs: 5 * 3600_000, anchorMs: resetsOf("rolling") ?? now, capPercent: 20 },
-          { key: "weekly", kind: "fixed", lengthMs: 7 * 24 * 3600_000, anchorMs: resetsOf("weekly") ?? mondayAnchorMs(now), capPercent: 50 },
-          { key: "monthly", kind: "calendarMonthly", anchorMs: resetsOf("monthly") ?? now, capPercent: 100 },
-        ];
-        basis = "derived_from_provider_resetsAt";
-      } else {
-        specs = [{ key: "monthly", kind: "calendarMonthly", anchorMs: now, capPercent: 100 }];
-        basis = "all_history_no_plan";
-      }
-      // Rolling grid anchored at the provider's actual rolling reset
-      // when known (plan-set time is not a provider window boundary).
-      const rollingReset = resetsOf("rolling");
-      if (rollingReset !== undefined) {
-        specs = specs.map((s) =>
-          s.key === "rolling" ? { ...s, anchorMs: rollingReset } : s,
-        );
-      }
+      const resetsByKey: Record<string, number | undefined> = {};
+      for (const w of provider?.windows ?? []) resetsByKey[w.key] = w.resetsAtMs;
+      const { specs, basis } = buildReportWindowSpecs({
+        version, resetsByKey,
+        hasProviderSnapshot: provider !== undefined,
+        nowMs: now,
+      });
 
       const computedByWindow: Record<string, bigint> = {};
       const windowRows: Array<Record<string, unknown>> = [];

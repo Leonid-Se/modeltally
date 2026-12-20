@@ -285,3 +285,123 @@ export interface StatusShellData {
   readonly source: Section<SourceStatusData>;
   readonly sidecar: Section<SidecarStatusData>;
 }
+
+// --- F1 quota/spend (design §4.6). ---
+export type PricingBasis = "at_time" | "retroactive_estimate" | "fallback_assumption" | "no_usage";
+export type FundedClock = "accepted" | "recorded";
+export interface PercentInterval {
+  readonly lower: Percent;
+  readonly upperExclusive: Percent;
+}
+
+export interface ResidualWindowView {
+  readonly accountScope: string;
+  readonly windowKey: string;
+  readonly observationId: OpaqueId;
+  readonly observedAtMs: number;
+  readonly status: "ok" | "unknown";
+  readonly usedPercent?: Percent;
+  readonly resetsAtMs?: number;
+  readonly resetPassed?: boolean;
+}
+export interface ReconciliationRowView {
+  readonly accountScope: string;
+  readonly windowKey: string;
+  readonly observationId?: OpaqueId;
+  readonly status: "provisional" | "incomparable" | "computed_only";
+  readonly computed?: Percent;
+  readonly reported?: Percent;
+  readonly reportedInterval?: PercentInterval;
+  readonly delta?: PercentDelta;
+  readonly verdict?: "within_2pp" | "outside_2pp";
+}
+export interface QuotaData {
+  readonly windows: Section<readonly ResidualWindowView[]>;
+  readonly reconciliation: Section<readonly ReconciliationRowView[]>;
+}
+
+export interface SpendPeriodView {
+  readonly clock: "message_time";
+  readonly fromMs?: number;
+  readonly toMs: number;
+}
+export interface SpendGroupView {
+  readonly groupBy: "window" | "model" | "provider" | "basis";
+  readonly key: string;
+  readonly amount?: ExactCost;
+  readonly facts: Count;
+  readonly completeness: "full" | "partial";
+  readonly provenance: Provenance;
+}
+export interface SpendModelShareView {
+  readonly provider: string;
+  readonly model: string;
+  readonly amount?: ExactCost;
+  readonly share?: Percent;
+}
+export interface SpendListData {
+  readonly period: SpendPeriodView;
+  readonly knownSubtotal?: ExactCost;
+  readonly groups: readonly SpendGroupView[];
+  readonly models: readonly SpendModelShareView[];
+}
+export interface FactLineView {
+  readonly kind: TokenKind;
+  readonly quantityUnit: TokenUnit;
+  readonly count: Count;
+  readonly rate?: ListRate;
+  readonly amount?: ExactCost;
+}
+export type BoundaryReasonCode =
+  | "invalid_time" | "clock_or_interval" | "hidden_changes"
+  | "conflicting_evidence" | "evidence_outside_interval"
+  | "insufficient_evidence" | "unknown";
+export interface TariffReportView {
+  readonly asOfMs: number;
+  readonly clock: FundedClock;
+  readonly boundary:
+    | {
+        readonly status: "resolved";
+        readonly date: string;
+        readonly provenance: "official" | "event" | "launch" | "estimate";
+        readonly precision?: "date";
+      }
+    | { readonly status: "unknown"; readonly reason: BoundaryReasonCode };
+  readonly projection:
+    | { readonly status: "selected"; readonly basis: PricingBasis; readonly factId: OpaqueId }
+    | { readonly status: "unknown"; readonly reason: "no_fact" | "invalid_graph" | "conflict" | "invalid_basis" };
+  readonly label?: {
+    readonly date: string;
+    readonly provenance: "official" | "event" | "launch" | "estimate";
+    readonly precision?: "date";
+  };
+  readonly newTariffApplies?: boolean;
+}
+export interface SpendFactDetailData {
+  readonly section: "fact";
+  readonly factId: OpaqueId;
+  readonly revisionId: OpaqueId;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly variant?: string;
+  readonly pricingBasis: PricingBasis;
+  readonly completeness: "full" | "partial";
+  readonly knownSubtotal?: ExactCost;
+  readonly unknownDimensions: readonly DimensionCode[];
+  readonly lines: readonly FactLineView[];
+  readonly tariffReport: Section<TariffReportView>;
+  readonly auditCommand?: string;
+}
+export interface SpendUnpricedDetailData {
+  readonly section: "revision";
+  readonly revisionId: OpaqueId;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly variant?: string;
+  readonly state: "unpriced";
+  readonly tariffReport: Section<TariffReportView>;
+}
+export type SpendDetailData = SpendFactDetailData | SpendUnpricedDetailData;
+export type SpendResponseData =
+  | { readonly list: Section<SpendListData> }
+  | { readonly detail: Section<SpendDetailData> };

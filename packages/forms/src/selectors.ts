@@ -139,3 +139,120 @@ export function parseStatusSelectors(params: ReadonlyMap<string, string>): Statu
 }
 
 export { spendQueryComboValid, transferQueryComboValid };
+
+const SPEND_KEYS = ["from", "to", "provider", "model", "device", "basis", "section", "id", "asOf", "clock"] as const;
+const PRICING_BASES = ["at_time", "retroactive_estimate", "fallback_assumption", "no_usage"] as const;
+
+export type SpendSelectors =
+  | {
+      readonly kind: "list";
+      readonly fromMs?: number;
+      readonly toMs: number;
+      readonly provider?: string;
+      readonly model?: string;
+      readonly device?: string;
+      readonly basis?: string;
+    }
+  | {
+      readonly kind: "detail";
+      readonly section: "fact" | "revision";
+      readonly id: OpaqueId;
+      readonly asOfMs?: number;
+      readonly clock: "accepted" | "recorded";
+    }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+function comboInvalidField(params: ReadonlyMap<string, string>): SelectorField {
+  if (params.has("id") && !params.has("section")) return "id";
+  if (params.has("section") && !params.has("id")) return "id";
+  const section = params.get("section");
+  if (section !== undefined && section !== "fact" && section !== "revision") return "section";
+  if (!params.has("section")) {
+    if (params.has("clock")) return "clock";
+    if (params.has("asOf")) return "asOf";
+  }
+  if (section !== undefined) {
+    for (const k of ["from", "to", "provider", "model", "device", "basis"]) {
+      if (params.has(k)) return fieldForKey(k);
+    }
+  }
+  return "selector";
+}
+
+export function parseSpendSelectors(
+  params: ReadonlyMap<string, string>,
+  nowMs: number,
+): SpendSelectors {
+  const unknown = firstUnknownKey(params, SPEND_KEYS);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const record: Record<string, string> = {};
+  for (const [k, v] of params) record[k] = v;
+  if (!spendQueryComboValid(record)) {
+    return { kind: "invalid", field: comboInvalidField(params) };
+  }
+  const section = params.get("section");
+  if (section !== undefined) {
+    const id = parseOpaqueIdParam(params, "id");
+    if (!id.ok) return { kind: "invalid", field: id.field };
+    let asOfMs: number | undefined;
+    const asOf = params.get("asOf");
+    if (asOf !== undefined) {
+      asOfMs = parseIsoTimestampMs(asOf);
+      if (asOfMs === undefined) return { kind: "invalid", field: "asOf" };
+    }
+    const clockRaw = params.get("clock");
+    if (clockRaw !== undefined && clockRaw !== "accepted" && clockRaw !== "recorded") {
+      return { kind: "invalid", field: "clock" };
+    }
+    return {
+      kind: "detail",
+      section: section as "fact" | "revision",
+      id: id.value,
+      ...(asOfMs !== undefined ? { asOfMs } : {}),
+      clock: (clockRaw as "accepted" | "recorded" | undefined) ?? "accepted",
+    };
+  }
+  let fromMs: number | undefined;
+  const from = params.get("from");
+  if (from !== undefined) {
+    fromMs = parseIsoTimestampMs(from);
+    if (fromMs === undefined) return { kind: "invalid", field: "from" };
+  }
+  let toMs = nowMs;
+  const to = params.get("to");
+  if (to !== undefined) {
+    const parsedTo = parseIsoTimestampMs(to);
+    if (parsedTo === undefined) return { kind: "invalid", field: "to" };
+    toMs = parsedTo;
+  }
+  if (fromMs !== undefined && fromMs >= toMs) return { kind: "invalid", field: "to" };
+  for (const name of ["provider", "model"] as const) {
+    const v = params.get(name);
+    if (v !== undefined && !isBoundedToken(v)) return { kind: "invalid", field: name };
+  }
+  const device = params.get("device");
+  if (device !== undefined && !isOpaqueId(device)) return { kind: "invalid", field: "device" };
+  const basis = params.get("basis");
+  if (basis !== undefined && !(PRICING_BASES as readonly string[]).includes(basis)) {
+    return { kind: "invalid", field: "basis" };
+  }
+  return {
+    kind: "list",
+    ...(fromMs !== undefined ? { fromMs } : {}),
+    toMs,
+    ...(params.get("provider") !== undefined ? { provider: params.get("provider") } : {}),
+    ...(params.get("model") !== undefined ? { model: params.get("model") } : {}),
+    ...(device !== undefined ? { device } : {}),
+    ...(basis !== undefined ? { basis } : {}),
+  };
+}
+
+export type QuotaSelectors =
+  | { readonly kind: "ok" }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+export function parseQuotaSelectors(params: ReadonlyMap<string, string>): QuotaSelectors {
+  const first = params.keys().next();
+  if (!first.done) return { kind: "invalid", field: fieldForKey(first.value) };
+  return { kind: "ok" };
+}

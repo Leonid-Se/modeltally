@@ -4,7 +4,10 @@ import {
   buildHash, parseHash,
   type ParsedRoute, type RouteName,
 } from "../../src/routes.js";
-import type { ViewEnvelope } from "../../src/contract.js";
+import type {
+  ExactCost, Percent, PercentDelta, QuotaData, Section, SpendDetailData,
+  SpendListData, SpendResponseData, TariffReportView, ViewEnvelope,
+} from "../../src/contract.js";
 import "./styles.css";
 
 const NAV: readonly { readonly name: RouteName; readonly label: string; readonly href: string }[] = [
@@ -163,10 +166,427 @@ type FetchState =
   | { readonly kind: "envelope"; readonly env: ViewEnvelope<unknown> }
   | { readonly kind: "network_error" };
 
+function formatScaledPercent(scaled: string): string {
+  let value: bigint;
+  try { value = BigInt(scaled); } catch { return scaled; }
+  const sign = value < 0n ? "-" : "";
+  const abs = value < 0n ? -value : value;
+  const whole = abs / 1_000_000n;
+  const frac = (abs % 1_000_000n).toString().padStart(6, "0").replace(/0+$/, "");
+  return `${sign}${whole.toString()}${frac === "" ? "" : `.${frac}`}%`;
+}
+
+function ModelCardLink(props: { readonly provider?: string; readonly model?: string }) {
+  const { provider, model } = props;
+  if (provider === undefined || model === undefined) return null;
+  return <a href={buildHash(["models", provider, model])}>Open model card</a>;
+}
+
+function TimeText(props: { readonly ms: number }) {
+  const d = new Date(props.ms);
+  const iso = d.toISOString();
+  const local = d.toLocaleString(undefined, {
+    dateStyle: "medium", timeStyle: "medium", timeZoneName: "short",
+  });
+  return <time dateTime={iso} title={iso}>{`${local} (${iso})`}</time>;
+}
+
+function ExactAmount(props: { readonly amount?: ExactCost }) {
+  return props.amount !== undefined
+    ? <code>{props.amount.value}</code>
+    : <span>unknown</span>;
+}
+
+function PercentText(props: { readonly value?: Percent }) {
+  return <span>{props.value !== undefined ? formatScaledPercent(props.value.value) : "unknown"}</span>;
+}
+
+function CliCommandsHint() {
+  return (
+    <p>
+      {"Data-producing commands (run on the server, not in the browser): "}
+      <code>modeltally ingest</code>, <code>modeltally price</code>, <code>modeltally sync</code>
+    </p>
+  );
+}
+
+function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
+  const data = () => props.env.data;
+  const windows = () => data()?.windows;
+  const reconciliation = () => data()?.reconciliation;
+  return (
+    <>
+      <EnvelopeMessages env={props.env} />
+      <section aria-label="Last observation">
+        <h2>Last observation</h2>
+        <Show when={windows()?.data !== undefined} fallback={<EnvelopeMessages env={windows() ?? props.env} />}>
+          <Show when={(windows()?.data ?? []).length > 0} fallback={
+            <div class="state-box"><p>No provider observation recorded.</p><CliCommandsHint /></div>
+          }>
+            <table>
+              <caption>Last observed provider windows (stored observations, not live quota)</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Account scope</th>
+                  <th scope="col">Window</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Used (reported)</th>
+                  <th scope="col">Reset</th>
+                  <th scope="col">Observed at</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(windows()?.data ?? []).map((w) => (
+                  <tr>
+                    <td>{w.accountScope}</td>
+                    <td>{w.windowKey}</td>
+                    <td>{w.status}{w.resetPassed === true ? " — reset passed" : ""}</td>
+                    <td><PercentText value={w.usedPercent} /></td>
+                    <td>{w.resetsAtMs !== undefined ? <TimeText ms={w.resetsAtMs} /> : "unknown"}</td>
+                    <td><TimeText ms={w.observedAtMs} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </Show>
+      </section>
+      <section aria-label="Reconcile">
+        <h2>Reconcile</h2>
+        <Show when={reconciliation()?.data !== undefined} fallback={<EnvelopeMessages env={reconciliation() ?? props.env} />}>
+          <Show when={(reconciliation()?.data ?? []).length > 0} fallback={
+            <div class="state-box"><p>No computed comparison is available.</p></div>
+          }>
+            <table>
+              <caption>Computed vs reported percent (provisional in this version; no verdict)</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Account scope</th>
+                  <th scope="col">Window</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Computed</th>
+                  <th scope="col">Reported</th>
+                  <th scope="col">Reported range</th>
+                  <th scope="col">Difference (computed − reported)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(reconciliation()?.data ?? []).map((r) => (
+                  <tr>
+                    <td>{r.accountScope}</td>
+                    <td>{r.windowKey}</td>
+                    <td>{r.status}</td>
+                    <td><PercentText value={r.computed} /></td>
+                    <td><PercentText value={r.reported} /></td>
+                    <td>{r.reportedInterval !== undefined
+                      ? `[${formatScaledPercent(r.reportedInterval.lower.value)}, ${formatScaledPercent(r.reportedInterval.upperExclusive.value)})`
+                      : "unknown"}</td>
+                    <td>{r.delta !== undefined ? formatScaledPercent((r.delta as PercentDelta).value) : "unknown"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </Show>
+      </section>
+    </>
+  );
+}
+
+function boundaryText(boundary: TariffReportView["boundary"] | undefined): string {
+  if (boundary === undefined) return "unknown";
+  if (boundary.status === "resolved") {
+    return `Resolved: ${boundary.date} (${boundary.provenance}${boundary.precision === "date" ? ", date only" : ""})`;
+  }
+  return `Unknown: ${boundary.reason}`;
+}
+
+function ProjectionText(props: { readonly projection: TariffReportView["projection"] }) {
+  const p = props.projection;
+  return p.status === "selected"
+    ? <span>Selected fact <code>{p.factId}</code> ({p.basis})</span>
+    : <span>Unknown: {p.reason}</span>;
+}
+
+function TariffReportViewSection(props: { readonly section: Section<TariffReportView> }) {
+  const data = () => props.section.data;
+  return (
+    <section aria-label="Tariff report">
+      <h3>Tariff report</h3>
+      <EnvelopeMessages env={props.section} />
+      <Show when={data() !== undefined}>
+        <dl>
+          <dt>As of</dt>
+          <dd><TimeText ms={data()?.asOfMs ?? 0} /></dd>
+          <dt>Clock</dt>
+          <dd>{data()?.clock}</dd>
+          <dt>Boundary</dt>
+          <dd>{boundaryText(data()?.boundary)}</dd>
+          <dt>Projection</dt>
+          <dd>
+            <Show when={data()?.projection !== undefined}>
+              <ProjectionText projection={data()?.projection as TariffReportView["projection"]} />
+            </Show>
+          </dd>
+        </dl>
+      </Show>
+    </section>
+  );
+}
+
+function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) {
+  const data = () => props.section.data;
+  const fact = () => {
+    const d = data();
+    return d?.section === "fact" ? d : undefined;
+  };
+  return (
+    <>
+      <EnvelopeMessages env={props.section} />
+      <Show when={data() !== undefined}>
+        <Show when={data()?.section === "fact"} fallback={
+          <section aria-label="Unpriced revision">
+            <h2>Unpriced revision</h2>
+            <dl>
+              <dt>Revision</dt><dd><code>{data()?.revisionId}</code></dd>
+              <dt>Provider</dt><dd>{data()?.provider ?? "unknown"}</dd>
+              <dt>Model</dt><dd>{data()?.model ?? "unknown"}</dd>
+              <dt>Variant</dt><dd>{data()?.variant ?? "unknown"}</dd>
+              <dt>State</dt><dd>unpriced (no priced fact)</dd>
+            </dl>
+            <Show when={data()?.tariffReport} keyed>
+              {(t: Section<TariffReportView>) => <TariffReportViewSection section={t} />}
+            </Show>
+          </section>
+        }>
+          <section aria-label="Fact detail">
+            <h2>Fact detail</h2>
+            <dl>
+              <dt>Fact</dt><dd><code>{fact()?.factId}</code></dd>
+              <dt>Revision</dt><dd><code>{data()?.revisionId}</code></dd>
+              <dt>Provider</dt><dd>{data()?.provider ?? "unknown"}</dd>
+              <dt>Model</dt>
+              <dd>
+                {data()?.model ?? "unknown"}{" "}
+                <ModelCardLink provider={data()?.provider} model={data()?.model} />
+              </dd>
+              <dt>Variant</dt><dd>{data()?.variant ?? "unknown"}</dd>
+              <dt>Pricing basis</dt><dd>{fact()?.pricingBasis}</dd>
+              <dt>Completeness</dt><dd>{fact()?.completeness}</dd>
+            </dl>
+            <Show when={fact()?.knownSubtotal !== undefined}>
+              <p>Known subtotal: <ExactAmount amount={fact()?.knownSubtotal} /> exact scaled USD (partial fact; not a total)</p>
+            </Show>
+            <Show when={(fact()?.unknownDimensions ?? []).length > 0}>
+              <p>Unknown dimensions: {(fact()?.unknownDimensions ?? []).join(", ")}</p>
+            </Show>
+            <table>
+              <caption>Priced lines</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Kind</th>
+                  <th scope="col">Unit</th>
+                  <th scope="col">Count</th>
+                  <th scope="col">Rate (USD micros per million)</th>
+                  <th scope="col">Amount (exact scaled USD)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(fact()?.lines ?? []).map((l) => (
+                  <tr>
+                    <td>{l.kind}</td>
+                    <td>{l.quantityUnit}</td>
+                    <td>{l.count}</td>
+                    <td>{l.rate !== undefined ? <code>{`${l.rate.value} per ${l.rate.perUnit}`}</code> : "unknown"}</td>
+                    <td><ExactAmount amount={l.amount} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <Show when={data()?.tariffReport} keyed>
+              {(t: Section<TariffReportView>) => <TariffReportViewSection section={t} />}
+            </Show>
+            <Show when={fact()?.auditCommand !== undefined}>
+              <p>
+                {"Audit command: "}
+                <code>{fact()?.auditCommand}</code>{" "}
+                <button type="button" onClick={() => {
+                  void navigator.clipboard?.writeText(String(fact()?.auditCommand)).catch(() => undefined);
+                }}>Copy audit command</button>
+              </p>
+            </Show>
+          </section>
+        </Show>
+      </Show>
+    </>
+  );
+}
+
+function isoToLocalInput(value: string | undefined): string {
+  if (value === undefined) return "";
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function localInputToIso(value: string): string {
+  return value.length === 16 ? `${value}:00Z` : `${value}Z`;
+}
+
+function SpendFilters(props: { readonly route: ParsedRoute }) {
+  const q = props.route.query;
+  const [from, setFrom] = createSignal(isoToLocalInput(q["from"]));
+  const [to, setTo] = createSignal(isoToLocalInput(q["to"]));
+  const [provider, setProvider] = createSignal(q["provider"] ?? "");
+  const [model, setModel] = createSignal(q["model"] ?? "");
+  const [device, setDevice] = createSignal(q["device"] ?? "");
+  const [basis, setBasis] = createSignal(q["basis"] ?? "");
+  return (
+    <form
+      class="filters"
+      onSubmit={(ev: SubmitEvent) => {
+        ev.preventDefault();
+        const params: Record<string, string> = {};
+        if (from() !== "") params["from"] = localInputToIso(from());
+        if (to() !== "") params["to"] = localInputToIso(to());
+        if (provider().trim() !== "") params["provider"] = provider().trim();
+        if (model().trim() !== "") params["model"] = model().trim();
+        if (device().trim() !== "") params["device"] = device().trim();
+        if (basis() !== "") params["basis"] = basis();
+        window.location.hash = buildHash(["spend"], params);
+      }}
+    >
+      <label for="spend-from">From (message time)
+        <input id="spend-from" type="datetime-local" value={from()} onInput={(ev) => setFrom((ev.target as HTMLInputElement).value)} />
+      </label>
+      <label for="spend-to">To (message time)
+        <input id="spend-to" type="datetime-local" value={to()} onInput={(ev) => setTo((ev.target as HTMLInputElement).value)} />
+      </label>
+      <label for="spend-provider">Provider
+        <input id="spend-provider" type="text" value={provider()} onInput={(ev) => setProvider((ev.target as HTMLInputElement).value)} />
+      </label>
+      <label for="spend-model">Model
+        <input id="spend-model" type="text" value={model()} onInput={(ev) => setModel((ev.target as HTMLInputElement).value)} />
+      </label>
+      <label for="spend-device">Device
+        <input id="spend-device" type="text" value={device()} onInput={(ev) => setDevice((ev.target as HTMLInputElement).value)} />
+      </label>
+      <label for="spend-basis">Pricing basis
+        <select id="spend-basis" value={basis()} onChange={(ev) => setBasis((ev.target as HTMLSelectElement).value)}>
+          <option value="">Any</option>
+          <option value="at_time">at_time</option>
+          <option value="retroactive_estimate">retroactive_estimate</option>
+          <option value="fallback_assumption">fallback_assumption</option>
+          <option value="no_usage">no_usage</option>
+        </select>
+      </label>
+      <button type="submit">Apply filters</button>
+    </form>
+  );
+}
+
+function SpendView(props: {
+  readonly route: ParsedRoute;
+  readonly env: ViewEnvelope<SpendResponseData>;
+}) {
+  const data = () => props.env.data;
+  const list = (): Section<SpendListData> | undefined => {
+    const d = data();
+    return d !== undefined && "list" in d ? d.list : undefined;
+  };
+  const detail = (): Section<SpendDetailData> | undefined => {
+    const d = data();
+    return d !== undefined && "detail" in d ? d.detail : undefined;
+  };
+  return (
+    <>
+      <EnvelopeMessages env={props.env} />
+      <Show when={props.route.query["section"] !== undefined} fallback={
+        <>
+          <SpendFilters route={props.route} />
+          <Show when={list()?.data !== undefined} fallback={<EnvelopeMessages env={list() ?? props.env} />}>
+            <EnvelopeMessages env={list() as EnvelopeLike} />
+            <p>
+              {"Period (message time): "}
+              {list()?.data?.period.fromMs !== undefined ? <TimeText ms={list()?.data?.period.fromMs as number} /> : "all history"}
+              {" – "}
+              <TimeText ms={list()?.data?.period.toMs ?? 0} />
+            </p>
+            <Show when={list()?.data?.knownSubtotal !== undefined}>
+              <p>
+                Known subtotal: <ExactAmount amount={list()?.data?.knownSubtotal} /> exact scaled USD
+                {list()?.completeness === "partial" ? " (partial facts included as known lines only; not a total)" : ""}
+              </p>
+            </Show>
+            <Show when={(list()?.data?.groups ?? []).length > 0} fallback={
+              <div class="state-box"><p>No priced usage yet.</p><CliCommandsHint /></div>
+            }>
+              <table>
+                <caption>Spend groups</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Group</th>
+                    <th scope="col">Key</th>
+                    <th scope="col">Amount (exact scaled USD)</th>
+                    <th scope="col">Facts</th>
+                    <th scope="col">Completeness</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(list()?.data?.groups ?? []).map((g) => (
+                    <tr>
+                      <td>{g.groupBy}</td>
+                      <td>{g.key}</td>
+                      <td><ExactAmount amount={g.amount} /></td>
+                      <td>{g.facts}</td>
+                      <td>{g.completeness}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Show>
+            <Show when={(list()?.data?.models ?? []).length > 0}>
+              <table>
+                <caption>Spend by model</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Provider</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Amount (exact scaled USD)</th>
+                    <th scope="col">Quota share</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(list()?.data?.models ?? []).map((m) => (
+                    <tr>
+                      <td>{m.provider}</td>
+                      <td>
+                        <a href={buildHash(["models", m.provider, m.model])}>{m.model}</a>
+                      </td>
+                      <td><ExactAmount amount={m.amount} /></td>
+                      <td><PercentText value={m.share} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Show>
+          </Show>
+        </>
+      }>
+        <Show when={detail()} keyed fallback={<EnvelopeMessages env={props.env} />}>
+          {(d: Section<SpendDetailData>) => <SpendDetailView section={d} />}
+        </Show>
+      </Show>
+    </>
+  );
+}
+
 function RouteView(props: { readonly route: ParsedRoute }) {
-  // The envelope is rendered by specialized views (Part 2 adds quota
-  // and spend); until then every route shows its sections/status
-  // honestly through the generic envelope rendering.
+  // Specialized views (status/quota/spend) render their sections;
+  // routes whose forms arrive in later slices show the envelope's
+  // honest error/unknown state and nothing more.
   const [state, setState] = createSignal<FetchState>({ kind: "loading" });
   createEffect(() => {
     const route = props.route;
@@ -190,7 +610,14 @@ function RouteView(props: { readonly route: ParsedRoute }) {
       <p role="status">{state().kind === "loading" ? "Loading…" : "The data could not be loaded."}</p>
     }>
       {(() => {
-        const env = (state() as { env: ViewEnvelope<unknown> }).env as unknown as EnvelopeLike;
+        const rawEnv = (state() as { env: ViewEnvelope<unknown> }).env;
+        const env = rawEnv as unknown as EnvelopeLike;
+        if (props.route.name === "quota") {
+          return <QuotaView env={rawEnv as ViewEnvelope<QuotaData>} />;
+        }
+        if (props.route.name === "spend") {
+          return <SpendView route={props.route} env={rawEnv as ViewEnvelope<SpendResponseData>} />;
+        }
         return props.route.name === "status"
           ? <StatusView env={env} />
           : (

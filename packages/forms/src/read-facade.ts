@@ -7,8 +7,16 @@
 import { existsSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
-  openSidecar, type OpenedSidecar,
+  openSidecar,
+  type FactDetailRow,
+  type LatestResidualWindowRow,
+  type OpenedSidecar,
+  type RevisionDetailRow,
 } from "../../../src/adapters/sidecar/sidecar.js";
+import type { PricedFact } from "../../../src/core/ports.js";
+import type { CatalogSnapshot } from "../../../src/core/catalog.js";
+import type { Plan } from "../../../src/domain/plans.js";
+import type { TariffReportReadInputs } from "../../../src/core/tariff-report-read.js";
 import {
   SchemaGateError, schemaGate,
 } from "../../../src/adapters/opencode-db/reader.js";
@@ -52,11 +60,26 @@ function checkSource(sourcePath: string | undefined, configured: boolean): Sourc
   }
 }
 
+/** One consistent read snapshot for report-shaped projections. */
+export interface ReportInputs {
+  readonly facts: readonly PricedFact[];
+  readonly snapshots: readonly CatalogSnapshot[];
+  readonly plans: readonly Plan[];
+  readonly residuals: readonly LatestResidualWindowRow[];
+  readonly deviceId: string | undefined;
+}
+
 export interface FormsReadPort {
   /** Safe diagnostic cause when the sidecar could not be opened. */
   readonly sidecarError: SidecarDiagnosticCode | undefined;
   sourceSection(nowMs: number): Section<SourceStatusData>;
   sidecarSection(nowMs: number): Section<SidecarStatusData>;
+  /** F1 inputs in one transaction; requires an opened sidecar. */
+  reportInputs(): ReportInputs;
+  factDetail(factId: string): FactDetailRow | undefined;
+  revisionDetail(revisionId: string): RevisionDetailRow | undefined;
+  hasSelectedFact(revisionId: string): boolean;
+  tariffInputs(revisionId: string, asOfMs: number): TariffReportReadInputs;
   close(): void;
 }
 
@@ -124,6 +147,39 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         },
         { ...opts, freshness: "not_applicable" },
       );
+    },
+    reportInputs() {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx) => ({
+        facts: current.store.listPricedFacts(tx),
+        snapshots: current.store.listSnapshots(tx),
+        plans: current.store.listPlans(tx),
+        residuals: current.store.listLatestResidualWindows(tx),
+        deviceId: current.store.deviceId(tx),
+      }));
+    },
+    factDetail(factId) {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx) => current.store.factDetailByFactId(tx, factId));
+    },
+    revisionDetail(revisionId) {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx) => current.store.revisionDetail(tx, revisionId));
+    },
+    hasSelectedFact(revisionId) {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx) =>
+        current.store.listPricedFacts(tx).some((f) => f.revisionId === revisionId));
+    },
+    tariffInputs(revisionId, asOfMs) {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx) =>
+        current.store.tariffReportInputs(tx, revisionId, asOfMs));
     },
     close() {
       try { opened?.database.close(); } catch { /* already closed */ }

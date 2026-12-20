@@ -18,7 +18,13 @@ import {
 } from "./envelope.js";
 import type { ResourceCode } from "./messages.js";
 import type { FormsReadPort } from "./read-facade.js";
-import { parseRawQuery, parseStatusSelectors } from "./selectors.js";
+import {
+  parseQuotaSelectors, parseRawQuery, parseSpendSelectors, parseStatusSelectors,
+} from "./selectors.js";
+import {
+  buildFactDetail, buildQuota, buildRevisionDetail, buildSpendList,
+  buildTariffSection, wrapDetail,
+} from "./f1.js";
 
 export interface FormsServerOptions {
   readonly readPort: FormsReadPort;
@@ -195,6 +201,109 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
   return { status: 404, env: notFoundEnvelope(ctx, "catalog_snapshot", nowMs) };
 }
 
+function diagnosticEnvelope(ctx: HandlerContext, nowMs: number): ViewEnvelope<unknown> {
+  const code = ctx.options.readPort.sidecarError ?? "io_failed";
+  return wholeFailure(
+    [makeUnknown("sidecar", "request_failed")],
+    makeError(code),
+    { asOfMs: nowMs, generatedAtMs: nowMs, provenance: { sourceKinds: ["sidecar"] } },
+  );
+}
+
+function handleQuota(
+  ctx: HandlerContext,
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const opts = {
+    asOfMs: nowMs, generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] } as const,
+  };
+  const parsed = parseRawQuery(rawSearch);
+  if (!parsed.ok) {
+    return { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: parsed.field }),
+      opts,
+    ) };
+  }
+  const selectors = parseQuotaSelectors(parsed.params);
+  if (selectors.kind === "invalid") {
+    return { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: selectors.field }),
+      opts,
+    ) };
+  }
+  if (ctx.options.readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  return { status: 200, env: buildQuota(nowMs, ctx.options.readPort.reportInputs()) };
+}
+
+function handleSpend(
+  ctx: HandlerContext,
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const opts = {
+    asOfMs: nowMs, generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] } as const,
+  };
+  const parsed = parseRawQuery(rawSearch);
+  if (!parsed.ok) {
+    return { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: parsed.field }),
+      opts,
+    ) };
+  }
+  const selectors = parseSpendSelectors(parsed.params, nowMs);
+  if (selectors.kind === "invalid") {
+    return { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: selectors.field }),
+      opts,
+    ) };
+  }
+  const readPort = ctx.options.readPort;
+  if (readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  if (selectors.kind === "list") {
+    return { status: 200, env: buildSpendList(nowMs, readPort.reportInputs(), selectors) };
+  }
+  const asOfMs = selectors.asOfMs ?? nowMs;
+  if (selectors.section === "fact") {
+    const row = readPort.factDetail(selectors.id);
+    if (row === undefined) {
+      return { status: 404, env: notFoundEnvelope(ctx, "spend_fact", nowMs) };
+    }
+    const inputs = readPort.reportInputs();
+    const tariff = buildTariffSection(
+      nowMs, readPort.tariffInputs(row.revisionId, asOfMs),
+      row.revisionId, asOfMs, selectors.clock,
+    );
+    return {
+      status: 200,
+      env: wrapDetail(nowMs, buildFactDetail(nowMs, row, tariff, inputs.snapshots, inputs.deviceId)),
+    };
+  }
+  const revision = readPort.revisionDetail(selectors.id);
+  if (revision === undefined || readPort.hasSelectedFact(selectors.id)) {
+    return { status: 404, env: notFoundEnvelope(ctx, "revision", nowMs) };
+  }
+  const inputs = readPort.reportInputs();
+  const tariff = buildTariffSection(
+    nowMs, readPort.tariffInputs(revision.revisionId, asOfMs),
+    revision.revisionId, asOfMs, selectors.clock,
+  );
+  return {
+    status: 200,
+    env: wrapDetail(nowMs, buildRevisionDetail(nowMs, revision, tariff, inputs.deviceId)),
+  };
+}
+
 async function handleStatic(
   ctx: HandlerContext,
   res: ServerResponse,
@@ -289,8 +398,7 @@ export function createFormsServer(options: FormsServerOptions): Server {
           const segments = pathname.split("/").filter((s) => s !== "");
           // /api/v1/<resource>/...
           const resource = segments[2];
-          if (resource === "status" && segments.length === 3) {
-            const handled = handleStatus(ctx, url.search);
+          const sendHandled = (handled: { status: number; env: ViewEnvelope<unknown> }) => {
             if (!validateViewEnvelope(handled.env)) {
               sendJson(res, 500, wholeFailure(
                 [makeUnknown("view", "request_failed")],
@@ -300,15 +408,25 @@ export function createFormsServer(options: FormsServerOptions): Server {
               return;
             }
             sendJson(res, handled.status, handled.env);
+          };
+          if (resource === "status" && segments.length === 3) {
+            sendHandled(handleStatus(ctx, url.search));
             return;
           }
-          if (resource === "quota" || resource === "spend" || resource === "models" ||
-              resource === "plan" || resource === "rules" || resource === "transfer") {
-            // Implemented in later slices (F1 quota/spend next); until
-            // then answer honestly, never a fake empty success.
+          if (resource === "quota" && segments.length === 3) {
+            sendHandled(handleQuota(ctx, url.search));
+            return;
+          }
+          if (resource === "spend" && segments.length === 3) {
+            sendHandled(handleSpend(ctx, url.search));
+            return;
+          }
+          if (resource === "models" || resource === "plan" || resource === "rules" || resource === "transfer") {
+            // Implemented in later slices; until then answer
+            // honestly, never a fake empty success.
             sendJson(res, 404, notFoundEnvelope(
               ctx,
-              resource === "models" ? "model_list" : resource === "quota" ? "quota" : resource === "spend" ? "spend" : resource === "plan" ? "plan" : resource === "rules" ? "rules" : "transfer_artifact",
+              resource === "models" ? "model_list" : resource === "plan" ? "plan" : resource === "rules" ? "rules" : "transfer_artifact",
               nowMs(),
             ));
             return;
