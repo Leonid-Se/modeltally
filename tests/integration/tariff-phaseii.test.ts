@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { asDeviceId, asUlid, createUlid, type EntityId } from "../../src/domain/identity.js";
 import { tokenCount } from "../../src/domain/tokens.js";
@@ -36,7 +35,7 @@ const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(3)));
 const SNAPSHOT_ID = asUlid("01ARZ3NDEKTSV4RRFFQ69G5FAV");
 
 function tmpRoot(): string {
-  return mkdtempSync(join(tmpdir(), "modeltally-phaseii-"));
+  return makeTempDir("modeltally-phaseii-");
 }
 
 function sha(text: string): string {

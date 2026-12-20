@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { loadConfig } from "../../src/cli/config.js";
 
 function configFile(body: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "modeltally-config-"));
+  const dir = makeTempDir("modeltally-config-");
   const path = join(dir, "config.jsonc");
   writeFileSync(path, body);
   return path;

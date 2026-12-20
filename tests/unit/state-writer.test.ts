@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { writeStateFile } from "../../src/adapters/fs/state-writer.js";
 
@@ -10,7 +10,7 @@ const posixOnly = process.platform === "win32" ? "Windows keeps inherited ACLs" 
 
 describe("state writer permissions", () => {
   test("cache and journal files are owner-only on POSIX", { skip: posixOnly }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "modeltally-state-"));
+    const dir = makeTempDir("modeltally-state-");
     const stateDir = join(dir, "nested");
     const now = Date.now();
     const cachePath = join(stateDir, "usage-cache.json");

@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { OpencodeDbReader } from "../../src/adapters/opencode-db/reader.js";
 import { createSourceDb, insertRawMessage, insertSession } from "../helpers/sourceDb.js";
@@ -11,7 +10,7 @@ import { createSourceDb, insertRawMessage, insertSession } from "../helpers/sour
 const T0 = Date.UTC(2026, 0, 5, 12);
 
 function sourcePath(): string {
-  return join(mkdtempSync(join(tmpdir(), "modeltally-reader-")), "opencode.db");
+  return join(makeTempDir("modeltally-reader-"), "opencode.db");
 }
 
 function seed(path: string, rows = 4): void {
@@ -91,7 +90,7 @@ describe("source reader bounds", () => {
   });
 
   test("open failures never surface the configured path", () => {
-    const path = join(mkdtempSync(join(tmpdir(), "modeltally-reader-")), "TOPSECRET-missing.db");
+    const path = join(makeTempDir("modeltally-reader-"), "TOPSECRET-missing.db");
     assert.throws(
       () => new OpencodeDbReader(path).withSnapshot(() => undefined),
       (err: unknown) => {

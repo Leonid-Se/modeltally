@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import { openObserverRuntime } from "../../src/adapters/sidecar/observer-runtime.js";
 import plugin from "../../packages/opencode-plugin/src/index.js";
 
 test("observer is opt-in and window events are idempotent and bounded", async () => {
-  const root = mkdtempSync(join(tmpdir(), "modeltally-observer-rpc-"));
+  const root = makeTempDir("modeltally-observer-rpc-");
   // The plugin option dbPath is the SOURCE database; the sidecar lives
   // under MODELTALLY_DATA_DIR. Isolate it so no real sidecar is touched.
   const envBackup = process.env["MODELTALLY_DATA_DIR"];

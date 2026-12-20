@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 
@@ -9,9 +7,10 @@ import {
   readOpencodeGoAccessToken,
   readOpencodeGoCredential,
 } from "../../src/adapters/usage/credential-token.js";
+import { makeTempDir } from "../helpers/temp.js";
 
 function dbWithCredentials(rows: Array<{ label: string; value: string; active: number }>): string {
-  const dir = mkdtempSync(join(tmpdir(), "modeltally-cred-"));
+  const dir = makeTempDir("modeltally-cred-");
   const path = join(dir, "opencode.db");
   const db = new DatabaseSync(path);
   db.exec(
@@ -42,7 +41,7 @@ describe("credential token adapter", () => {
       { label: "Old", value: JSON.stringify({ access: "inactive-token" }), active: 0 },
     ]);
     assert.equal(readOpencodeGoAccessToken(path), undefined);
-    const dir = mkdtempSync(join(tmpdir(), "modeltally-cred-"));
+    const dir = makeTempDir("modeltally-cred-");
     const empty = join(dir, "empty.db");
     new DatabaseSync(empty).close();
     assert.equal(readOpencodeGoAccessToken(empty), undefined);

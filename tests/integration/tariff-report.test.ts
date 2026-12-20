@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { asDeviceId, createUlid } from "../../src/domain/identity.js";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
@@ -132,7 +131,7 @@ describe("tariff report composition", () => {
 
 describe("tariff report from the sidecar and CLI", () => {
   test("CLI displays a stored date-only claim without an invented timestamp", () => {
-    const root = mkdtempSync(join(tmpdir(), "modeltally-date-only-"));
+    const root = makeTempDir("modeltally-date-only-");
     const path = join(root, "sidecar.db");
     const opened = openSidecar(path, { create: true });
     try {
@@ -159,7 +158,7 @@ describe("tariff report from the sidecar and CLI", () => {
     } finally { opened.database.close(); }
   });
   test("date-only evidence round-trips and referenced bad clock makes boundary unknown", () => {
-    const root = mkdtempSync(join(tmpdir(), "modeltally-date-boundary-"));
+    const root = makeTempDir("modeltally-date-boundary-");
     const path = join(root, "sidecar.db");
     const opened = openSidecar(path, { create: true });
     try {
@@ -193,7 +192,7 @@ describe("tariff report from the sidecar and CLI", () => {
     } finally { opened.database.close(); }
   });
   test("stored boundary, launch and fact chain feed the CLI report", () => {
-    const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
+    const root = makeTempDir("modeltally-tariff-report-");
     const path = join(root, "sidecar.db");
     const opened = openSidecar(path, { create: true });
     try {
@@ -244,7 +243,7 @@ describe("tariff report from the sidecar and CLI", () => {
   });
 
   test("CLI uses a confirmed device launch and excludes evidence recorded after the cutoff", () => {
-    const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
+    const root = makeTempDir("modeltally-tariff-report-");
     const path = join(root, "sidecar.db");
     const opened = openSidecar(path, { create: true });
     try {
@@ -288,7 +287,7 @@ describe("tariff report from the sidecar and CLI", () => {
   });
 
   test("report ignores other-scope evidence and unconfirmed/server launches", () => {
-    const root = mkdtempSync(join(tmpdir(), "modeltally-tariff-report-"));
+    const root = makeTempDir("modeltally-tariff-report-");
     const path = join(root, "sidecar.db");
     const opened = openSidecar(path, { create: true });
     try {
