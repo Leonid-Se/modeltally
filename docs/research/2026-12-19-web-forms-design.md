@@ -46,7 +46,7 @@ From `src/adapters/sidecar/sidecar.ts`:
 | `price_rate` | provider, model, kind, unit, USD micros per million of that unit, tier min context | Exact integer; never a float or a per-token label for a non-token rate. |
 | `model_alias` | provider, owner model, alias, canonical model | Alias may be ambiguous; keep the ambiguity visible. |
 | `go_monthly_usage` | provider, model, plan tier, USD micros | A denominator for quota share, not spend. |
-| `peak_multiplier` | factor scaled (≥ 0), UTC days/windows, rule kind (`time`/`date`), date_from | The normalizer drops ×0 today, so a zero factor is not produced even though the column check admits it; do not invent one. |
+| `peak_multiplier` | `factor_scaled` (integer scale 10 000, ≥ 0; 10 000 = ×1), UTC days/windows, rule kind (`time`/`date`), `date_from` | An explicit ×0 is a published free rule and is preserved. Only a positive factor that rounds to 0 scaled units is rejected as unrepresentable. ×0 is not the absence of a rule. |
 | `model_privacy` | training, zdr, limited_regions (nullable) | NULL is unknown, never permission. |
 | `plan`, `plan_version` | provider, tier, version, monthly price (string micros), effective from/to, windows JSON, denominators JSON, kind (`subscription`/`free_period`) | Episodes are intervals; gaps are unattributed. |
 | `msg_cost` | exact scaled USD (string), lines JSON, pricing basis, snapshot id, plan version id, priced_at, accepted_at, fact id, idempotency key, supersedes, correction op | Immutable facts. `lines_json` may mark partial completeness with unknown dimensions. |
@@ -201,32 +201,64 @@ This isolation rule does not add a remote adapter in v1.
 The forms are one local, read-only web application served by a ModelTally
 process bound to `127.0.0.1` on a random or configured port. The operator
 selects one sidecar and source at launch; the browser cannot pass paths or
-select a different server. Open the existing sidecar with `create: false`
-and `readOnly: true`; any source schema check also uses a read-only open.
+select a different server. At startup the process makes one attempt to open
+at most one existing sidecar with `create: false` and `readOnly: true`, and
+one read-only open of the source database when a source is configured. Both
+`create: false` opens never create a missing file or its parent directories;
+a source schema check also uses a read-only open.
 GET must not initialize a database, ingest, evict payloads, refresh quotas,
 resolve credentials, call a CLI command or contact another server. Reuse
 pure/read-side helpers, not the CLI's dispatch or plugin status/RPC handler.
-There is no live or passive quota indicator or `host-limits` input in
-standalone v1; F1 reads persisted residual observations only for observed
-usage. A future adapter must not use the recovery-capable RPC.
+Standalone v1 scope (confirmed in issue #39): there is no live or passive
+quota indicator or `host-limits` input in standalone v1; F1 reads persisted
+residual observations only for observed usage. A future adapter must not use
+the recovery-capable RPC.
 
-**Architecture (v1 decision).**
+**Startup and diagnostic mode.**
+
+- If the sidecar cannot be opened (missing, unreadable, unsupported layout,
+  busy, or another open failure), the process still binds loopback and
+  serves the shell and `GET /api/v1/status` in diagnostic mode. The sidecar
+  status section is `unknown` with its safe `error.code`; routes and
+  sections that depend on the sidecar return `unknown` with that same error
+  (never an empty list or fake success). The shell and diagnostics do not
+  echo paths. There is no automatic retry loop; a busy sidecar is reported
+  as `sidecar_busy` and the operator restarts after closing the other
+  user.
+- If the source is missing or fails its schema gate, only the source status
+  section is `unknown` with `source_missing` or `schema_gate_failed`;
+  sidecar-backed sections stay readable. Source-dependent operations are
+  marked unknown separately. A missing source is not created.
+- A malformed or unreadable sidecar while the file exists likewise yields a
+  diagnostic-mode error, not a partial database. Diagnostic mode is the v1
+  behavior chosen for this design; it keeps F5's failure states reachable.
+
+**Architecture (approved v1 direction in issue #39).**
 
 - A new workspace package `packages/forms` owns the HTTP shell, the DTO
   contract/projections and the built static client. It is exposed as the
   CLI subcommand `modeltally forms serve --sidecar <path> --db <path>
   [--port <n>]` (ordinary CLI dispatch added to `src/cli/main.ts`), not as
-  a plugin-hosted server or a separate daemon. `--port` defaults to `0`:
-  the OS assigns a free port on `127.0.0.1` and the process prints its
-  origin URL. One process, one sidecar, one port; the server owns the port
-  and there is no port file, auto-open or port probing loop.
-- The server uses `node:http` with no web framework dependency. The
-  contract module is dependency-free TypeScript ESM like
+  a plugin-hosted server or a separate daemon. `--db` is the OpenCode
+  source database, never the sidecar; the sidecar path is always
+  `--sidecar`. `--port` defaults to `0`: the OS assigns a free port on
+  `127.0.0.1` and the process prints its origin URL. One process, one
+  sidecar, one port; the server owns the port and there is no port file,
+  auto-open or port probing loop.
+- The server uses `node:http` with no new runtime dependency and no web
+  framework. The contract module stays dependency-free TypeScript ESM like
   `packages/pill/src/contract.ts`. The browser client uses Solid + Vite,
   already carried by the repo for `packages/pill/gui`, builds into
   `packages/forms/dist` and is served by the same process from the same
   exact origin; no CDN, third-party inline script or remote asset. The
-  browser receives only DTO JSON.
+  browser receives only DTO JSON. The workspace wiring (root workspaces or
+  explicit scripts) is settled before coding; root build/publication must
+  include the built static client (e.g. `packages/forms/dist` in `files`),
+  `npm run verify` must build the client and cover forms
+  lint/typecheck/tests, and the client assets are resolved relative to the
+  installed package (not the current working directory). A
+  packaged-install smoke test starts the CLI and fetches the shell and one
+  API route.
 - Report assembly that currently lives inside CLI handlers (`report`/
   `reconcile`, `compare`, `recommend`, `tariff report`, and `export`/
   `import` envelope handling in `src/cli/main.ts`) is extracted into pure
@@ -234,10 +266,13 @@ usage. A future adapter must not use the recovery-capable RPC.
   with no console formatting, file I/O, config writes, credential
   resolution or network calls. CLI handlers become thin adapters over the
   same functions. `packages/forms` never imports `src/cli/main.ts`.
-- One read-only sidecar handle is opened at startup with `create: false`
-  and `readOnly: true`; the source database is opened read-only too. The
-  process holds no write route, write-capable helper or side-effecting RPC
-  path.
+- The forms server depends only on a narrow read boundary (a read-only
+  sidecar facade/port exposing read methods only; it does not use CLI
+  dispatch or write-capable helpers). Importing a module that happens to
+  contain both read and write functions is not by itself a write path; the
+  testable rule is that the forms package's reachable dependencies and the
+  HTTP surface expose no write operation, no side-effecting RPC and no
+  outbound call.
 
 The v1 deployment assumes one trusted local OS user. A loopback socket
 does not authenticate the browser or isolate users on a shared machine.
@@ -248,9 +283,10 @@ shared-machine or remote deployment is supported in v1. Filesystem paths
 stay in the operator's launch configuration; forms use generic labels or
 placeholders, including in diagnostics, notices and copied commands.
 
-There is no host connection in standalone v1, so host-allowed is reported
-as `unreported`; v1 adds no `--host-models` flag. Only a future host
-adapter or a DTO test fixture may supply a host catalog (§4.4, G6).
+Standalone v1 scope (confirmed in issue #39): there is no host connection in
+standalone v1, so host-allowed is reported as `unreported`; v1 adds no
+`--host-models` flag. Only a future host adapter or a DTO test fixture may
+supply a host catalog (§4.4, G6).
 
 Alternative surfaces, ranked: (1) standalone web app; (2) terminal output
 (`modeltally report` and friends) for machine-readable dumps, run explicitly
@@ -273,8 +309,9 @@ the standard not-found view.
 #/plan                      F4 plan, episodes, windows, denominators, eras
 #/rules                     F3 list
 #/rules/:id                 F3 rule detail and approval panel
-#/status                    F5 source, sidecar, catalog, ingest, observations,
-                            retention, launches, generations
+#/status                    F5 source, sidecar, identity, catalog, ingest,
+                            observations, retention, launches, generations,
+                            counts
 #/transfer                  F6 export/import preview and reports
 ```
 
@@ -283,14 +320,16 @@ Split the path into segments before decoding, so a model id containing
 form-query pairs (`URLSearchParams`: spaces as `+`, literal `+` as `%2B`).
 Decode once; pass the validated field names and values to the separately
 built API request, re-encoding each dynamic path segment and query value.
-Use route-specific keys only (e.g. `asOf` as an ISO timestamp with offset
-for dated data; `status`,
-`category`, `provider`, `model` for `#/rules`; `section` and typed `id`
-for `#/status`). The server validates selectors, bounds, identifiers and
-combinations independently (§4.5). Malformed encodings, unknown/repeated
-keys and invalid values get a generic invalid-filter state. Never reflect
-raw hash text into the DOM, links, messages or commands; render filters
-from known controls or validated values only.
+Use only the route-specific keys listed in the §4.6 selector table (e.g.
+spend `from`/`to` message-time bounds and detail `section`/`id`; `asOf` for
+the dated models/plan/rules/tariff projections; `stored`, `inEffect`,
+`superseded`, `conflict`, `category`, `provider`, `model` for `#/rules`;
+`section` and typed `id` for `#/status` and `#/transfer`). The server
+validates selectors, bounds, identifiers, clocks and combinations
+independently. Malformed encodings, unknown/repeated keys and invalid
+values get a generic invalid-filter state. Never reflect raw hash text into
+the DOM, links, messages or commands; render filters from known controls or
+validated values only.
 
 Open links directly and use the same route parser on initial load and
 `hashchange`, including Back/Forward. User navigation or an applied filter
@@ -299,16 +338,19 @@ without adding one. Discard responses for a previous route. Loading,
 invalid selectors and missing entities are distinct from an empty list.
 
 Show the installation and separate freshness/completeness badges. Offer
-`asOf` only on dated projections (spend through a message time, catalog
-terms at a date, plan episodes and tariff audit); label current-only
-sections such as the latest saved quota observation, host eligibility,
-recommendations and transfer status separately. A retrospective event-time
-filter uses facts known at read time; only a labelled tariff projection
-with a clock answers "what was known then." Show period bounds and clocks
-on these views. Device
+dated selectors only on dated projections: spend `from`/`to` filter fact
+message time; models `asOf` cuts over catalog terms/privacy snapshots; plan
+`asOf` resolves episodes/eras; rules `asOf` evaluates derived states; and a
+fact detail's `asOf`+`clock` governs its tariff-report projection. Label
+current-only sections (latest saved quota observation, host eligibility,
+recommendations, per-device outcomes, transfer status) with their read time
+separately. A retrospective event-time filter uses facts known at read
+time; only a labelled tariff projection with a clock answers "what was
+known then." Show period bounds and clocks on these views. Device
 filters apply to device-scoped contributions only, never provider account
 windows. Section/detail links use parameters inside the same hash, e.g.
-`#/status?section=catalog&id=…`. Detail pages have breadcrumbs.
+`#/status?section=catalog&id=…`, `#/spend?section=fact&id=…`. Detail pages
+have breadcrumbs.
 No modal may be the only way to reach data; a modal is always escapable
 with Escape and focus returns to its trigger.
 
@@ -327,9 +369,12 @@ and coverage of recorded usage through a chosen date.
 **Data and source.**
 
 - Standalone v1 reads persisted `residual_observation` + `residual_window`
-  (scope, used percent, reset, status, observed time): show the latest
+  (scope, used percent, reset, source status, observed time): show the latest
   observation at its stored timestamp and keep history separately. Any
-  remaining bound is for that observation. There is no live quota, gate
+  remaining bound is for that observation. `residual_window.status` is a
+  free-form source string (`ok` in current data); the DTO maps only a
+  recognized safe code and treats missing/unknown text as unknown status,
+  never coercing it into `success`/`partial`. There is no live quota, gate
   decision, strategy advice or host-limits fallback. These rows do not
   establish host workspace identity.
 - Computed share and reconciliation: selected facts and their own Go
@@ -351,9 +396,18 @@ and coverage of recorded usage through a chosen date.
   partial and unpriced coverage (`no_usage` is a recorded zero-usage basis,
   not missing data); show known subtotal and missing dimensions where
   applicable.
+- Fact detail: select one priced or partial fact by opaque `factId`
+  (`#/spend?section=fact&id=…`) or one unpriced record by its opaque
+  revision id (`#/spend?section=revision&id=…`; an unpriced record has no
+  `factId`). Show typed lines (kind, unit, count, rate, amount), pricing
+  basis, full/partial/unpriced state, unknown dimensions, provenance, and
+  the tariff-report section. The operator's audit command uses the
+  validated revision id (`--revision`), not a fact id.
 - Per-revision tariff context: show the DTO projection of `buildTariffReport`
-  in the fact detail (one date + provenance label if resolved); give the CLI
-  command as text for the operator's audit.
+  in the fact detail: boundary status, projection status and unknown reason,
+  clock, `asOfMs`, selected basis and allowed fact id, plus one date and
+  provenance label when the boundary resolves. Internal evidence intervals
+  stay server-side. Give the CLI command as text for the operator's audit.
 
 **Sections.** "Last observation" (windows, reset, age), "Reconcile" (computed
 vs reported percent, with range and verdict only when supported),
@@ -398,13 +452,16 @@ alongside clearly marked current host status and recommendation evidence.
 **Data and source.**
 
 - Identity: provider and model; variant and task class select recommendation
-  and outcome rows. `model_alias` may be ambiguous; don't change the host
-  model id on the basis of an alias.
+  and outcome rows. `model_alias` may be ambiguous: expose an explicit
+  ambiguous flag/list instead of silently choosing a canonical model, and
+  don't change the host model id on the basis of an alias.
 - Rates: `price_rate` for the eligible source-specific snapshot in effect
   at the as-of date, with provenance (`source_kind`, `fetched_at`,
   `last_seen_at`), tier
-  ladder (`tier_min_context`), units, and multipliers from `peak_multiplier`
-  (time and date rules, separately).
+  ladder (`tier_min_context`), exact units, and multipliers from
+  `peak_multiplier` (time rules with UTC days/windows and date rules with
+  `date_from`, separately; `factor_scaled` is an integer at scale 10 000,
+  where 10 000 = ×1 and explicit 0 = free).
 - Era: free / paid / unknown at the as-of date from the snapshot in effect
   (nonempty resolved all-zero rate card = free, any positive rate = paid;
   a missing/unresolvable rate card is unknown). Select the source snapshot
@@ -416,9 +473,10 @@ alongside clearly marked current host status and recommendation evidence.
   dated card, select the eligible snapshot in effect per source before
   passing the set to consensus (the core's current view ranks by
   `last_seen_at`, not an as-of cutoff). Show group, missing attributes,
-  limited-region flag, and provenance. Any applied level uses today's
-  policy, labelled as such; built-in `UNK` is `deny`, though owner policy
-  may differ. Missing attributes never imply permission.
+  limited-region flag, provenance, the applied level (`advise`/`shadow`/
+  `deny`), its policy source and any demotion reasons. Any applied level
+  uses today's policy, labelled as such; built-in `UNK` is `deny`, though
+  owner policy may differ. Missing attributes never imply permission.
 - Host-allowed: true / false (`not_in_host_catalog`) / unreported. Show
   it first, independently of price or outcome rows, only from the same
   server's actual host catalog for the applicable context. Standalone v1
@@ -426,10 +484,12 @@ alongside clearly marked current host status and recommendation evidence.
   not apply today's host data to a historical state.
 - Recommendation: the current core status (`advise`, `shadow`, `denied`),
   success rate, sample counts, manual/automatic split, untagged failures and
-  `noPositiveEvidence`. If host eligibility is unreported, show the ranking
+  `noPositiveEvidence`. This current-only block uses the read time, not the
+  historical `asOf` date. If host eligibility is unreported, show the ranking
   as evidence, without actionable advice.
 - Outcomes: counts only; never the free-text reason. Per-device counts
-  appear only in an expandable detail, labelled by installation fingerprint.
+  appear only in an expandable detail, labelled by installation fingerprint
+  and attributed through the row's device/origin.
 - Spend for this model: full/partial facts with basis split.
 - Plan coverage: point to F4 for the provider's recorded episode and any
   applicable denominator; a missing denominator does not prove exclusion.
@@ -463,11 +523,21 @@ explicit, without letting the GUI write.
 
 **Data and source.** `rule_assertion` (category, typed scope/value,
 effective interval, recorded/accepted, `corrects`/`supersedes`, rule format,
-interpreter stamp, evidence references, stored status). Show superseded,
-in effect, outside interval and conflicting as derived audit states, not
-stored statuses. Use `boundary_evidence` and the tariff report label for an
-affected revision; do not show internal interval evidence verbatim.
-Equal-authority conflicting values make the resolved value `unknown`.
+interpreter stamp, evidence references, stored `status` text). SQLite stores
+`status` as free text: expose `storedStatus` only for recognized
+`active`/`imported_unverified`, otherwise a safe `unknown`/`unsupported`
+label without echoing the raw string. Compute independent tri-state derived
+fields (`superseded`, `inEffect`, `conflict`) at the selected `asOf` and
+display clock; derive outside-interval from the validated effective bounds
+rather than storing a parallel flag. For supported
+`modeltally.tariff-rule.v1`, project typed scope `{providerId?, modelId?,
+sourceKind?}` and value `{factorScaled?, when?, rateOverrides?}` with typed
+predicate and `TokenKind`/`TokenUnit` (explicit ×0 is a valid free rule; at
+least a factor or non-empty overrides). Unknown formats show safe metadata
+and an `unknown` value, never raw JSON. Use `boundary_evidence` and the
+tariff report label for an affected revision; do not show internal interval
+evidence verbatim. Equal-authority conflicting values make the resolved
+value `unknown`.
 
 **Sections.** Filterable list; rule detail rendered as labelled fields
 (scope as a definition list, value as typed rows); supersession/correction
@@ -477,9 +547,14 @@ chain; evidence references (ids and kinds, not raw payloads); approval panel.
 `modeltally tariff approve --rule <ULID> --sidecar <path> --db <path>`.
 `--dry-run` is supported; optional `--as-of <ISO>` sets the acceptance
 time, not the rule's effective date or the view's filter. With no override,
-the CLI uses now. Approval is available only for a valid
-`imported_unverified` rule without an active approval; the CLI rechecks and
-appends a new active assertion. The GUI has no Run button.
+the CLI uses now. The form offers this template only when the rule id is
+valid, `storedStatus` is `imported_unverified`, the supported rule format
+validates, and no active assertion has `supersedes = target.id`. The CLI
+rechecks the stored status and existing active approval and appends a new
+active assertion. (The current CLI itself accepts any valid JSON and does
+not require the form's supported-format check or block on derived
+`conflict`/historical non-effect; refusing those in the form is an
+intentional stricter form rule.) The GUI has no Run button.
 
 **States.** *Empty*: no rules. *Partial*: unknown predicate, conflicting
 rules, missing evidence → labelled. *Stale*: flag stale evidence sources
@@ -492,8 +567,9 @@ an unsupported format yields only safe metadata and an unknown value.
 
 **Where.** Standalone web app. The pill cannot show it.
 
-**Navigation.** `#/rules?status=imported_unverified`, `#/rules/:id`; link to
-the affected model card and to a fact's tariff report when a revision is known.
+**Navigation.** `#/rules?stored=imported_unverified`, `#/rules/:id`; link to
+the affected model card and to a fact's tariff report when a revision is known
+(`#/spend?section=revision&id=…` or the fact detail's tariff section).
 
 **Accessibility.** Use a definition list with stable ordering and a table
 with a textual diff summary. Copy controls name the command template.
@@ -511,16 +587,28 @@ USD equivalent, era price, devices included).
 
 **Sections.** Plan card and episodes (`[from, to)`); use the fact's stamped
 episode first, then resolve at message time if unstamped. Show unattributed
-gaps; never assign them to an expired episode. Windows table: key, kind,
-length or calendar basis, anchor and cap as a share of monthly allowance.
-Use `windowPace` for computed percent of cap used and reset countdown on a
-real or explicitly labelled derived grid. Show its constant-pace exhaustion
+gaps; never assign them to an expired episode. Windows table is a
+discriminated union of three bases: `plan` (validated `WindowSpec` linked to
+a `planVersionId`), `derived_from_provider_resetsAt` (labelled derived spec
+with the observation id/time and explicit assumptions for each derived
+anchor/length/cap), and `all_history_no_plan` (only aggregation bounds and
+known computed sums; no spec, reset, countdown or pace). For `plan` and
+derived grids `WindowSpec` has `key`, `kind: "fixed" | "calendarMonthly"`,
+`anchorMs`, `capPercent` in `(0, 100]`; `fixed` requires positive
+`lengthMs`, while `calendarMonthly` uses the anchor's UTC day/time and has
+no `lengthMs`. Keep "share of the monthly allowance" (`capPercent`) separate
+from "percent of this window's cap used" (`capUsedPercentScaled`). Use
+`windowPace` for those two measures and reset countdown on a real or
+explicitly labelled derived grid. Show its constant-pace exhaustion
 estimate only for a bounded window with sufficient attributable usage and
 complete coverage; not a historical trend or an account-wide prediction.
-Denominators follow the core: episode override, then the fact's Go catalog
-snapshot for the selected tier (label an assumed tier in the absence of an
-episode). Era comparison labels every counterfactual and excludes it from
-quota totals. No balance source today. The
+(Not showing pace/countdown for `all_history_no_plan` is a deliberate form
+restriction, stricter than the current CLI, which can call `windowPace` with
+an interval override.) Denominators follow the core: episode override, then
+the fact's Go catalog snapshot for the selected tier (label an assumed tier
+in the absence of an episode); each denominator row names provider, tier
+and the resolving snapshot/plan version. Era comparison labels every
+counterfactual and excludes it from quota totals. No balance source today. The
 subscription card names provider, tier and episode; account scope is an
   opaque source scope, never an account name, and an owner label appears
   only for a locally declared association.
@@ -597,9 +685,10 @@ backup file or delete action is available in the GUI.
 **Where.** Standalone web app.
 
 **Navigation.** `#/status?section=…` for source, sidecar, identity, catalog,
-ingest, observations (including residuals), retention, launches and
-generations. Archived snapshot cards name `catalog trust --snapshot <id>`
-as a separate CLI action.
+ingest, observations (including residuals), retention, launches, generations
+and counts. Each section is its own typed DTO/envelope (§4.6); without
+`section` the summary returns all sections. Archived snapshot cards name
+`catalog trust --snapshot <id>` as a separate CLI action.
 
 **Accessibility.** Status table with text in every cell; long ids in
 `<code>` that wraps; copy buttons; no auto-refresh that moves focus.
@@ -611,15 +700,28 @@ export, and read an import report, while keeping the actual operation in the
 CLI.
 
 **Data and source.** Existing export projection and envelope builder;
-optionally an envelope and saved CLI success report. Only the operator
-selects these artifacts at server launch, from a configured allowlist or
-within a configured directory. Resolve the selection on the server and
-reject files outside the allowed set, including links that resolve outside
-it. These read-only inputs are new forms plumbing. The browser cannot
-browse the directory, select a file, send a path or upload bytes; it sees
-generic or explicitly allowlisted display labels and projected metadata,
-never raw filenames, envelope bytes or stdout/stderr. Link to archive and
-verification status in F5/F3; the CLI counts are not a per-item trust report.
+optionally an envelope and saved CLI success report. This is the approved
+v1 mechanism (option A in issue #39): the operator selects artifacts at
+server launch via repeatable `--transfer <id>=<path>` and
+`--report <id>=<path>` flags from argv only. IDs are unique across both
+flags and match `^[a-z][a-z0-9_-]{0,31}$`. Each path must name an existing
+regular readable file with an allowlisted `.json` extension and within the
+documented 64 MiB size cap; paths exist only in launch configuration and
+never in DTOs, logs, pages or commands. Selected files are read once at
+startup into process memory and never re-read per request; restarting the
+server selects updated artifacts. A selected artifact failing these checks
+still marks only its own section `unknown` with the corresponding safe
+`error.code` (others keep working), without stopping the server or exposing
+the path. No directory-browsing mode is included in v1; if one is added
+later it needs its own decision on canonical paths, symlinks and
+check/open races. These read-only inputs are new forms plumbing. The
+browser cannot select a file, send a path or upload bytes; it sees only
+validated artifact IDs and fixed generic display labels (e.g. "Transfer
+artifact") plus the parsed summary, never raw filenames, paths, envelope
+bytes or stdout/stderr. An artifact not selected at launch is `unknown`
+with reason `not_recorded` and no error; an unknown requested ID is
+`not_found`. Link to archive and verification status in F5/F3; the CLI
+counts are not a per-item trust report.
 
 **Sections.** Export preview: build a candidate v3 envelope in memory from
 one read snapshot. Show its device fingerprint, per-entity counts, cursor,
@@ -628,20 +730,35 @@ later CLI export can differ in time or data. The command template is
 `modeltally export --out <file>` with the server's `--sidecar`/`--db`
 placeholders. No download or file write.
 
-Import preview: parse the outer shape and integer `schemaVersion`, refuse
-unsupported versions first, then validate the supported header and
-payload shape. Both v2 and v3 require `payloadChecksum` (64 lowercase
-hex digits from the CLI). A missing or malformed checksum is invalid
-metadata; a correctly shaped checksum that does not verify is a checksum
-mismatch. Use `verifyExportEnvelope` after these checks, then show the allowlisted
-header and counts. This check does not import, validate conflicts against
-the sidecar or predict the result. Show the CLI template
-`modeltally import --file <file>` (there is no CLI dry-run).
-For a supplied CLI success report, show source device, cursor, inserted
-counts and any `_dropped_existing_snapshot` counts; do not infer missing
-deduplication counts or tie the report to a preview solely by cursor or
-device. Without a report, say "No import report supplied". Explain the
-default archive and rule approval treatment (§1.5).
+Import preview: each selected preview/report is a section with its own
+envelope; a distinct section `error.code` is the only validation taxonomy
+(there is no parallel `verification` enum). Fixed check order:
+1. selected file exists, is a regular readable file (`artifact_missing` /
+   `artifact_unreadable`);
+2. JSON parses to an object with an integer `schemaVersion`, and an
+   unsupported version is refused first (`artifact_invalid` /
+   `artifact_version_unsupported`);
+3. supported v2/v3 header and payload shape is validated, including safe
+   integer header timestamps (`artifact_invalid` / `artifact_unsafe_timestamp`);
+4. both v2 and v3 require `payloadChecksum` as 64 lowercase hex digits
+   (`artifact_checksum_missing` / `artifact_checksum_malformed`);
+5. a correctly shaped checksum verifies via `verifyExportEnvelope` over the
+   serialized header and payload (`artifact_checksum_mismatch`);
+6. only then does the section become `known` and show the allowlisted
+   header and counts.
+
+This check does not import, validate conflicts against the sidecar or
+predict the result. `importCommand` is present only in a `known` valid
+preview; an invalid/unknown preview never shows a command tied to that
+artifact. A separate static help text may show the generic CLI template
+`modeltally import --file <file>` with a note that preview success is not
+implied and there is no CLI dry-run. For a supplied CLI success report, show
+source device, cursor, inserted counts and any
+`_dropped_existing_snapshot` counts; do not infer missing deduplication
+counts or tie the report to a preview solely by cursor or device (the report
+section has no `matchedPreview` claim). Without a report, say "No import
+report supplied". Explain the default archive and rule approval treatment
+(§1.5).
 
 **States.** *Empty*: no transferable usage or facts → show actual counts
 (an initialized sidecar still exports metadata); no supplied envelope or
@@ -649,13 +766,16 @@ report → name the missing input. *Partial*: report shows only the fields
 actually known; list intentional redactions separately from incompleteness.
 Without an initialized device id, counts can still be known but no
 export candidate or checksum is available.
-*Stale*: artifacts are point-in-time; label their time or show it unknown
-and re-read to refresh the candidate, never imply that it matches a later
-export. *Error*: unreadable or malformed artifact, missing/malformed checksum,
-checksum mismatch, unsupported version and unsafe header timestamp are
-distinguishable. FK, row timestamp and content conflict failures from
-the actual import belong to the CLI; the preview
-does not claim those checks passed.
+*Stale*: selected artifacts are point-in-time launch snapshots (read once at
+startup; restart to select updated files); the export preview candidate is
+built from the current read snapshot on each request. Label artifact times
+or show them unknown, never imply that the candidate matches a later CLI
+export. *Error*: the section `error.code` distinguishes missing, unreadable,
+invalid, missing/malformed checksum, checksum mismatch, unsupported version
+and unsafe header timestamp; no artifact selected is `unknown` with reason
+`not_recorded` and no error. FK, row timestamp and content conflict failures
+from the actual import belong to the CLI; the preview does not claim those
+checks passed.
 
 **Permissions.** The GUI performs no file write and no import. Export and
 import are server commands; import additionally has the trust warnings
@@ -683,6 +803,26 @@ type Completeness = "known" | "partial" | "unknown";
 type Freshness = "fresh" | "may_be_stale" | "stale" | "unknown" | "not_applicable";
 type MessageParams = Readonly<Record<string, string>>; // closed shape per code
 
+interface ErrorInfo {
+  readonly code: ErrorCode;
+  readonly messageKey: `error.${ErrorCode}`;
+  readonly params?: MessageParams;
+}
+
+interface UnknownDimension {
+  readonly code: DimensionCode;
+  readonly reason: UnknownReasonCode;
+  readonly messageKey: `unknown.${UnknownReasonCode}`;
+  readonly params?: MessageParams; // empty in the v1 table
+}
+
+interface Notice {
+  readonly code: NoticeCode;
+  readonly severity: "info" | "warning" | "danger";
+  readonly messageKey: `notice.${NoticeCode}`;
+  readonly params?: MessageParams;
+}
+
 interface ViewEnvelope<T> {
   readonly v: 1;
   readonly completeness: Completeness;
@@ -705,52 +845,51 @@ interface ViewEnvelope<T> {
   readonly provenance: Provenance;
   readonly data?: T;                    // required for known/partial; forbidden for unknown
   readonly unknown?: readonly UnknownDimension[]; // nonempty for partial/unknown
-  // Required only for a failed request, read or validation at this scope.
-  readonly error?: { readonly code: ErrorCode; readonly messageKey: string };
-}
-
-interface UnknownDimension {
-  readonly code: DimensionCode;
-  readonly reason: UnknownReasonCode;
-  readonly messageKey: string;
-  readonly params?: MessageParams;
-}
-
-interface Notice {
-  readonly code: NoticeCode;
-  readonly severity: "info" | "warning" | "danger";
-  readonly messageKey: string;
-  readonly params?: MessageParams;
+  // Present only for a failed request, read or validation at this scope.
+  readonly error?: ErrorInfo;
 }
 ```
 
 Rules:
 
-- Compose independent sections with the same envelope so an unknown price
-  cannot hide a known host restriction. `known` carries `data` and omits
-  `unknown` and `error`; a `known` empty list requires a successful scoped
-  read. `partial` carries usable `data` and nonempty `unknown`; `unknown`
-  carries nonempty `unknown` and omits `data`. Each `unknown` entry gives
-  the affected dimension and a reason. Missing values are omitted, never
-  encoded as zero, `false` or empty strings.
-- Use `error` only when the request, read or validation fails for the
-  envelope's scope: return `unknown`, with `unknown[]` naming the affected
-  dimension and reason `request_failed`, plus the specific `error.code`.
-  An isolated failure has its own section envelope; if other sections are
-  usable, the containing result is `partial` without a top-level `error`.
-  Missing evidence, absent inputs (e.g. no live quota source), or
-  incomparable observations use `unknown[]` without `error`. Staleness
-  changes `freshness`; it does not erase a historical observation. If a
-  future live projection loses a usable input to expiry, its live measure
-  is unknown without an I/O error.
+- **Sections and outer envelope.** `ViewEnvelope<T>` is the unit for one
+  independently readable block ("section"); a valid route response is an
+  outer `ViewEnvelope<T>` whose `data` contains named `Section<B> = ViewEnvelope<B>`
+  fields (the exact required sections per response are listed in §4.6).
+  Only required sections for that response count; an unrequested section
+  is not unknown. The outer envelope aggregates: `known` iff every required
+  section is `known`; `partial` iff at least one required section has usable
+  data and at least one is `partial` or `unknown` (outer `data` is present,
+  outer `unknown[]` is the deduplicated union of section `unknown` entries,
+  and no top-level `error` is added); `unknown` iff no required section has
+  usable data (outer `data` is absent). The outer `error` is present only
+  when the request, read or validation failed for the whole response; an
+  all-unknown response without a failure (e.g. no source configured) has no
+  outer `error`. An isolated section failure stays in its section envelope.
+- `known` carries `data` and omits `unknown` and `error`; a `known` empty
+  list requires a successful scoped read and is a useful result, not
+  unknown. `partial` carries usable `data` and nonempty `unknown`;
+  `unknown` carries nonempty `unknown` and omits `data`. Each `unknown`
+  entry gives the affected dimension and a reason. Missing values are
+  omitted, never encoded as zero, `false` or empty strings.
+- At section scope, use `error` only when that section's read or validation
+  failed: return `unknown` with `unknown[]` naming the affected dimension
+  and reason `request_failed`, plus the specific `error.code`. Missing
+  evidence, absent inputs (e.g. no live quota source), or incomparable
+  observations use `unknown[]` without `error`. Staleness changes
+  `freshness`; it does not erase a historical observation. If a future live
+  projection loses a usable input to expiry, its live measure is unknown
+  without an I/O error.
 - `DimensionCode`, `UnknownReasonCode`, `NoticeCode` and `ErrorCode` are
   closed v1 sets shared by every resource:
 
   ```ts
-  type DimensionCode = "view" | "facts" | "tokens" | "rate" | "denominator" |
-    "share" | "coverage" | "provider_window" | "host_catalog" | "privacy" |
-    "outcomes" | "plan" | "catalog" | "rules" | "observations" | "ingest" |
-    "retention" | "launches" | "generations" | "artifact" | "report" | "identity";
+  type DimensionCode = "view" | "source" | "sidecar" | "facts" | "tokens" |
+    "rate" | "denominator" | "share" | "coverage" | "provider_window" |
+    "reconciliation" | "spend" | "host_catalog" | "privacy" | "outcomes" |
+    "plan" | "catalog" | "rules" | "observations" | "ingest" | "retention" |
+    "launches" | "generations" | "counts" | "artifact" | "report" |
+    "tariff_report" | "identity";
   type UnknownReasonCode = "not_recorded" | "no_source" |
     "insufficient_evidence" | "incomparable_scope" | "unsupported" |
     "invalid_data" | "request_failed";
@@ -758,35 +897,56 @@ Rules:
     "rule_unverified" | "observation_stale" | "observation_reset_passed" |
     "catalog_stale" | "identity_config_invalid" | "payload_evicted" |
     "partial_facts_excluded" | "report_unmatched" |
-    "privacy_policy_applied" | "counterfactual_excluded" | "assumption_used" |
-    "host_limits_unjudged";
+    "privacy_policy_applied" | "counterfactual_excluded" | "assumption_used";
   type ErrorCode = "invalid_selector" | "not_found" | "sidecar_missing" |
     "source_missing" | "unsupported_layout" | "schema_gate_failed" |
     "sidecar_busy" | "io_failed" | "artifact_missing" | "artifact_unreadable" |
     "artifact_invalid" | "artifact_checksum_missing" |
     "artifact_checksum_malformed" | "artifact_checksum_mismatch" |
-    "artifact_version_unsupported" | "identity_invalid" | "internal_error";
+    "artifact_version_unsupported" | "artifact_unsafe_timestamp" |
+    "internal_error";
   ```
 
-- One localization mechanism: the server sends only a code, a message key
-  and optional parameters, never prose. `messageKey` is deterministic from
-  the code group: `error.<ErrorCode>` for `error`, `notice.<NoticeCode>` for
-  notices, `unknown.<UnknownReasonCode>` for unknown dimensions. A single
-  table in the DTO contract (`packages/forms/src/messages.ts`) fixes, per
-  code, the allowlisted parameter names and value kinds (validated
-  identifiers, codes, dates, counts or generic labels); clients own the
-  localized strings. The server emits only registered combinations and
-  validates params against that table. Clients handle unknown codes and
-  keys with a generic local message, without reflecting inputs or server
-  text. A new code or parameter requires a contract change and test, not an
-  ad-hoc string.
+  `host_limits_unjudged` is not a v1 notice code: it belongs to the
+  existing `QuotaIndicatorState` wire contract and is preserved only by a
+  future passive `host-limits` projection (§4.4), outside this v1 set.
+- **One localization mechanism.** The server sends only a code, a message
+  key and optional parameters, never prose. `messageKey` is deterministic
+  from the code group: `error.<ErrorCode>`, `notice.<NoticeCode>`,
+  `unknown.<UnknownReasonCode>`. A single table in the DTO contract
+  (`packages/forms/src/messages.ts`) fixes per code the allowlisted
+  parameter names, value kinds and emitting conditions; clients own the
+  localized strings and the server validates both the key/code match and
+  params against that table. The v1 table is:
+
+  | Code group | Codes with params | Params (string values) | Emitted when |
+  |---|---|---|---|
+  | `error` | `invalid_selector` | `field` = closed selector-name code | Request selector is malformed/unknown/repeated/out-of-range (never the raw value) |
+  | `error` | `not_found` | `resource` = closed resource-name code | Syntactically valid selector/ID names no entity or allowed artifact |
+  | `error` | `artifact_missing`, `artifact_unreadable`, `artifact_invalid`, `artifact_checksum_missing`, `artifact_checksum_malformed`, `artifact_checksum_mismatch`, `artifact_version_unsupported`, `artifact_unsafe_timestamp` | `artifactId` = validated launch ID | The corresponding F6 check failed |
+  | `error` | all other `ErrorCode` values | none | Request/read/validation failure or diagnostic-mode cause |
+  | `notice` | `snapshot_archived` | `snapshotId` = opaque id | Snapshot card is archived |
+  | `notice` | `rule_unverified` | `ruleId` = opaque id | Rule is stored `imported_unverified` |
+  | `notice` | `observation_stale`, `observation_reset_passed` | `observedAtMs` / `resetsAtMs` = decimal safe integer | Observation age/reset state is shown |
+  | `notice` | `catalog_stale` | `snapshotId` | Catalog snapshot is stale by policy |
+  | `notice` | `identity_config_invalid` | `count` = decimal integer | Invalid identity section/entries were ignored |
+  | `notice` | `payload_evicted` | `count` = decimal integer | Evicted payload metadata is summarized |
+  | `notice` | `partial_facts_excluded` | `count` = decimal integer | Partial facts are excluded from a share/subtotal |
+  | `notice` | `coverage_provisional`, `report_unmatched`, `privacy_policy_applied`, `counterfactual_excluded`, `assumption_used` | none | Corresponding disclosed state applies |
+  | `unknown` | all `UnknownReasonCode` values | none | The section's dimension cannot be known |
+
+  Clients handle unknown codes/keys with a generic local message, without
+  reflecting inputs or server text. A new code, parameter or key/code pair
+  requires a contract change and test, not an ad-hoc string.
 - Timestamps are safe integer UTC milliseconds. `asOfMs` is the view's
-  reference time; `generatedAtMs` is when it was read. Label separate
-  event/observed and record/accept times where applicable. Compute freshness
-  from the relevant observation and source policy; never apply the newest
-  timestamp to a mixed aggregate. Missing timestamp or policy gives
-  `unknown`; immutable artifact metadata can be `not_applicable`. Stale
-  data may still be a known historical observation, never known live quota.
+  reference time (`generatedAtMs` for current-only blocks, where `asOfMs`
+  equals the read reference time); `generatedAtMs` is when it was read.
+  Label separate event/observed and record/accept times where applicable.
+  Compute freshness from the relevant observation and source policy; never
+  apply the newest timestamp to a mixed aggregate. Missing timestamp or
+  policy gives `unknown`; immutable artifact metadata can be
+  `not_applicable`. Stale data may still be a known historical observation,
+  never known live quota.
 - `coverage.complete` is relative to the named measurement scope.
   Account coverage is not proven by a device list, a plan episode, a
   matching `account_scope` string or the absence of an ingest error.
@@ -799,18 +959,39 @@ Rules:
 ```ts
 type ScaledInt = string; // /^(0|[1-9][0-9]*)$/ — never a JS number
 type SignedScaledInt = string; // ScaledInt or /^-[1-9][0-9]*$/
+type Count = ScaledInt; // non-negative integer count
 
-type Amount =
-  | { readonly unit: "subscription_USD_micros_per_month" | "balance_USD_micros" |
-      "go_denominator_USD_micros"; readonly value: ScaledInt }
+interface SubscriptionMonthlyPrice {
+  readonly unit: "subscription_USD_micros_per_month";
+  readonly value: ScaledInt;
+}
+interface BalanceAmount {
+  readonly unit: "balance_USD_micros"; // reserved; no v1 balance source
+  readonly value: ScaledInt;
+}
+interface QuotaDenominator {
+  readonly unit: "go_denominator_USD_micros"; // quota-share equivalent, never spend
+  readonly value: ScaledInt;
+}
+interface ExactCost {
+  readonly unit: "exact_scaled_usd"; // exact cost, divides by 10^10 to USD micros
+  readonly value: ScaledInt;
+}
+interface ListRate {
+  readonly unit: "list_USD_micros_per_million";
+  readonly perUnit: TokenUnit;
+  readonly value: ScaledInt;
+}
+type AllowanceAmount =
   | { readonly unit: "allowance_units"; readonly value: ScaledInt;
       readonly planVersionId: string; readonly quantityUnit: TokenUnit;
       readonly kind: TokenKind }
   | { readonly unit: "allowance_units"; readonly value: ScaledInt;
-      readonly planVersionId: string; readonly quantityUnit: "plan_points" }
-  | { readonly unit: "list_USD_micros_per_million"; readonly perUnit: TokenUnit;
-      readonly value: ScaledInt }
-  | { readonly unit: "exact_scaled_usd"; readonly value: ScaledInt };
+      readonly planVersionId: string; readonly quantityUnit: "plan_points" };
+
+// Union only for shared helpers; DTO fields name the exact member they use.
+type Amount = SubscriptionMonthlyPrice | BalanceAmount | QuotaDenominator |
+  ExactCost | ListRate | AllowanceAmount;
 
 interface Percent {
   readonly unit: "percent_scaled";
@@ -826,7 +1007,14 @@ interface PercentDelta {
 Rules:
 
 - Money and percentages are integer strings with an explicit unit. A form
-  never receives a float for either.
+  never receives a float for either. Counts are non-negative integer strings
+  when they may exceed safe JS integers.
+- Each DTO field names the exact member it uses: `ExactCost` for spend/fact
+  amounts, `ListRate` for catalog rates, `SubscriptionMonthlyPrice` for
+  episode prices, `QuotaDenominator` for quota denominators, and
+  `AllowanceAmount` for allowances. Runtime validation rejects a wrong
+  unit/`perUnit`, a mismatched enclosing `kind`/`perUnit`, negative counts,
+  non-integer tier bounds, and missing required allowance metadata.
 - The native money kinds have distinct units. The Go denominator is a
   USD-micros equivalent for quota share, never spend or balance.
   `exact_scaled_usd` divides by 10^10 to give USD micros; display that
@@ -952,175 +1140,646 @@ origins for that device; otherwise do not infer a transport history.
   text; command strings come from fixed templates with validated ids and
   generic placeholders. Path details are available to the operator in
   launch configuration only. F6 artifact labels follow §3 F6.
-- The v1 read API uses the `/api/v1` prefix with GET resources `quota`,
+- The v1 read API uses the `/api/v1` prefix with GET-only resources `quota`,
   `spend`, `models`, `models/:provider/:model`, `plan`, `rules`,
-  `rules/:id`, `status`, and `transfer`. Lists can be queried by supported
-  filter and bounded page; status and spend details use typed section/id
-  selectors. Validate names, presence, bounds, syntax and allowed values
-  on the server even for directly constructed requests; reject unknown or
-  malformed selectors without echoing them. Missing entities are not-found,
-  distinct from an empty collection; mismatched DTO major versions fail
+  `rules/:id`, `status`, and `transfer`. Only the GET method is routed
+  (other methods, including HEAD, get 405). Lists can be queried by
+  supported filter and bounded opaque page cursor; `spend` detail and
+  `status`/`transfer` sections use typed section/id selectors. The exact
+  accepted selectors per route are the table in §4.6. Validate names,
+  presence, bounds, syntax and allowed values on the server even for
+  directly constructed requests; reject unknown, repeated or malformed
+  selectors without echoing them. Syntactically invalid IDs/selectors are
+  `invalid_selector`; a valid selector naming no entity is `not_found`
+  (distinct from an empty collection). Mismatched DTO major versions fail
   closed. No endpoint accepts a filesystem path, SQL, command/flags or
   arbitrary export/import bytes.
 - The API cannot run writes. Command templates direct the local operator
   to the CLI on the owning server, with explicit `--sidecar` and `--db`
   placeholders and existing command-specific checks.
 
-### 4.6 Per-endpoint payload shapes
+### 4.6 Endpoints, selectors and payload shapes
 
-Each GET resource under `/api/v1` returns `ViewEnvelope<T>`; `data` has
-the shape below. Unknown fields are omitted, never zero/default. A field
-group that cannot be read is omitted or turned into an `unknown[]` entry
-at the owning section envelope. Empty arrays mean a successful known read
-of an empty collection. Query keys listed here are the only accepted ones
-(plus `asOf` where dated); unknown, repeated or malformed keys are
+A valid route response is an outer `ViewEnvelope<T>`. Its `data` contains
+the required named section fields for that response, each typed as
+`Section<B>` (`type Section<T> = ViewEnvelope<T>` below). Sections are
+independently `known`/`partial`/`unknown` and follow §4.1; the outer
+envelope aggregates the required sections exactly as §4.1 defines (known
+when all are known; partial with union `unknown[]` when some have usable
+data and some are partial/unknown; unknown without `data` only when no
+required section has usable data; outer `error` only for a failed whole
+request/read/validation). A section not required for that response (for
+example, another `status` section when one `section` was requested, or
+list filters when a detail selector was used) is not "unknown". A
+successful empty list is `known` with `data: []`.
+
+Selectors are validated on the server independently of the browser.
+`OpaqueId` is `^[A-Za-z0-9_-]{1,128}$` (ULIDs are 26 uppercase characters);
+`provider`, `model`, `variant`, `taskClass`, `category` and `tier` are
+non-empty bounded decoded path/query tokens validated by their resource
+parser. Decode each path segment once and reject malformed encodings.
+Unknown, repeated or malformed selector keys/values and invalid
+combinations return top-level `unknown` with `error.code = "invalid_selector"`
+(parameter `field` is the closed selector-name code, never the raw value).
+A syntactically valid ID/selector naming no entity or allowed artifact is
+`not_found`; an empty filter result is a known empty collection. No
+endpoint accepts filesystem paths, SQL, flags or upload bytes.
+
+`asOf` is an ISO 8601 timestamp with an explicit offset (`Z` or `±HH:MM`),
+converted to a safe UTC millisecond integer; default is the read time;
+invalid/unsafe values are `invalid_selector`. `from`/`to` are the same
+timestamp form and select fact message time `timestampMs` in
+`[fromMs, toMs)`, with `to` defaulting to read time and `from` omitted
+meaning all history; `from >= to` is `invalid_selector`. `clock` is
+`accepted` or `recorded` only for the tariff-report projection (default
+`accepted`). `basis` is `at_time`, `retroactive_estimate`,
+`fallback_assumption` or `no_usage`. `device` is an opaque device ID in
+`provenance.devices`; it filters device-scoped contributions only, never
+provider account windows. `page` is an opaque server cursor; page size is
+fixed server-side and ordering is deterministic, and an invalid cursor is
 `invalid_selector`.
 
+| API resource (GET only) | Hash route | Accepted selectors | Scope and clocks |
+|---|---|---|---|
+| `/api/v1/quota` | `#/quota` | none | Latest stored residual observations and reconciliation; no `asOf`; observation time is on each row. |
+| `/api/v1/spend` | `#/spend` | list: `from`, `to`, `provider`, `model`, `device`, `basis`; detail (exclusive): `section=fact&id=<factId>` or `section=revision&id=<revisionId>`, optional `asOf`, `clock` | List filters by fact message time; detail `asOf`/`clock` govern only the tariff-report projection. |
+| `/api/v1/models` | `#/models` | `provider`, `page` | Current catalog list at read time; stable base order provider, model. |
+| `/api/v1/models/:provider/:model` | `#/models/:provider/:model` | `asOf`, `variant`, `taskClass`, `device` | `asOf` cuts over catalog terms/privacy snapshots; recommendation, host eligibility, per-device outcomes and the model spend block are current/read-time and labelled so. |
+| `/api/v1/plan` | `#/plan` | `asOf`, `provider`, `tier` | Episodes, windows, denominators and era comparison at `asOf` (default read time); assumed tier is labelled. |
+| `/api/v1/rules` | `#/rules` | `stored` (`active`/`imported_unverified`), `inEffect`, `superseded`, `conflict` (`true`/`false`, exact tri-state match; unknown excluded), `category`, `provider`, `model`, `page`, `asOf` | `asOf` is the reference time for derived states (default read time); unrecognized stored status text matches no `stored` filter. |
+| `/api/v1/rules/:id` | `#/rules/:id` | `asOf` | Rule detail and approval panel; invalid id syntax is `invalid_selector`, missing valid id is `not_found`. |
+| `/api/v1/status` | `#/status` | `section` (one of the ten names below), `id` only with `section=catalog` | No `section` returns the all-sections summary; `id` on another section or without `section` is `invalid_selector`. |
+| `/api/v1/transfer` | `#/transfer` | summary (no selectors); `section=export`; `section=import&id=<artifactId>`; `section=report&id=<artifactId>` | `id` is required for import/report and forbidden for export/summary; IDs not selected at launch are `not_found`. |
+
 ```ts
-// GET quota — F1 last observation and reconciliation
+type Section<T> = ViewEnvelope<T>;
+type OpaqueId = string; // validated ^[A-Za-z0-9_-]{1,128}$
+type PricingBasis = "at_time" | "retroactive_estimate" | "fallback_assumption" | "no_usage";
+type FundedClock = "accepted" | "recorded";
+type PercentInterval = { readonly lower: Percent; readonly upperExclusive: Percent };
+
+// GET quota — F1
 interface ResidualWindowView {
   readonly accountScope: string;      // opaque source scope, never an account name
   readonly windowKey: string;
+  readonly observationId: OpaqueId;
   readonly observedAtMs: number;
-  readonly status: "success" | "partial" | "unavailable";
+  readonly status: "ok" | "unknown";  // recognized safe code; raw source text is never echoed
   readonly usedPercent?: Percent;
   readonly resetsAtMs?: number;
-  readonly resetPassed: boolean;
+  readonly resetPassed?: boolean;     // absent when resetsAtMs is unknown
+}
+interface ReconciliationRowView {
+  readonly accountScope: string;
+  readonly windowKey: string;
+  readonly observationId?: OpaqueId;
+  readonly status: "provisional" | "incomparable" | "computed_only";
+  readonly computed?: Percent;
+  readonly reported?: Percent;
+  readonly reportedInterval?: PercentInterval; // only with floor evidence
+  readonly delta?: PercentDelta;               // comparable scopes only
+  readonly verdict?: "within_2pp" | "outside_2pp"; // unreachable in standalone v1
 }
 interface QuotaData {
-  readonly windows: readonly ResidualWindowView[];
-  readonly reconciliation?: {
-    readonly status: "provisional" | "incomparable";
-    readonly computed?: Percent;
-    readonly reported?: Percent;
-    readonly delta?: PercentDelta;       // only with comparable scope
-    readonly verdict?: "within_2pp" | "outside_2pp"; // unreachable in standalone v1
-  };
+  readonly windows: Section<readonly ResidualWindowView[]>;
+  readonly reconciliation: Section<readonly ReconciliationRowView[]>;
 }
 
-// GET spend?from=&to=&provider=&model=&device=&basis= — F1 history
-interface SpendData {
-  readonly period: { readonly clock: "accepted" | "recorded";
-    readonly fromMs?: number; readonly toMs: number };
-  readonly knownSubtotal?: Amount;       // exact_scaled_usd, partial subtotal
-  readonly groups: readonly {
-    readonly groupBy: "window" | "model" | "provider" | "basis";
-    readonly key: string;
-    readonly amount?: Amount;
-    readonly facts: number;
-    readonly provenance: Provenance;
-  }[];
-  readonly models: readonly { readonly provider: string;
-    readonly model: string; readonly amount?: Amount; readonly share?: Percent }[];
+// GET spend — F1 list and detail
+interface SpendPeriodView {
+  readonly clock: "message_time";
+  readonly fromMs?: number;
+  readonly toMs: number;
 }
-
-// GET models?provider=&asOf=&page= — F2 list
-interface ModelListData {
-  readonly items: readonly { readonly provider: string; readonly model: string;
-    readonly era: "free" | "paid" | "unknown";
-    readonly hostAllowed: "allowed" | "denied" | "unreported" }[];
-  readonly nextPage?: string;            // opaque validated cursor
+interface SpendGroupView {
+  readonly groupBy: "window" | "model" | "provider" | "basis";
+  readonly key: string;
+  readonly amount?: ExactCost;
+  readonly facts: Count;
+  readonly completeness: "full" | "partial";
+  readonly provenance: Provenance;
 }
+interface SpendModelShareView {
+  readonly provider: string;
+  readonly model: string;
+  readonly amount?: ExactCost;
+  readonly share?: Percent;
+}
+interface SpendListData {
+  readonly period: SpendPeriodView;
+  readonly knownSubtotal?: ExactCost; // never named total; full/partial split is in groups
+  readonly groups: readonly SpendGroupView[];
+  readonly models: readonly SpendModelShareView[];
+}
+interface FactLineView {
+  readonly kind: TokenKind;
+  readonly quantityUnit: TokenUnit;
+  readonly count: Count;
+  readonly rate?: ListRate;
+  readonly amount?: ExactCost;
+}
+type BoundaryReasonCode = "invalid_time" | "clock_or_interval" |
+  "hidden_changes" | "conflicting_evidence" | "evidence_outside_interval" |
+  "insufficient_evidence" | "unknown";
+interface TariffReportView {
+  readonly asOfMs: number;
+  readonly clock: FundedClock;
+  readonly boundary:
+    | { readonly status: "resolved"; readonly date: string;
+        readonly provenance: "official" | "event" | "launch" | "estimate";
+        readonly precision?: "date" }
+    | { readonly status: "unknown"; readonly reason: BoundaryReasonCode };
+  readonly projection:
+    | { readonly status: "selected"; readonly basis: PricingBasis;
+        readonly factId: OpaqueId }
+    | { readonly status: "unknown";
+        readonly reason: "no_fact" | "invalid_graph" | "conflict" | "invalid_basis" };
+  readonly label?: { readonly date: string;
+    readonly provenance: "official" | "event" | "launch" | "estimate";
+    readonly precision?: "date" };
+  readonly newTariffApplies?: boolean;
+}
+interface SpendFactDetailData {
+  readonly section: "fact";
+  readonly factId: OpaqueId;
+  readonly revisionId: OpaqueId;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly variant?: string;
+  readonly pricingBasis: PricingBasis;
+  readonly completeness: "full" | "partial";
+  readonly knownSubtotal?: ExactCost; // partial facts never expose a total
+  readonly unknownDimensions: readonly DimensionCode[];
+  readonly lines: readonly FactLineView[];
+  readonly tariffReport: Section<TariffReportView>;
+  readonly auditCommand?: string;      // uses --revision <validated revisionId>, not --fact
+}
+interface SpendUnpricedDetailData {
+  readonly section: "revision";
+  readonly revisionId: OpaqueId;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly variant?: string;
+  readonly state: "unpriced";
+  readonly tariffReport: Section<TariffReportView>;
+}
+type SpendResponseData =
+  | { readonly list: Section<SpendListData> }
+  | { readonly detail: Section<SpendFactDetailData | SpendUnpricedDetailData> };
 
-// GET models/:provider/:model?asOf=&variant=&taskClass=&device=
-interface ModelCardData {
-  readonly identity: { readonly provider: string; readonly model: string;
-    readonly aliases?: readonly string[] };
-  readonly terms: { readonly asOfMs: number;
-    readonly era: "free" | "paid" | "unknown";
-    readonly rates: readonly { readonly kind: string; readonly unit: string;
-      readonly usdMicrosPerMillion: Amount; readonly tierMinContext: number }[];
-    readonly multipliers: readonly { readonly ruleKind: "time" | "date";
-      readonly factor: ScaledInt; readonly days?: readonly string[] }[];
-    readonly provenance: Provenance };
-  readonly privacy?: { readonly group: "ZDR+" | "ZDR-" | "TRN" | "UNK";
-    readonly missingAttributes: readonly string[];
-    readonly limitedRegions?: boolean };
+// GET models — F2
+interface ModelListItemView {
+  readonly provider: string;
+  readonly model: string;
+  readonly era: "free" | "paid" | "unknown";
   readonly hostAllowed: "allowed" | "denied" | "unreported";
-  readonly recommendation?: { readonly status: "advise" | "shadow" | "denied";
-    readonly successRate?: Percent; readonly total: number;
-    readonly outcomesSeen: number; readonly manual: number;
-    readonly automatic: number; readonly noPositiveEvidence?: boolean };
-  readonly spend?: SpendData;
-  readonly planCoverage?: { readonly provider: string; readonly episodeId?: string;
-    readonly denominator?: Amount };
+  readonly hostRestriction?: "not_in_host_catalog";
 }
-
-// GET plan?asOf=&tier=
-interface PlanData {
-  readonly episodes: readonly { readonly id: string; readonly provider: string;
-    readonly tier: string; readonly kind: "subscription" | "free_period";
-    readonly price?: Amount; readonly fromMs: number; readonly toMs?: number }[];
-  readonly gaps: readonly { readonly fromMs: number; readonly toMs: number }[];
-  readonly windows: readonly { readonly windowKey: string; readonly basis: string;
-    readonly cap?: Percent;
-    readonly pace?: { readonly usedPercent: Percent; readonly resetsAtMs?: number;
-      readonly exhaustionEstimateMs?: number } }[];
-  readonly denominators: readonly { readonly model: string;
-    readonly denominator?: Amount; readonly assumedTier?: boolean }[];
-  readonly eras: readonly { readonly eraId: string; readonly ownShare?: Percent;
-    readonly counterfactualShare?: Percent; readonly listUsd?: Amount;
-    readonly eraPrice?: Amount; readonly devicesIncluded: readonly string[] }[];
-}
-
-// GET rules?status=&category=&provider=&model=&page= — F3 list
-interface RuleListData {
-  readonly items: readonly { readonly id: string; readonly category: string;
-    readonly status: "active" | "imported_unverified" | "superseded" | "conflict" |
-      "outside_interval"; readonly effectiveFromMs?: number;
-    readonly effectiveToMs?: number }[];
+interface ModelListData {
+  readonly items: Section<readonly ModelListItemView[]>;
   readonly nextPage?: string;
 }
-// GET rules/:id — F3 detail
+interface ModelAliasView {
+  readonly alias: string;
+  readonly canonicalModelId?: string;
+  readonly ambiguous: boolean;
+}
+interface ModelIdentityView {
+  readonly provider: string;
+  readonly model: string;
+  readonly aliases?: readonly ModelAliasView[];
+}
+interface PeakMultiplierView {
+  readonly ruleKind: "time" | "date";
+  readonly factorScaled: ScaledInt; // integer scale 10 000: 10 000 = x1, 0 = explicit free
+  readonly utcDays?: readonly string[];
+  readonly utcWindows?: readonly { readonly start: string; readonly end: string }[];
+  readonly dateFromMs?: number;
+}
+interface ModelRateView {
+  readonly kind: TokenKind;
+  readonly rate: ListRate; // rate.perUnit is the same exact unit as the enclosing rate
+  readonly tierMinContextTokens: ScaledInt;
+}
+interface ModelTermsView {
+  readonly asOfMs: number;
+  readonly era: "free" | "paid" | "unknown";
+  readonly rates: readonly ModelRateView[];
+  readonly multipliers: readonly PeakMultiplierView[];
+  readonly provenance: Provenance;
+}
+interface ModelPrivacyView {
+  readonly group: "ZDR+" | "ZDR<n>" | "ZDR-" | "TRN" | "UNK";
+  readonly missingAttributes: readonly string[];
+  readonly limitedRegions?: boolean;
+  readonly appliedLevel: "advise" | "shadow" | "deny";
+  readonly policySource: "builtin" | "owner" | "unknown";
+  readonly demotionReasons: readonly string[];
+  readonly provenance: Provenance;
+}
+interface ModelRecommendationView {
+  readonly status: "advise" | "shadow" | "denied";
+  readonly successRate?: Percent;
+  readonly total: Count;
+  readonly outcomesSeen: Count;
+  readonly manual: Count;
+  readonly automatic: Count;
+  readonly untaggedFailures: Count;
+  readonly noPositiveEvidence?: boolean;
+}
+interface DeviceOutcomeCountView {
+  readonly deviceId?: OpaqueId;
+  readonly origin: "local" | "imported" | "mixed" | "unknown";
+  readonly sourceDeviceId?: OpaqueId;
+  readonly successes: Count;
+  readonly failures: Count;
+  readonly total: Count;
+}
+interface PlanCoverageView {
+  readonly provider: string;
+  readonly episodeId?: OpaqueId;
+  readonly denominator?: QuotaDenominator;
+}
+interface ModelCardData {
+  readonly identity: Section<ModelIdentityView>;
+  readonly terms: Section<ModelTermsView>;
+  readonly privacy: Section<ModelPrivacyView>;
+  readonly hostAllowed: Section<{
+    readonly status: "allowed" | "denied" | "unreported";
+    readonly reason?: "not_in_host_catalog";
+  }>;
+  readonly recommendation: Section<ModelRecommendationView>;
+  readonly perDeviceOutcomes: Section<readonly DeviceOutcomeCountView[]>;
+  readonly spend: Section<SpendListData>;
+  readonly planCoverage: Section<PlanCoverageView>;
+}
+
+// GET plan — F4
+type WindowSpecView =
+  | { readonly key: string; readonly kind: "fixed"; readonly lengthMs: number;
+      readonly anchorMs: number; readonly capPercent: Percent }
+  | { readonly key: string; readonly kind: "calendarMonthly";
+      readonly anchorMs: number; readonly capPercent: Percent };
+interface WindowPaceView {
+  readonly interval: { readonly startMs: number; readonly endMs: number };
+  readonly usedSharePercent: Percent; // percent of monthly allowance used
+  readonly capUsedPercent: Percent;   // percent of this window's cap used
+  readonly resetsAtMs?: number;
+  readonly exhaustionEstimateMs?: number; // only bounded window + sufficient complete data
+}
+type PlanWindowView =
+  | { readonly basis: "plan"; readonly planVersionId: OpaqueId;
+      readonly spec: WindowSpecView; readonly pace: Section<WindowPaceView> }
+  | { readonly basis: "derived_from_provider_resetsAt";
+      readonly observationId: OpaqueId; readonly observedAtMs: number;
+      readonly spec: WindowSpecView;
+      readonly assumedFields: readonly ("anchorMs" | "lengthMs" | "capPercent")[];
+      readonly pace: Section<WindowPaceView> }
+  | { readonly basis: "all_history_no_plan"; readonly fromMs: number;
+      readonly toMs: number; readonly computedShare?: Percent };
+  // all_history_no_plan has no spec, reset, countdown or pace
+interface PlanEpisodeView {
+  readonly id: OpaqueId;
+  readonly planVersionId: OpaqueId;
+  readonly provider: string;
+  readonly tier: string;
+  readonly kind: "subscription" | "free_period";
+  readonly price?: SubscriptionMonthlyPrice;
+  readonly fromMs: number;
+  readonly toMs?: number;
+}
+interface PlanGapView { readonly fromMs: number; readonly toMs: number; }
+interface DenominatorRowView {
+  readonly provider: string;
+  readonly tier: string;
+  readonly model: string;
+  readonly denominator?: QuotaDenominator;
+  readonly source: "episode_override" | "catalog_snapshot" | "missing";
+  readonly planVersionId?: OpaqueId;
+  readonly snapshotId?: OpaqueId;
+  readonly assumedTier?: boolean;
+}
+interface EraRowView {
+  readonly eraId: string;
+  readonly kind: "subscription" | "free_period" | "unknown";
+  readonly ownShare?: Percent;
+  readonly counterfactualShare?: Percent;
+  readonly listUsdEquivalent?: ExactCost;
+  readonly eraPrice?: SubscriptionMonthlyPrice;
+  readonly devicesIncluded: readonly OpaqueId[];
+}
+interface PlanData {
+  readonly episodes: Section<readonly PlanEpisodeView[]>;
+  readonly gaps: Section<readonly PlanGapView[]>;
+  readonly windows: Section<readonly PlanWindowView[]>;
+  readonly denominators: Section<readonly DenominatorRowView[]>;
+  readonly eras: Section<readonly EraRowView[]>;
+}
+
+// GET rules — F3 list and detail
+type RuleStoredStatus = "active" | "imported_unverified" | "unknown";
+interface RuleDerivedStates {
+  readonly asOfMs: number;
+  readonly superseded: boolean | null; // null = unknown
+  readonly inEffect: boolean | null;
+  readonly conflict: boolean | null;
+}
+interface RuleListItemView {
+  readonly id: OpaqueId;
+  readonly category: string;
+  readonly storedStatus: RuleStoredStatus;
+  readonly derived: RuleDerivedStates;
+  readonly effectiveFromMs?: number;
+  readonly effectiveToMs?: number;
+}
+interface RuleListData {
+  readonly items: Section<readonly RuleListItemView[]>;
+  readonly nextPage?: string;
+}
+interface RuleScopeView {
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly sourceKind?: string;
+}
+type RulePredicateView =
+  | { readonly op: "all" | "any"; readonly args: readonly RulePredicateView[] }
+  | { readonly op: "not"; readonly arg: RulePredicateView }
+  | { readonly op: "eq"; readonly field: string;
+      readonly value: string | number | boolean };
+interface RuleRateOverrideView {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  readonly usdMicrosPerMillionTokens: string; // validated canonical decimal
+  readonly tierMinContextTokens: ScaledInt;
+}
+interface RuleValueView {
+  readonly factorScaled?: ScaledInt; // 0 is an explicit free rule
+  readonly when?: RulePredicateView;
+  readonly rateOverrides?: readonly RuleRateOverrideView[];
+}
+type RuleEvidenceRef =
+  | { readonly kind: "observation" | "boundary_evidence" | "interpretation";
+      readonly id: OpaqueId }
+  | { readonly kind: "unknown" }; // unrecognized kinds collapse, never passthrough
 interface RuleDetailData {
-  readonly id: string; readonly category: string; readonly format: string;
-  readonly scope: readonly { readonly key: string; readonly value: string }[];
-  readonly value?: readonly { readonly key: string; readonly value: string }[];
-  readonly effectiveFromMs?: number; readonly effectiveToMs?: number;
-  readonly recordedAtMs?: number; readonly acceptedAtMs?: number;
-  readonly supersedes?: readonly string[]; readonly corrects?: readonly string[];
-  readonly evidence: readonly { readonly id: string; readonly kind: string }[];
-  readonly status: "active" | "imported_unverified" | "superseded" | "conflict" |
-    "outside_interval";
-  readonly approvalCommand?: string;     // fixed template, eligible rows only
+  readonly id: OpaqueId;
+  readonly category: string;
+  readonly format: "modeltally.tariff-rule.v1" | "unsupported" | "invalid";
+  readonly storedStatus: RuleStoredStatus;
+  readonly derived: RuleDerivedStates;
+  readonly scope?: RuleScopeView;
+  readonly effectiveFromMs?: number;
+  readonly effectiveToMs?: number;
+  readonly recordedAtMs?: number;
+  readonly acceptedAtMs?: number;
+  readonly supersedes?: OpaqueId;
+  readonly corrects?: OpaqueId;
+  readonly value: Section<RuleValueView>;
+  readonly evidence: Section<readonly RuleEvidenceRef[]>;
+  readonly approvalCommand?: string;
   readonly approvalDryRunCommand?: string;
 }
 
-// GET status?section=&id= — F5; each section is its own envelope
-interface StatusData {
-  readonly sections: Readonly<Record<StatusSection, ViewEnvelope<unknown>>>;
+// GET status — F5; every section is its own typed envelope
+type StatusSectionName = "source" | "sidecar" | "identity" | "catalog" |
+  "ingest" | "observations" | "retention" | "launches" | "generations" |
+  "counts";
+interface SourceStatusData {
+  readonly sourceLabel: string;
+  readonly schemaGate: "passed" | "not_checked";
 }
-type StatusSection = "source" | "sidecar" | "identity" | "catalog" | "ingest" |
-  "observations" | "retention" | "launches" | "generations" | "counts";
+interface SidecarStatusData {
+  readonly layout: "current";
+  readonly sizeBytes?: ScaledInt;
+  readonly deviceId?: OpaqueId;
+  readonly integrityCheck: "pass" | "fail" | "not_checked";
+  readonly foreignKeyCheck: "pass" | "fail" | "not_checked";
+}
+interface DeviceSeenView {
+  readonly deviceId?: OpaqueId;
+  readonly origin: "local" | "imported" | "mixed" | "unknown";
+  readonly sourceDeviceId?: OpaqueId;
+  readonly localLabel?: string;
+  readonly revisions: Count;
+  readonly facts: Count;
+  readonly outcomes: Count;
+  readonly launches: Count;
+  readonly firstActivityMs?: number;
+  readonly lastActivityMs?: number;
+}
+interface SubscriptionLabelView {
+  readonly provider: string;
+  readonly tier: string;
+  readonly planVersionId?: OpaqueId;
+  readonly localLabel?: string; // local declaration, never stored/exported
+  readonly localOwnerLabel?: string;
+}
+interface IdentityStatusData {
+  readonly installationInitialized: boolean;
+  readonly installation?: { readonly deviceId: OpaqueId;
+    readonly localLabel?: string };
+  readonly subscriptions: readonly SubscriptionLabelView[];
+  readonly devices: readonly DeviceSeenView[];
+}
+interface CatalogSnapshotView {
+  readonly id: OpaqueId;
+  readonly sourceKind: "go" | "zen" | "modelsdev";
+  readonly fetchedAtMs: number;
+  readonly lastSeenAtMs?: number;
+  readonly counts: { readonly models: Count; readonly rates: Count;
+    readonly multipliers: Count };
+  readonly trustState: "trusted" | "archived" | "unknown";
+  readonly freshness: Freshness;
+}
+interface CatalogStatusData {
+  readonly snapshots: readonly CatalogSnapshotView[];
+}
+interface CatalogSnapshotDetailData {
+  readonly snapshot: CatalogSnapshotView;
+}
+interface IngestStatusData {
+  readonly cursorRowid?: ScaledInt;
+  readonly watermark?: string;
+  readonly lastStateUpdateMs?: number;
+  readonly lastFullResyncMs?: number;
+  readonly changeFlags?: readonly string[]; // allowlisted flag codes only
+}
+interface CatalogObservationView {
+  readonly id: OpaqueId;
+  readonly kind: string;
+  readonly sourceKind: string;
+  readonly status: "success" | "failed" | "partial" | "unavailable";
+  readonly completeness: "complete" | "partial" | "unknown";
+  readonly httpStatus?: number;
+  readonly observedAtMs?: number;
+  readonly acceptedAtMs?: number;
+  readonly payloadState: "present" | "evicted" | "missing" | "unknown";
+  readonly payloadExpiresAtMs?: number;
+}
+interface InterpretationView {
+  readonly id: OpaqueId;
+  readonly observationId: OpaqueId;
+  readonly interpreter: string;
+  readonly interpretedAtMs?: number;
+  readonly inventoryStatus: "complete" | "partial" | "unknown";
+  readonly pricesStatus: "complete" | "partial" | "unknown";
+  readonly attributesStatus: "complete" | "partial" | "unknown";
+}
+interface ResidualObservationView {
+  readonly observationId: OpaqueId;
+  readonly accountScope: string;
+  readonly kind: string;
+  readonly observedAtMs: number;
+  readonly windows: readonly ResidualWindowView[];
+  readonly payloadState: "present" | "evicted" | "missing" | "unknown";
+  readonly payloadExpiresAtMs?: number;
+}
+interface ObservationsStatusData {
+  readonly catalogObservations: readonly CatalogObservationView[];
+  readonly interpretations: readonly InterpretationView[];
+  readonly residualObservations: readonly ResidualObservationView[];
+}
+interface RetentionStatusData {
+  readonly payloadMaxBytes?: ScaledInt;
+  readonly payloadTtlMs?: ScaledInt;
+  readonly payloadBudgetBytes?: ScaledInt;
+  readonly rawDataDays?: ScaledInt;
+  readonly observerCommittedMarkerCap?: ScaledInt;
+  readonly payloadExpiries?: readonly { readonly id: OpaqueId;
+    readonly expiresAtMs?: number }[];
+  // absent settings/expiries are omitted, never zero
+}
+interface LaunchView {
+  readonly runId: OpaqueId;
+  readonly deviceId?: OpaqueId;
+  readonly anchor?: string;       // validated launch-anchor code
+  readonly source?: string;       // validated launch-source code
+  readonly launchedAtMs?: number;
+  readonly heartbeatAtMs?: number;
+  readonly closedAtMs?: number;
+  readonly refreshStatus?: string; // validated launch refresh-status code
+  readonly covered: boolean | null;
+}
+interface LaunchesStatusData { readonly launches: readonly LaunchView[]; }
+interface GenerationCountView {
+  readonly stamp: string; // validated normgen-* or pricegen-* stamp
+  readonly rows: Count;
+}
+interface GenerationsStatusData {
+  readonly normGenerations: readonly GenerationCountView[];
+  readonly priceGenerations: readonly GenerationCountView[];
+}
+interface ProviderCountView {
+  readonly provider: string;
+  readonly fullFacts: Count;
+  readonly partialFacts: Count;
+  readonly unpricedRevisions: Count;
+}
+interface CountsStatusData {
+  readonly revisions: Count;
+  readonly pricedByProvider: readonly ProviderCountView[];
+  readonly pricingAttempts: Count;
+  readonly populations: readonly {
+    readonly code: "revisions" | "full_facts" | "partial_facts" |
+      "unpriced_revisions" | "pricing_attempts";
+    readonly count: Count;
+  }[];
+}
+interface StatusSectionMap {
+  source: SourceStatusData;
+  sidecar: SidecarStatusData;
+  identity: IdentityStatusData;
+  catalog: CatalogStatusData;
+  ingest: IngestStatusData;
+  observations: ObservationsStatusData;
+  retention: RetentionStatusData;
+  launches: LaunchesStatusData;
+  generations: GenerationsStatusData;
+  counts: CountsStatusData;
+}
+type StatusSummaryData = {
+  readonly [K in StatusSectionName]: Section<StatusSectionMap[K]>
+};
+type StatusSectionResult = {
+  [K in StatusSectionName]: { readonly section: K;
+    readonly result: Section<StatusSectionMap[K]> }
+}[StatusSectionName];
+type StatusDetailResult = { readonly section: "catalog";
+  readonly id: OpaqueId; readonly result: Section<CatalogSnapshotDetailData> };
+type StatusResponseData = StatusSummaryData | StatusSectionResult |
+  StatusDetailResult;
 
-// GET transfer?section=&id= — F6
-interface TransferData {
-  readonly exportPreview?: { readonly deviceId?: string;
-    readonly counts: readonly { readonly entity: string; readonly count: number }[];
-    readonly cursor?: string; readonly previewAtMs: number;
-    readonly payloadChecksum?: string;
-    readonly exportCommand: string };
-  readonly importPreview?: { readonly label: string;
-    readonly schemaVersion?: number; readonly sourceDeviceId?: string;
-    readonly cursor?: string; readonly counts?: readonly {
-      readonly entity: string; readonly count: number }[];
-    readonly verification: "valid" | "checksum_mismatch" | "checksum_malformed" |
-      "checksum_missing" | "version_unsupported" | "invalid";
-    readonly importCommand: string };
-  readonly report?: { readonly label: string; readonly sourceDeviceId?: string;
-    readonly cursor?: string; readonly imported?: readonly {
-      readonly table: string; readonly count: number }[];
-    readonly matchedPreview?: boolean };
+// GET transfer — F6
+interface ArtifactSummaryView {
+  readonly id: OpaqueId;
+  readonly kind: "envelope" | "report";
+  readonly label: string; // generic/allowlisted label, never a path or filename
 }
+interface ExportPreviewView {
+  readonly deviceId?: OpaqueId;
+  readonly counts: readonly { readonly entity: string; readonly count: Count }[];
+  readonly cursor?: string;
+  readonly previewAtMs: number;
+  readonly payloadChecksum?: string;
+  readonly exportCommand?: string;
+}
+interface ImportPreviewView {
+  readonly schemaVersion: 2 | 3;
+  readonly sourceDeviceId: OpaqueId;
+  readonly cursor?: string;
+  readonly counts: readonly { readonly entity: string; readonly count: Count }[];
+  readonly importCommand: string;
+}
+interface ImportReportView {
+  readonly sourceDeviceId?: OpaqueId;
+  readonly cursor?: string;
+  readonly imported?: readonly { readonly table: string; readonly count: Count }[];
+}
+interface TransferSummaryData {
+  readonly artifacts: Section<readonly ArtifactSummaryView[]>;
+  readonly exportPreview: Section<ExportPreviewView>;
+}
+type TransferResponseData =
+  | TransferSummaryData
+  | { readonly section: "export"; readonly result: Section<ExportPreviewView> }
+  | { readonly section: "import"; readonly id: OpaqueId;
+      readonly result: Section<ImportPreviewView> }
+  | { readonly section: "report"; readonly id: OpaqueId;
+      readonly result: Section<ImportReportView> };
 ```
 
-`StatusData` sections use the same envelope recursively so an unread
-section is `unknown` with `error` without hiding readable ones. For all
-endpoints the `asOf` selector, where accepted, is an ISO timestamp with
-offset; `device` is an opaque id present in `provenance.devices`. Command
-templates in payloads are assembled by the server from fixed strings and
-validated identifiers; any dynamic value that fails validation removes
-the command instead of rendering it.
+Section rules for these shapes:
+
+- Unknown or not-applicable fields inside a section's `data` are omitted and
+  explained by that section's nonempty `unknown[]` (or by a top-level
+  `unknown[]` when the section itself is `unknown`); they are never encoded
+  as zero, `false`, empty arrays or invented strings. A `partial` section
+  has usable `data`; a section with no usable data is `unknown` and omits
+  `data`.
+- For status, no `section` requires all ten summary sections; `section=<name>`
+  requires only that named section; `section=catalog&id=<snapshotId>`
+  requires the catalog detail result. Diagnostics are read-only and bounded:
+  integrity/foreign-key summaries are only `pass`/`fail`/`not_checked`, never
+  raw SQLite output; an uninitialized installation sets
+  `installationInitialized: false` without creating a device id.
+- For transfer, summary requires `artifacts` and `exportPreview`;
+  `section=import|report` require the selected artifact's preview/report
+  section. A selected artifact's validation failure is that section's
+  `unknown` with the specific `error.code` from F6; no `data`, `counts` or
+  `importCommand` is shown for an invalid/unknown artifact. An unselected
+  artifact request is `not_found`; a missing input (no launch artifacts at
+  all) is a known empty `artifacts` list plus a `not_recorded` unknown on the
+  relevant preview section.
+- Transfer artifact IDs (`artifactId`) use the stricter F6 launch-ID
+  pattern `^[a-z][a-z0-9_-]{0,31}$` and are unique across `--transfer` and
+  `--report`. `label` is a fixed generic display label derived from the
+  validated ID/kind, never a filename or path. Selected files are read once
+  at startup (`.json`, existing regular file, size cap) and never re-read
+  per request; only the parsed summary enters the DTO.
+- Commands in DTOs are assembled by the server from fixed templates with
+  validated IDs and generic `--sidecar`/`--db`/`<file>` placeholders. If a
+  dynamic value fails validation, the command is omitted; no command echoes
+  a path or raw input.
 
 ---
 
@@ -1158,14 +1817,18 @@ controls, model switching, editing OpenCode config, a task-class
 classifier, a new burn-rate predictor, or charts that need uncollected
 history. F4 only projects the existing labelled window pace estimate.
 
-### 5.1 Suggested delivery slices
+### 5.1 Suggested delivery slices (guidance)
 
-Each slice is independently testable and leaves `npm.cmd run verify` green;
-no slice starts the next form's UI before the shell and DTO exist.
+§5.1 is guidance: a suggested delivery order, not a second contract. G1–G13
+and the per-form criteria in §6 remain normative. Each slice is
+independently testable and leaves `npm.cmd run verify` green; no slice
+starts the next form's UI before the shell and DTO exist.
 
-1. Shell: read-only loopback server, health/`/status` subset, DTO envelope,
-   value types and message table, no-write and origin tests.
-2. F1: persisted windows, reconciliation and spend on existing core reads.
+1. Shell: read-only loopback server, `GET /api/v1/status` source/sidecar
+   sections, DTO envelope/sections, value types and message table, no-write
+   and origin tests.
+2. F1: persisted windows, reconciliation, spend and fact detail on existing
+   core reads.
 3. F5 data status and F2 model card.
 4. F4 plan/windows/limits and F3 rules (read-only; commands as text).
 5. F6 export/import preview and report, with launch-selected allowlisted
@@ -1185,11 +1848,15 @@ Global:
 - G1. Every DTO value of money or percent is a string with a unit; a test
   rejects numeric values and allowance amounts missing their quantity unit,
   plan version or applicable kind.
-- G2. Every partial response has usable `data` and nonempty `unknown`; no
-  incomplete measure is named `total`. Every unknown response has nonempty
-  `unknown[]` with a reason for each dimension and omits `data`. Only
-  failed requests, reads and validations have `error`, alongside reason
-  `request_failed`. A successful empty list is `known`.
+- G2. At every envelope (outer response or section): `known` carries `data`
+  (a successful empty list included) and omits `unknown`/`error`; `partial`
+  carries usable `data` and nonempty `unknown`; `unknown` carries nonempty
+  `unknown[]` with a reason for each dimension and omits `data`. Only failed
+  requests, reads and validations have `error`, alongside reason
+  `request_failed`; absent sources/evidence/incomparable scope use
+  `unknown[]` without `error`. The outer envelope aggregates only the
+  required sections (§4.1); unrequested sections are not unknown. No
+  incomplete measure is named `total`.
 - G3. Each measure has explicit or applicable inherited provenance.
   Removing a required pricing snapshot makes a rate/share unknown, not
   zero; a stored exact cost can remain known with unavailable snapshot
@@ -1225,10 +1892,14 @@ Global:
   visible focus, and pass WCAG 2.2 AA contrast; status is never color-only.
   Deep links and Back/Forward restore valid selectors; invalid ones are
   rejected without rendering their raw values.
-- G12. Read endpoints are GET only. Assert no write route exists and that
-  reads cannot create/update a database, invoke commands or write files.
-  Direct API requests with malformed selectors fail safely even without
-  browser validation.
+- G12. Read endpoints are GET only (other methods, including HEAD, return
+  405). Assert no write route exists and that reads cannot create/update a
+  database, invoke commands, write files or contact the network; a missing
+  sidecar/source file or parent directory is never created. Only the §4.6
+  resource/selector combinations are accepted; direct API requests with
+  malformed/repeated selectors fail safely without echo, syntactically
+  invalid selectors are `invalid_selector`, missing valid entities are
+  `not_found`.
 - G13. Every view that aggregates device-scoped rows carries `coverage` and
   `provenance.devices` with one entry per known contributing installation
   (unknown attribution is explicit); an attributable imported row keeps its
@@ -1244,31 +1915,60 @@ Per form:
   Without independent proof, a v1 comparison is always `provisional`
   and contains no verdict, even if the device list looks complete; without
   comparable scope it shows separate values and no drift. Stored residuals
-  are always labelled with their observation time.
+  are always labelled with their observation time; `residual_window.status`
+  is projected only as a recognized safe code (`ok`) or `unknown`, never raw
+  text or a coerced category. Fact detail is addressed by `factId` for
+  priced/partial facts or `revisionId` for unpriced records; its tariff
+  report exposes boundary/projection status, clock, `asOfMs` and resolved
+  label without internal evidence intervals, and the audit command uses
+  `--revision`.
 - F2: free/paid/unknown is evaluated at the as-of date from the snapshot in
-  effect; missing privacy attributes are listed and the classifier's group is
-  rendered with the applied level (`UNK` denied by default); an ambiguous
-  alias is shown ambiguous.
-- F3: only an eligible `imported_unverified` rule shows the approval
-  command; approval appends one active assertion, and repeat approval is
-  rejected. Equal-authority conflicts show `unknown`; unresolved or
-  date-only boundaries preserve missing dates or date-only precision.
+  effect; missing privacy attributes are listed and the classifier's group
+  (including the reserved `ZDR<n>`) is rendered with the applied level
+  (`UNK` denied by default), policy source and demotion reasons; an ambiguous
+  alias is shown ambiguous. Multipliers expose `factor_scaled` at scale
+  10 000 (0 = explicit free) with their UTC days/windows or `date_from`
+  condition; per-device outcome counts stay in expansion and use origin and
+  fingerprints.
+- F3: only an eligible rule (valid supported format, `storedStatus`
+  `imported_unverified`, no active assertion superseding it) shows the
+  approval command; approval appends one active assertion, and repeat
+  approval is rejected. Stored free-form status text is never echoed raw;
+  recognized stored status and independent tri-state derived states
+  (`superseded`, `inEffect`, `conflict`) are distinct fields evaluated at
+  `asOf`. Equal-authority conflicts show `unknown`; unresolved or date-only
+  boundaries preserve missing dates or date-only precision.
 - F4: an unattributed gap stays a gap; a counterfactual share is labelled and
   excluded from quota totals; a missing denominator makes that model's share
-  unknown. An all-history fallback does not show a countdown or pace.
+  unknown. `fixed` windows require positive `lengthMs`, `calendarMonthly`
+  uses the UTC anchor without `lengthMs`; the cap share of monthly allowance
+  and the percent of cap used are distinct measures. An all-history fallback
+  has no spec, pace, reset or countdown.
 - F5: every observation row shows completeness; payload contents are never
-  rendered; retention expiry is shown as a date when recorded. The identity
-  panel separates this installation from imported devices and marks local
-  labels.
-- F6: v3 preview shows fingerprint, counts, capture time and candidate
-  checksum. Only operator-selected launch artifacts from the allowed set
-  can be read; DTOs and pages expose neither paths nor unapproved names.
-  The verifier accepts valid v2 and v3 with checksums, refuses v4 separately
-  from a missing/malformed checksum or a checksum mismatch, and does not
-  imply import success.
-  A supplied report names the source device and reported counts; invoked
-  separately, CLI import leaves new snapshots archived and newly imported
-  active rules unverified.
+  rendered; retention expiry is shown as a date when recorded; integrity and
+  foreign-key checks show only `pass`/`fail`/`not_checked`, never raw SQLite
+  output. Each of the ten status sections is a typed envelope; a requested
+  single section does not claim unrequested sections are unknown. The
+  identity panel separates this installation from imported devices and
+  marks local labels; an uninitialized installation does not create a
+  device id. Diagnostic mode still serves the shell and status when the
+  sidecar or source cannot be opened, with the corresponding safe error and
+  no path.
+- F6: export preview shows device fingerprint, counts, capture time and
+  candidate checksum. Artifacts are selected only at launch via argv
+  `--transfer <id>=<path>`/`--report <id>=<path>` with unique
+  `^[a-z][a-z0-9_-]{0,31}$` IDs, existing regular `.json` files within
+  64 MiB, read once at startup and never re-read per request; DTOs, pages
+  and logs expose only generic labels and parsed summaries, never paths or
+  raw filenames. A single section error-code taxonomy distinguishes
+  missing, unreadable, invalid, checksum missing/malformed/mismatch,
+  unsupported version and unsafe timestamp; valid v2 and v3 with verified
+  checksums are accepted; unsupported version is refused before checksum
+  checks; an invalid/unknown preview has no `importCommand`. An unselected
+  artifact is `not_found`; no selected input is `not_recorded` without error.
+  A supplied report names the source device and reported counts, with no
+  inferred preview match; invoked separately, CLI import leaves new
+  snapshots archived and newly imported active rules unverified.
 
 ### 6.1 Test plan and fixtures
 
@@ -1278,29 +1978,62 @@ beyond the G-list:
 
 - Fixture sidecars: fresh empty current-layout; populated multi-device with
   local and imported rows; partial facts with unknown dimensions; stale
-  catalog/observation with passed reset; missing `device_id`; unsupported
-  layout marker; missing sidecar and missing source.
-- DTO unit tests: each projector returns the §4.6 shape, money/percent are
-  strings with units, `known`/`partial`/`unknown` invariants hold, and
-  every code/key/param combination is registered in the message table.
+  catalog/observation with passed reset; explicit peak multiplier ×0;
+  residual window with unrecognized status text; unpriced revision without
+  a fact id; missing `device_id`; unsupported layout marker; missing
+  sidecar and missing source; busy sidecar.
+- DTO unit tests: every projector returns the §4.6 section envelopes for
+  its resource, outer aggregation follows §4.1, the selector table rejects
+  undocumented/unknown/repeated combinations, money/percent are strings
+  with unit-specific narrow types (wrong unit/perUnit rejected),
+  `known`/`partial`/`unknown` invariants hold at outer and section level,
+  and every emitted code/key/param combination is registered in the
+  message table (including no parameters for unknown dimensions). Factual
+  regressions: explicit ×0 multiplier is a free rule; unrecognized
+  `residual_window.status` maps to unknown; no floor evidence means no
+  interval/range; unpriced detail never invents a `factId`; reserved
+  `ZDR<n>` privacy group survives.
 - Redaction: a hostile fixture puts prompts, titles, filesystem paths,
   API-key-like tokens, cookies, query strings, nested JSON, free-text
   reasons and unexpected ids/notice params into every source field that
   could reach a form, including error paths; assert serialized DTOs, HTML
-  and copied commands contain none of them and no raw field names.
-- No-write: open a writable copy of a fixture sidecar in read-only mode;
-  after every route and selector (valid and invalid) assert the file bytes
-  and mtime are unchanged and SQLite reports no changes; assert only
-  GET/HEAD routes exist (other methods 405), and a static check that the
-  forms package imports no write helper or CLI module.
+  and copied commands contain none of those forbidden values/source-only
+  keys, and that unknown codes/params collapse to generic messages.
+- No-write: open a writable copy of a fixture sidecar and source in
+  read-only mode; after every route and selector (valid and invalid)
+  assert the files' bytes/mtime and the directory entries are unchanged
+  (no new SQLite side files) and SQLite reports no changes; assert only GET
+  routes exist (all other methods including HEAD return 405), no outbound
+  HTTP/socket call occurs (stub `http`, `https`, `net`, `fetch`), and a
+  reachable-dependency/static check proves the forms package exposes only
+  the read-only facade and imports neither CLI dispatch nor the
+  recovery-capable RPC. A missing sidecar/source and its parent directory
+  are not created.
+- Startup/diagnostic: missing, unreadable, unsupported-layout and busy
+  sidecar still serve the shell and status with the matching safe error
+  codes and no paths, never an empty success; missing source or failed
+  schema gate keeps readable sidecar sections available; no automatic
+  retry loop.
 - Transport: `Host`/`Origin` rejection, no CORS headers, `no-store`,
   framing denied, loopback bind only; direct API calls with malformed or
   repeated selectors fail without echo.
-- F6: valid v2 and v3 envelopes, missing/malformed checksum, checksum
-  mismatch, unsupported version, and artifact labels selected at launch
-  with paths outside the allowlist rejected.
+- F6: launch argv validation (duplicate/invalid IDs, non-`.json`, missing,
+  non-regular, oversized or outside files rejected or confined to that
+  artifact's safe error), files read once at startup (later file change
+  invisible until restart), valid v2 and v3 envelopes, missing/malformed
+  checksum, checksum mismatch, unsupported version, unsafe timestamp, and
+  no path/filename in DTOs, HTML or logs; invalid preview has no
+  `importCommand`; report has no inferred preview match.
+- Identity config: valid `identity` section with version 1 and a required
+  existing `planVersionId` matching provider/tier; invalid version/shape
+  or unknown keys ignore the section; invalid or duplicate entries are
+  ignored without order dependence; `identity_config_invalid` carries only
+  a safe count; no interval fields accepted; labels never enter the
+  sidecar or export.
 - Accessibility checks for each route: one `h1`, landmarks, tab order,
-  focus return after modal/Escape, status not color-only, contrast tokens.
+  focus return after modal/Escape, status not color-only, contrast tokens;
+  deep links and Back/Forward restore validated selectors and invalid raw
+  values are never rendered.
 
 ---
 
@@ -1332,28 +2065,36 @@ never inferred from a device, a key or a catalog.
 
 1. Keep `device_id` as the installation identity and `account_scope` as an
    opaque source scope. No owner or account table is added to the sidecar.
-2. Fix a local-only, validated `identity` config section (v1):
+2. Validate a local-only `identity` config section now (approved direction
+   in issue #39):
 
    ```ts
    interface IdentityConfigV1 {          // config key "identity"
      readonly version: 1;
      readonly installationLabels?: Readonly<Record<string, string>>; // key: device_id
      readonly subscriptions?: readonly { readonly provider: string;
-       readonly tier: string; readonly planVersionId?: string;
-       readonly effectiveFromMs?: number; readonly effectiveToMs?: number;
+       readonly tier: string; readonly planVersionId: string;
        readonly label: string; readonly ownerLabel?: string }[];
    }
    ```
 
    Parsed and validated in the config loader (`src/cli/config.ts`) before
-   any DTO is built: `version` must be `1`, unknown keys make the section
-   invalid, labels are trimmed 1–64 printable characters without control
-   characters or newlines, and times are safe integer milliseconds. An
-   invalid section or entry is ignored, not partially trusted; the forms
-   surface the closed `identity_config_invalid` notice and show "no local
-   label"/"no owner label". Entries whose device id or plan version is not
-   present locally stay inert. An unmapped device or episode is unlabelled;
-   this section lives in config, never in the sidecar or an export.
+   any DTO is built: `version` must be `1`; the section has closed keys only
+   (unknown keys make the whole section invalid); labels are trimmed 1–64
+   printable characters without control characters or newlines. A
+   subscription entry requires `provider`, `tier` and a required
+   `planVersionId` that exists locally and matches that provider/tier;
+   interval fields are deliberately absent because the plan version owns
+   the episode interval. An invalid section is ignored as a whole (notice
+   `identity_config_invalid` with a safe count); an invalid entry or an
+   entry whose plan version is missing/mismatched is ignored individually
+   without contributing a label, and all duplicate entries for the same
+   provider/tier/plan version are ignored together so the result never
+   depends on order. Unknown device ids/plan versions stay inert rather
+   than causing another assignment or interval guess. The notice never
+   includes the invalid value; the UI shows "no local label"/"no owner
+   label". An unmapped device or episode is unlabelled; this section lives
+   in config, never in the sidecar or an export.
 3. Require these DTO fields on every view that aggregates device-scoped
    rows: `provenance.devices` (per-device `origin` and, for imported data,
    `sourceDeviceId` when known) and `coverage`. Identifiers stay opaque
