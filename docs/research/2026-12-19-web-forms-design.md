@@ -210,6 +210,35 @@ There is no live or passive quota indicator or `host-limits` input in
 standalone v1; F1 reads persisted residual observations only for observed
 usage. A future adapter must not use the recovery-capable RPC.
 
+**Architecture (v1 decision).**
+
+- A new workspace package `packages/forms` owns the HTTP shell, the DTO
+  contract/projections and the built static client. It is exposed as the
+  CLI subcommand `modeltally forms serve --sidecar <path> --db <path>
+  [--port <n>]` (ordinary CLI dispatch added to `src/cli/main.ts`), not as
+  a plugin-hosted server or a separate daemon. `--port` defaults to `0`:
+  the OS assigns a free port on `127.0.0.1` and the process prints its
+  origin URL. One process, one sidecar, one port; the server owns the port
+  and there is no port file, auto-open or port probing loop.
+- The server uses `node:http` with no web framework dependency. The
+  contract module is dependency-free TypeScript ESM like
+  `packages/pill/src/contract.ts`. The browser client uses Solid + Vite,
+  already carried by the repo for `packages/pill/gui`, builds into
+  `packages/forms/dist` and is served by the same process from the same
+  exact origin; no CDN, third-party inline script or remote asset. The
+  browser receives only DTO JSON.
+- Report assembly that currently lives inside CLI handlers (`report`/
+  `reconcile`, `compare`, `recommend`, `tariff report`, and `export`/
+  `import` envelope handling in `src/cli/main.ts`) is extracted into pure
+  core/read modules before the server reuses it: selection and projection
+  with no console formatting, file I/O, config writes, credential
+  resolution or network calls. CLI handlers become thin adapters over the
+  same functions. `packages/forms` never imports `src/cli/main.ts`.
+- One read-only sidecar handle is opened at startup with `create: false`
+  and `readOnly: true`; the source database is opened read-only too. The
+  process holds no write route, write-capable helper or side-effecting RPC
+  path.
+
 The v1 deployment assumes one trusted local OS user. A loopback socket
 does not authenticate the browser or isolate users on a shared machine.
 Serve page and API from one exact origin, validate the expected `Host` and
@@ -218,6 +247,10 @@ read responses `no-store`. No wildcard bind, reverse proxy, forwarding,
 shared-machine or remote deployment is supported in v1. Filesystem paths
 stay in the operator's launch configuration; forms use generic labels or
 placeholders, including in diagnostics, notices and copied commands.
+
+There is no host connection in standalone v1, so host-allowed is reported
+as `unreported`; v1 adds no `--host-models` flag. Only a future host
+adapter or a DTO test fixture may supply a host catalog (§4.4, G6).
 
 Alternative surfaces, ranked: (1) standalone web app; (2) terminal output
 (`modeltally report` and friends) for machine-readable dumps, run explicitly
@@ -711,17 +744,42 @@ Rules:
   future live projection loses a usable input to expiry, its live measure
   is unknown without an I/O error.
 - `DimensionCode`, `UnknownReasonCode`, `NoticeCode` and `ErrorCode` are
-  closed v1 sets declared per resource in the DTO contract. Examples:
-  dimensions `view`, `rate`, `denominator`, `coverage`, `host_catalog`,
-  `provider_window`; reasons `not_recorded`, `no_source`,
-  `insufficient_evidence`, `incomparable_scope`, `request_failed`;
-  notices `coverage_provisional`, `snapshot_archived`; errors
-  `invalid_selector`, `not_found`, `sidecar_missing`, `unsupported_layout`,
-  `busy`, `artifact_checksum_invalid`, `artifact_checksum_mismatch`,
-  `artifact_version_unsupported`. Each code maps to a fixed localized
-  message key and allowlisted parameter names and value types (§4.5).
-  Server emits only registered combinations; clients handle unknown codes
-  with a generic local message, without reflecting inputs or server text.
+  closed v1 sets shared by every resource:
+
+  ```ts
+  type DimensionCode = "view" | "facts" | "tokens" | "rate" | "denominator" |
+    "share" | "coverage" | "provider_window" | "host_catalog" | "privacy" |
+    "outcomes" | "plan" | "catalog" | "rules" | "observations" | "ingest" |
+    "retention" | "launches" | "generations" | "artifact" | "report" | "identity";
+  type UnknownReasonCode = "not_recorded" | "no_source" |
+    "insufficient_evidence" | "incomparable_scope" | "unsupported" |
+    "invalid_data" | "request_failed";
+  type NoticeCode = "coverage_provisional" | "snapshot_archived" |
+    "rule_unverified" | "observation_stale" | "observation_reset_passed" |
+    "catalog_stale" | "identity_config_invalid" | "payload_evicted" |
+    "partial_facts_excluded" | "report_unmatched" |
+    "privacy_policy_applied" | "counterfactual_excluded" | "assumption_used" |
+    "host_limits_unjudged";
+  type ErrorCode = "invalid_selector" | "not_found" | "sidecar_missing" |
+    "source_missing" | "unsupported_layout" | "schema_gate_failed" |
+    "sidecar_busy" | "io_failed" | "artifact_missing" | "artifact_unreadable" |
+    "artifact_invalid" | "artifact_checksum_missing" |
+    "artifact_checksum_malformed" | "artifact_checksum_mismatch" |
+    "artifact_version_unsupported" | "identity_invalid" | "internal_error";
+  ```
+
+- One localization mechanism: the server sends only a code, a message key
+  and optional parameters, never prose. `messageKey` is deterministic from
+  the code group: `error.<ErrorCode>` for `error`, `notice.<NoticeCode>` for
+  notices, `unknown.<UnknownReasonCode>` for unknown dimensions. A single
+  table in the DTO contract (`packages/forms/src/messages.ts`) fixes, per
+  code, the allowlisted parameter names and value kinds (validated
+  identifiers, codes, dates, counts or generic labels); clients own the
+  localized strings. The server emits only registered combinations and
+  validates params against that table. Clients handle unknown codes and
+  keys with a generic local message, without reflecting inputs or server
+  text. A new code or parameter requires a contract change and test, not an
+  ad-hoc string.
 - Timestamps are safe integer UTC milliseconds. `asOfMs` is the view's
   reference time; `generatedAtMs` is when it was read. Label separate
   event/observed and record/accept times where applicable. Compute freshness
@@ -908,6 +966,162 @@ origins for that device; otherwise do not infer a transport history.
   to the CLI on the owning server, with explicit `--sidecar` and `--db`
   placeholders and existing command-specific checks.
 
+### 4.6 Per-endpoint payload shapes
+
+Each GET resource under `/api/v1` returns `ViewEnvelope<T>`; `data` has
+the shape below. Unknown fields are omitted, never zero/default. A field
+group that cannot be read is omitted or turned into an `unknown[]` entry
+at the owning section envelope. Empty arrays mean a successful known read
+of an empty collection. Query keys listed here are the only accepted ones
+(plus `asOf` where dated); unknown, repeated or malformed keys are
+`invalid_selector`.
+
+```ts
+// GET quota — F1 last observation and reconciliation
+interface ResidualWindowView {
+  readonly accountScope: string;      // opaque source scope, never an account name
+  readonly windowKey: string;
+  readonly observedAtMs: number;
+  readonly status: "success" | "partial" | "unavailable";
+  readonly usedPercent?: Percent;
+  readonly resetsAtMs?: number;
+  readonly resetPassed: boolean;
+}
+interface QuotaData {
+  readonly windows: readonly ResidualWindowView[];
+  readonly reconciliation?: {
+    readonly status: "provisional" | "incomparable";
+    readonly computed?: Percent;
+    readonly reported?: Percent;
+    readonly delta?: PercentDelta;       // only with comparable scope
+    readonly verdict?: "within_2pp" | "outside_2pp"; // unreachable in standalone v1
+  };
+}
+
+// GET spend?from=&to=&provider=&model=&device=&basis= — F1 history
+interface SpendData {
+  readonly period: { readonly clock: "accepted" | "recorded";
+    readonly fromMs?: number; readonly toMs: number };
+  readonly knownSubtotal?: Amount;       // exact_scaled_usd, partial subtotal
+  readonly groups: readonly {
+    readonly groupBy: "window" | "model" | "provider" | "basis";
+    readonly key: string;
+    readonly amount?: Amount;
+    readonly facts: number;
+    readonly provenance: Provenance;
+  }[];
+  readonly models: readonly { readonly provider: string;
+    readonly model: string; readonly amount?: Amount; readonly share?: Percent }[];
+}
+
+// GET models?provider=&asOf=&page= — F2 list
+interface ModelListData {
+  readonly items: readonly { readonly provider: string; readonly model: string;
+    readonly era: "free" | "paid" | "unknown";
+    readonly hostAllowed: "allowed" | "denied" | "unreported" }[];
+  readonly nextPage?: string;            // opaque validated cursor
+}
+
+// GET models/:provider/:model?asOf=&variant=&taskClass=&device=
+interface ModelCardData {
+  readonly identity: { readonly provider: string; readonly model: string;
+    readonly aliases?: readonly string[] };
+  readonly terms: { readonly asOfMs: number;
+    readonly era: "free" | "paid" | "unknown";
+    readonly rates: readonly { readonly kind: string; readonly unit: string;
+      readonly usdMicrosPerMillion: Amount; readonly tierMinContext: number }[];
+    readonly multipliers: readonly { readonly ruleKind: "time" | "date";
+      readonly factor: ScaledInt; readonly days?: readonly string[] }[];
+    readonly provenance: Provenance };
+  readonly privacy?: { readonly group: "ZDR+" | "ZDR-" | "TRN" | "UNK";
+    readonly missingAttributes: readonly string[];
+    readonly limitedRegions?: boolean };
+  readonly hostAllowed: "allowed" | "denied" | "unreported";
+  readonly recommendation?: { readonly status: "advise" | "shadow" | "denied";
+    readonly successRate?: Percent; readonly total: number;
+    readonly outcomesSeen: number; readonly manual: number;
+    readonly automatic: number; readonly noPositiveEvidence?: boolean };
+  readonly spend?: SpendData;
+  readonly planCoverage?: { readonly provider: string; readonly episodeId?: string;
+    readonly denominator?: Amount };
+}
+
+// GET plan?asOf=&tier=
+interface PlanData {
+  readonly episodes: readonly { readonly id: string; readonly provider: string;
+    readonly tier: string; readonly kind: "subscription" | "free_period";
+    readonly price?: Amount; readonly fromMs: number; readonly toMs?: number }[];
+  readonly gaps: readonly { readonly fromMs: number; readonly toMs: number }[];
+  readonly windows: readonly { readonly windowKey: string; readonly basis: string;
+    readonly cap?: Percent;
+    readonly pace?: { readonly usedPercent: Percent; readonly resetsAtMs?: number;
+      readonly exhaustionEstimateMs?: number } }[];
+  readonly denominators: readonly { readonly model: string;
+    readonly denominator?: Amount; readonly assumedTier?: boolean }[];
+  readonly eras: readonly { readonly eraId: string; readonly ownShare?: Percent;
+    readonly counterfactualShare?: Percent; readonly listUsd?: Amount;
+    readonly eraPrice?: Amount; readonly devicesIncluded: readonly string[] }[];
+}
+
+// GET rules?status=&category=&provider=&model=&page= — F3 list
+interface RuleListData {
+  readonly items: readonly { readonly id: string; readonly category: string;
+    readonly status: "active" | "imported_unverified" | "superseded" | "conflict" |
+      "outside_interval"; readonly effectiveFromMs?: number;
+    readonly effectiveToMs?: number }[];
+  readonly nextPage?: string;
+}
+// GET rules/:id — F3 detail
+interface RuleDetailData {
+  readonly id: string; readonly category: string; readonly format: string;
+  readonly scope: readonly { readonly key: string; readonly value: string }[];
+  readonly value?: readonly { readonly key: string; readonly value: string }[];
+  readonly effectiveFromMs?: number; readonly effectiveToMs?: number;
+  readonly recordedAtMs?: number; readonly acceptedAtMs?: number;
+  readonly supersedes?: readonly string[]; readonly corrects?: readonly string[];
+  readonly evidence: readonly { readonly id: string; readonly kind: string }[];
+  readonly status: "active" | "imported_unverified" | "superseded" | "conflict" |
+    "outside_interval";
+  readonly approvalCommand?: string;     // fixed template, eligible rows only
+  readonly approvalDryRunCommand?: string;
+}
+
+// GET status?section=&id= — F5; each section is its own envelope
+interface StatusData {
+  readonly sections: Readonly<Record<StatusSection, ViewEnvelope<unknown>>>;
+}
+type StatusSection = "source" | "sidecar" | "identity" | "catalog" | "ingest" |
+  "observations" | "retention" | "launches" | "generations" | "counts";
+
+// GET transfer?section=&id= — F6
+interface TransferData {
+  readonly exportPreview?: { readonly deviceId?: string;
+    readonly counts: readonly { readonly entity: string; readonly count: number }[];
+    readonly cursor?: string; readonly previewAtMs: number;
+    readonly payloadChecksum?: string;
+    readonly exportCommand: string };
+  readonly importPreview?: { readonly label: string;
+    readonly schemaVersion?: number; readonly sourceDeviceId?: string;
+    readonly cursor?: string; readonly counts?: readonly {
+      readonly entity: string; readonly count: number }[];
+    readonly verification: "valid" | "checksum_mismatch" | "checksum_malformed" |
+      "checksum_missing" | "version_unsupported" | "invalid";
+    readonly importCommand: string };
+  readonly report?: { readonly label: string; readonly sourceDeviceId?: string;
+    readonly cursor?: string; readonly imported?: readonly {
+      readonly table: string; readonly count: number }[];
+    readonly matchedPreview?: boolean };
+}
+```
+
+`StatusData` sections use the same envelope recursively so an unread
+section is `unknown` with `error` without hiding readable ones. For all
+endpoints the `asOf` selector, where accepted, is an ISO timestamp with
+offset; `device` is an opaque id present in `provenance.devices`. Command
+templates in payloads are assembled by the server from fixed strings and
+validated identifiers; any dynamic value that fails validation removes
+the command instead of rendering it.
+
 ---
 
 ## 5. Task statement
@@ -923,6 +1137,12 @@ Deliver a read-only forms application with the DTO contract above:
    fetches provider data, resolves keys, re-evaluates the gate or reprices
    stored facts. F1 uses persisted quota observations; passive
    `QuotaIndicatorState` projections are for a future adapter only.
+   Report assembly currently embedded in CLI handlers (facts/windows/
+   denominators selection for `report`/`reconcile`, era comparison for
+   `compare`, host-input parsing for `recommend`, tariff report assembly
+   and export/import envelope handling) moves into pure core/read modules
+   that both the CLI and the forms server call; the CLI keeps argument
+   parsing and printing, and the forms package does not import CLI code.
 3. Render every value through the §4 rules: strings for money/percent,
    explicit provenance, partial/unknown never known, no raw text/secrets.
 4. Keep writes in the CLI: `tariff approve`, `catalog trust`, `plan set`,
@@ -937,6 +1157,24 @@ in v1; migrations and legacy layouts; a second writer; enforcement
 controls, model switching, editing OpenCode config, a task-class
 classifier, a new burn-rate predictor, or charts that need uncollected
 history. F4 only projects the existing labelled window pace estimate.
+
+### 5.1 Suggested delivery slices
+
+Each slice is independently testable and leaves `npm.cmd run verify` green;
+no slice starts the next form's UI before the shell and DTO exist.
+
+1. Shell: read-only loopback server, health/`/status` subset, DTO envelope,
+   value types and message table, no-write and origin tests.
+2. F1: persisted windows, reconciliation and spend on existing core reads.
+3. F5 data status and F2 model card.
+4. F4 plan/windows/limits and F3 rules (read-only; commands as text).
+5. F6 export/import preview and report, with launch-selected allowlisted
+   artifacts.
+6. Separate hardening pass: redaction hostile fixtures, no-write
+   verification, accessibility/keyboard pass and unsupported-layout paths.
+
+A human reviews the DTO contract, redaction code and the read-only boundary
+before merge; model choice or effort level does not replace that review.
 
 ---
 
@@ -1032,6 +1270,38 @@ Per form:
   separately, CLI import leaves new snapshots archived and newly imported
   active rules unverified.
 
+### 6.1 Test plan and fixtures
+
+Tests use `node:test` and temporary files only under `Temp/opencode/`
+(never a live sidecar or source DB). Required fixtures and assertions
+beyond the G-list:
+
+- Fixture sidecars: fresh empty current-layout; populated multi-device with
+  local and imported rows; partial facts with unknown dimensions; stale
+  catalog/observation with passed reset; missing `device_id`; unsupported
+  layout marker; missing sidecar and missing source.
+- DTO unit tests: each projector returns the §4.6 shape, money/percent are
+  strings with units, `known`/`partial`/`unknown` invariants hold, and
+  every code/key/param combination is registered in the message table.
+- Redaction: a hostile fixture puts prompts, titles, filesystem paths,
+  API-key-like tokens, cookies, query strings, nested JSON, free-text
+  reasons and unexpected ids/notice params into every source field that
+  could reach a form, including error paths; assert serialized DTOs, HTML
+  and copied commands contain none of them and no raw field names.
+- No-write: open a writable copy of a fixture sidecar in read-only mode;
+  after every route and selector (valid and invalid) assert the file bytes
+  and mtime are unchanged and SQLite reports no changes; assert only
+  GET/HEAD routes exist (other methods 405), and a static check that the
+  forms package imports no write helper or CLI module.
+- Transport: `Host`/`Origin` rejection, no CORS headers, `no-store`,
+  framing denied, loopback bind only; direct API calls with malformed or
+  repeated selectors fail without echo.
+- F6: valid v2 and v3 envelopes, missing/malformed checksum, checksum
+  mismatch, unsupported version, and artifact labels selected at launch
+  with paths outside the allowlist rejected.
+- Accessibility checks for each route: one `h1`, landmarks, tab order,
+  focus return after modal/Escape, status not color-only, contrast tokens.
+
 ---
 
 ## 7. Identity and deferred multi-installation exchange
@@ -1062,9 +1332,27 @@ never inferred from a device, a key or a catalog.
 
 1. Keep `device_id` as the installation identity and `account_scope` as an
    opaque source scope. No owner or account table is added to the sidecar.
-2. Fix a local-only `identity` config section (v1): installation labels
-   keyed by `device_id`, and subscription/owner labels explicitly associated
-   with a local plan and episode. An unmapped device or episode is unlabelled;
+2. Fix a local-only, validated `identity` config section (v1):
+
+   ```ts
+   interface IdentityConfigV1 {          // config key "identity"
+     readonly version: 1;
+     readonly installationLabels?: Readonly<Record<string, string>>; // key: device_id
+     readonly subscriptions?: readonly { readonly provider: string;
+       readonly tier: string; readonly planVersionId?: string;
+       readonly effectiveFromMs?: number; readonly effectiveToMs?: number;
+       readonly label: string; readonly ownerLabel?: string }[];
+   }
+   ```
+
+   Parsed and validated in the config loader (`src/cli/config.ts`) before
+   any DTO is built: `version` must be `1`, unknown keys make the section
+   invalid, labels are trimmed 1–64 printable characters without control
+   characters or newlines, and times are safe integer milliseconds. An
+   invalid section or entry is ignored, not partially trusted; the forms
+   surface the closed `identity_config_invalid` notice and show "no local
+   label"/"no owner label". Entries whose device id or plan version is not
+   present locally stay inert. An unmapped device or episode is unlabelled;
    this section lives in config, never in the sidecar or an export.
 3. Require these DTO fields on every view that aggregates device-scoped
    rows: `provenance.devices` (per-device `origin` and, for imported data,
