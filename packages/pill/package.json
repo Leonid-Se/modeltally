@@ -6,9 +6,11 @@
   "description": "Dependency-free quota indicator contract shared by the ModelTally provider and UI surfaces (GUI pill, TUI slot, future standalone widget).",
   "license": "MIT",
   "exports": {
-    "./contract": "./src/contract.ts"
+    "./contract": "./src/contract.ts",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
-    "src"
+    "src",
+    "gui"
   ]
 }
