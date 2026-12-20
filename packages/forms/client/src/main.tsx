@@ -891,11 +891,14 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
                 {e.toMs !== undefined ? <>{" to "}<TimeText ms={e.toMs} /></> : " (open-ended)"}
                 {e.price !== undefined ? ` — ${e.price.value} subscription_USD_micros_per_month` : ""}
                 {" — plan version "}<code>{e.planVersionId}</code>
-                {" "}
-                <a href={buildHash(["spend"], {
-                  from: new Date(e.fromMs).toISOString(),
-                  ...(e.toMs !== undefined ? { to: new Date(e.toMs).toISOString() } : {}),
-                })}>Facts in spend</a>
+                <Show when={e.fromMs <= (props.env.generatedAtMs ?? e.fromMs)}>
+                  {" "}
+                  <a href={buildHash(["spend"], {
+                    provider: e.provider,
+                    from: new Date(e.fromMs).toISOString(),
+                    ...(e.toMs !== undefined ? { to: new Date(e.toMs).toISOString() } : {}),
+                  })}>Facts in spend</a>
+                </Show>
               </li>
             ))}
           </ol>
@@ -1933,7 +1936,9 @@ function TransferView(props: { readonly route: ParsedRoute; readonly env: ViewEn
           <Show when={resultData() !== undefined} fallback={
             <p>{props.env.error?.code !== undefined && props.env.error.code.startsWith("artifact_")
               ? "This import report was supplied but could not be read (see the error above)."
-              : "No import report supplied."}</p>
+              : props.env.error?.code === "not_found"
+                ? "No import report supplied."
+                : "Supplied report carries no usable fields."}</p>
           }>
             <dl>
               <dt>Source device</dt>

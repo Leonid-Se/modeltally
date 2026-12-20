@@ -1811,6 +1811,15 @@ Section rules for these shapes:
   validated ID/kind, never a filename or path. Selected files are read once
   at startup (`.json`, existing regular file, size cap) and never re-read
   per request; only the parsed summary enters the DTO.
+- Payload entity and report table names are allowlisted to the real
+  export/import table names (plus `<table>_dropped_existing_snapshot`
+  counter keys in reports): an unknown entity name in an envelope is
+  `artifact_invalid`, an unknown table name in a report is dropped and
+  makes the section `partial`. `cursor` must match
+  `^[A-Za-z0-9_-]{1,128}$`; an envelope with a checksum-valid but
+  inadmissible cursor is rejected whole (`artifact_invalid`), and an
+  inadmissible report cursor is a dropped field. Arbitrary payload
+  keys are never echoed into counts/links.
 - Commands in DTOs are assembled by the server from fixed templates with
   validated IDs and generic `--sidecar`/`--db`/`<file>` placeholders. If a
   dynamic value fails validation, the command is omitted; no command echoes

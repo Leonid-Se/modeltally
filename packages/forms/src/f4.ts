@@ -91,11 +91,12 @@ function buildPaceSection(
   asOfMs: number,
   spec: WindowSpec,
   usagePoints: readonly UsagePoint[],
+  missingShareTimestamps: readonly number[],
   completeCoverage: boolean,
   devicesIncluded: readonly string[],
   unattributed: boolean,
 ): Section<WindowPaceView> {
-  const paceOpts: EnvelopeOptions = {
+  const paceOpts = (complete: boolean): EnvelopeOptions => ({
     asOfMs,
     generatedAtMs: nowMs,
     provenance: { sourceKinds: ["sidecar"] },
@@ -104,11 +105,23 @@ function buildPaceSection(
       scope: "selection",
       devicesIncluded: [...devicesIncluded],
       unattributed,
-      complete: completeCoverage,
+      complete,
     },
-  };
+  });
   try {
     const pace = windowPace({ spec, atMs: asOfMs, usage: usagePoints });
+    // Facts whose quota share could not be computed (missing
+    // snapshot/denominator, partial, fallback) are missing
+    // contributors, not zeros: an incomplete sum is unknown here,
+    // never a known 0% and never exhaustion-bearing.
+    const missingInWindow = missingShareTimestamps.some((t) =>
+      t >= pace.interval.startMs && t < pace.interval.endMs);
+    if (missingInWindow) {
+      return unknownSection(
+        [makeUnknown("share", "insufficient_evidence")],
+        paceOpts(false),
+      );
+    }
     const inWindow = usagePoints.filter((p) =>
       p.timestampMs >= pace.interval.startMs && p.timestampMs < pace.interval.endMs);
     const bounded = pace.interval.endMs > pace.interval.startMs &&
@@ -122,9 +135,9 @@ function buildPaceSection(
       capUsedPercent: percent(pace.capUsedPercentScaled),
       resetsAtMs: pace.interval.endMs,
       ...(exhaustion !== undefined && safeMs(exhaustion) ? { exhaustionEstimateMs: exhaustion } : {}),
-    }, paceOpts);
+    }, paceOpts(completeCoverage));
   } catch {
-    return unknownSection([makeUnknown("plan", "invalid_data")], paceOpts);
+    return unknownSection([makeUnknown("plan", "invalid_data")], paceOpts(false));
   }
 }
 
@@ -229,31 +242,44 @@ export function buildPlan(
   }
   const coveringVersion = covering?.version;
 
-  // Usage points for pace measures (own-era quota shares only).
+  // Usage points for pace measures (own-era quota shares only),
+  // scoped to the selected provider and to facts at or before asOf.
+  // Facts in scope whose share cannot be computed are tracked as
+  // missing contributors per window (never silently dropped).
   const usagePoints: UsagePoint[] = [];
+  const missingShareTimestamps: number[] = [];
   let unattributed = false;
   const deviceSet = new Set<string>();
   for (const f of inputs.facts) {
-    // Coverage counts only the selected provider's facts: rows of
-    // other providers never claim (or break) this view's coverage.
-    if (sel.provider !== undefined && f.providerId !== sel.provider) continue;
+    if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) continue;
+    if (f.providerId !== selectedProvider) continue;
     if (f.deviceId === undefined) unattributed = true;
     else if (isOpaqueId(String(f.deviceId))) deviceSet.add(String(f.deviceId));
     const share = factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans);
-    if (share === undefined) continue;
+    if (share === undefined) {
+      missingShareTimestamps.push(f.timestampMs);
+      continue;
+    }
     usagePoints.push({ timestampMs: f.timestampMs, sharePercentScaled: share });
   }
   const devicesIncluded = [...deviceSet].sort();
   const coverageComplete = !unattributed && usagePoints.length > 0;
 
+  // A derived grid needs a usable stored reset per window key:
+  // recognized status, safe reset strictly after its observation.
+  // Any residual without one falls back to all-history (no grid).
   const residualsForScope = inputs.residuals.filter((r) => r.accountScope === selectedProvider);
-  const resetsByKey: Record<string, number | undefined> = {};
+  const usableResetByKey = new Map<string, (typeof residualsForScope)[number]>();
   for (const r of residualsForScope) {
-    if (r.resetsAtMs !== undefined && resetsByKey[r.windowKey] === undefined) {
-      resetsByKey[r.windowKey] = r.resetsAtMs;
-    }
+    if (r.status !== "ok") continue;
+    if (!safeMs(r.resetsAtMs) || !safeMs(r.observedAtMs)) continue;
+    if (r.resetsAtMs <= r.observedAtMs) continue;
+    if (!isOpaqueId(r.observationId)) continue;
+    if (!usableResetByKey.has(r.windowKey)) usableResetByKey.set(r.windowKey, r);
   }
-  const hasProviderSnapshot = residualsForScope.length > 0;
+  const resetsByKey: Record<string, number | undefined> = {};
+  for (const [key, row] of usableResetByKey) resetsByKey[key] = row.resetsAtMs;
+  const hasUsableReset = usableResetByKey.size > 0;
 
   let windowsSection: Section<readonly PlanWindowView[]>;
   const planVersionInvalid = coveringVersion !== undefined && invalidVersions.has(coveringVersion.id);
@@ -279,36 +305,37 @@ export function buildPlan(
       basis: "plan" as const,
       planVersionId: coveringVersion.id,
       spec: view,
-      pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, coverageComplete, devicesIncluded, unattributed),
+      pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed),
     }));
     windowsSection = planSpecsInvalid
       ? partialSection(views, [makeUnknown("plan", "invalid_data")], sectionOpts())
       : knownSection(views, sectionOpts());
-  } else if (hasProviderSnapshot) {
+  } else if (hasUsableReset) {
     const { specs } = buildReportWindowSpecs({
       version: undefined,
       resetsByKey,
       hasProviderSnapshot: true,
       nowMs: asOfMs,
     });
-    const sourceRow = [...residualsForScope].sort((a, b) => b.observedAtMs - a.observedAtMs)[0];
     const views: PlanWindowView[] = [];
     let anyInvalid = false;
     for (const spec of specs) {
+      // Only keys with a usable stored reset get a derived row;
+      // each row references the observation that supplied its reset.
+      const row = usableResetByKey.get(spec.key);
       const view = windowSpecView(spec);
-      if (view === undefined || sourceRow === undefined || !isOpaqueId(sourceRow.observationId)) {
+      if (row === undefined) continue;
+      if (view === undefined || !isOpaqueId(row.observationId)) {
         anyInvalid = true;
         continue;
       }
-      const assumed: ("anchorMs" | "lengthMs" | "capPercent")[] = ["lengthMs", "capPercent"];
-      if (resetsByKey[spec.key] === undefined) assumed.unshift("anchorMs");
       views.push({
         basis: "derived_from_provider_resetsAt",
-        observationId: sourceRow.observationId,
-        observedAtMs: sourceRow.observedAtMs,
+        observationId: row.observationId,
+        observedAtMs: row.observedAtMs,
         spec: view,
-        assumedFields: assumed,
-        pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, coverageComplete, devicesIncluded, unattributed),
+        assumedFields: ["lengthMs", "capPercent"],
+        pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed),
       });
     }
     windowsSection = views.length === 0
@@ -322,7 +349,7 @@ export function buildPlan(
     // all_history_no_plan: aggregation bounds + known computed sums
     // only. No spec, reset, countdown or pace is shown.
     const providerFacts = inputs.facts.filter((f) =>
-      sel.provider === undefined || f.providerId === sel.provider);
+      f.providerId === selectedProvider && safeMs(f.timestampMs) && f.timestampMs <= asOfMs);
     const fromMs = providerFacts.length > 0
       ? Math.max(0, Math.min(...providerFacts.map((f) => f.timestampMs))) : 0;
     const shares = computedModelShares({
@@ -345,6 +372,7 @@ export function buildPlan(
     const tier = coveringVersion?.tierKey ?? tierInfo.tier;
     const modelKeys = new Map<string, { provider: string; model: string; snapshotId?: string }>();
     for (const f of inputs.facts) {
+      if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) continue;
       const provider = safeToken(f.providerId);
       const model = safeToken(f.modelId);
       if (provider === undefined || model === undefined) continue;
@@ -401,7 +429,7 @@ export function buildPlan(
   const eraViews: EraRowView[] = [];
   try {
     const eraFacts = inputs.facts.flatMap((f) => {
-      if (!Number.isSafeInteger(f.timestampMs) || f.timestampMs < 0) return [];
+      if (!Number.isSafeInteger(f.timestampMs) || f.timestampMs < 0 || f.timestampMs > asOfMs) return [];
       return [{ ...f, timestampMs: f.timestampMs, deviceId: f.deviceId !== undefined ? String(f.deviceId) : undefined }];
     });
     const rows = comparePlanEras({
@@ -457,10 +485,24 @@ export function buildPlan(
     denominators: denominatorsSection,
     eras: erasSection,
   };
+  // Outer provenance names the actual device inputs (local vs
+  // imported vs unattributed), matching the coverage block (G13).
   return aggregateEnvelope(data, sections, {
     asOfMs,
     generatedAtMs: nowMs,
-    provenance: { sourceKinds: ["sidecar"] },
+    provenance: {
+      sourceKinds: ["sidecar"],
+      devices: [
+        ...devicesIncluded.map((id) => ({
+          deviceId: id,
+          origin: (inputs.deviceId !== undefined && id === String(inputs.deviceId)
+            ? "local" : "imported") as "local" | "imported",
+          ...(inputs.deviceId === undefined || id !== String(inputs.deviceId)
+            ? { sourceDeviceId: id } : {}),
+        })),
+        ...(unattributed ? [{ origin: "unknown" as const }] : []),
+      ],
+    },
     coverage: {
       scope: "selection",
       devicesIncluded,

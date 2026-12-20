@@ -144,8 +144,16 @@ export const EXPORT_ENTITIES: ReadonlySet<string> = new Set([
   "model_outcome", "payload_blob", "observation", "interpretation",
   "rule_assertion", "boundary_evidence", "launch",
 ]);
-/** Import-report table names (incl. `<table>_dropped_existing_snapshot`). */
-const REPORT_TABLE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+/**
+ * Import-report table allowlist: the real importable export tables
+ * plus their `<table>_dropped_existing_snapshot` counter keys.
+ * A regex alone would accept secret-shaped names
+ * (`secret_password_abc`), so membership is explicit.
+ */
+export const REPORT_TABLES: ReadonlySet<string> = new Set([
+  ...EXPORT_ENTITIES,
+  ...[...EXPORT_ENTITIES].map((t) => `${t}_dropped_existing_snapshot`),
+]);
 /** Real cursors are rowid strings or opaque ids — never paths. */
 const CURSOR_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -224,7 +232,7 @@ export function validateEnvelopeText(text: string): EnvelopeValidation {
     view: {
       schemaVersion: version as 2 | 3,
       sourceDeviceId: deviceId,
-      ...(cursor !== "" ? { cursor } : {}),
+      cursor,
       counts,
       importCommand: "modeltally import --file <file> --sidecar <sidecar> --db <db>",
     },
@@ -266,7 +274,7 @@ export function validateReportText(text: string): ReportValidation {
     const valid: { table: string; count: string }[] = [];
     for (const [table, count] of Object.entries(parsed["imported"])) {
       const value = safeCountValue(count);
-      if (!REPORT_TABLE_RE.test(table) || value === undefined) {
+      if (!REPORT_TABLES.has(table) || value === undefined) {
         droppedFields++;
         continue;
       }

@@ -461,6 +461,35 @@ describe("F6 transfer preview and report", () => {
     }
   });
 
+  test("report table allowlist: secret-shaped names are dropped, real tables survive", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const repPath = writeArtifact(root, "allowlist-rep.json", JSON.stringify({
+      imported: {
+        secret_password_abc: 1,
+        msg_cost: 2,
+        price_snapshot_dropped_existing_snapshot: 3,
+      },
+      sourceDeviceId: DEVICE,
+      cursor: "42",
+    }));
+    const artifacts = loadArtifacts([{ id: "rep-allow", kind: "report", path: repPath }]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const r = await getJson(started.origin, "/api/v1/transfer?section=report&id=rep-allow");
+      assert.equal(r.env.data.result.completeness, "partial");
+      assert.deepEqual(r.env.data.result.data.imported, [
+        { table: "msg_cost", count: "2" },
+        { table: "price_snapshot_dropped_existing_snapshot", count: "3" },
+      ]);
+      assert.equal(r.body.includes("secret_password_abc"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("collectArtifactSelections parses argv forms without echoing paths", () => {
     const selections = collectArtifactSelections([
       "forms", "serve",

@@ -35,7 +35,7 @@ export function tmpRoot(): string {
   // Temp/opencode root (design §6.1) with cleanup via the shared
   // makeTempDir after-hook (PR #42): no forms-* dirs survive a run.
   mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
-  return makeTempDir("opencode/forms-f2345-");
+  return makeTempDir("forms-f2345-");
 }
 
 export function rate(kind: string, micros: bigint): any {

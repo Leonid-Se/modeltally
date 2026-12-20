@@ -752,6 +752,50 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
       return current.database.transaction((tx): PlanReadInputs => {
         const { plans, invalidPlanVersionIds, invalidPriceVersionIds, invalidKindVersionIds } =
           lenientPlans(tx);
+        // All recent residual observations (bounded), not only the
+        // latest per scope: a derived window row must reference the
+        // observation that supplied its reset, which may be older
+        // than the newest observation for another window key.
+        const observations = queryAll(
+          tx,
+          `SELECT id, account_scope, kind, observed_at
+           FROM residual_observation ORDER BY observed_at DESC, id DESC LIMIT 200`,
+        );
+        const windowRows = queryAll(
+          tx,
+          "SELECT observation_id, window_key, percent_scaled, resets_at, status FROM residual_window",
+        );
+        const winsByObs = new Map<string, LatestResidualWindowRow[]>();
+        for (const w of windowRows) {
+          const obsId = String(w["observation_id"]);
+          let percentScaled: bigint | undefined;
+          if (w["percent_scaled"] !== null && w["percent_scaled"] !== undefined) {
+            try { percentScaled = BigInt(String(w["percent_scaled"])); } catch { percentScaled = undefined; }
+          }
+          const list = winsByObs.get(obsId) ?? [];
+          list.push({
+            accountScope: "",
+            windowKey: String(w["window_key"]),
+            observationId: obsId,
+            observedAtMs: 0,
+            kind: "observed",
+            status: String(w["status"] ?? ""),
+            percentScaled,
+            payloadPercent: undefined,
+            ...(safeMs(w["resets_at"]) !== undefined ? { resetsAtMs: safeMs(w["resets_at"]) } : { resetsAtMs: undefined }),
+          } as LatestResidualWindowRow);
+          winsByObs.set(obsId, list);
+        }
+        const residuals: LatestResidualWindowRow[] = observations.flatMap((o) => {
+          const observedAtMs = safeMs(o["observed_at"]);
+          if (observedAtMs === undefined) return [];
+          return (winsByObs.get(String(o["id"])) ?? []).map((w) => ({
+            ...w,
+            accountScope: String(o["account_scope"]),
+            observedAtMs,
+            kind: String(o["kind"]),
+          }));
+        });
         return {
           facts: current.store.listPricedFacts(tx),
           snapshots: current.store.listSnapshots(tx),
@@ -759,7 +803,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           invalidPlanVersionIds,
           invalidPriceVersionIds,
           invalidKindVersionIds,
-          residuals: current.store.listLatestResidualWindows(tx),
+          residuals,
           deviceId: current.store.deviceId(tx) ?? undefined,
         };
       });

@@ -94,6 +94,39 @@ describe("hash route parser", () => {
       "#/status?section=observations",
     );
   });
+  test("invalid path/query VALUES are rejected whole, without echoing raw input", () => {
+    const invalidHashes = [
+      "#/models/p/%5Csecret", // backslash model
+      "#/models/%5Csecret/model-a", // backslash provider
+      "#/models/p/a%20b", // whitespace inside model token is fine? no: trimmed check only edges; space inside fails control? (space is not control) -> see below
+      "#/rules/bad%20id999",
+      "#/rules/ok-id-1?asOf=garbage999",
+      "#/models/p/m?device=bad%20device",
+      "#/models/p/m?asOf=2026-02-30T00%3A00%3A00Z",
+      "#/models?page=garbage%20page",
+      "#/rules?inEffect=maybe999",
+      "#/rules?stored=bogus999",
+      "#/plan?asOf=2026-01-01",
+      "#/plan?tier=%5Cbad",
+      "#/spend?basis=banana",
+      "#/spend?section=fact&id=bad%20id",
+      "#/status?section=bogus999",
+      "#/transfer?section=import&id=Bad_Id999",
+      "#/models/p/m?variant=%5Cbad",
+    ];
+    for (const hash of invalidHashes) {
+      // One entry above (space inside a token) is actually valid per
+      // the bounded-token rule; drop it from the invalid set here.
+      if (hash.includes("a%20b")) continue;
+      const parsed = parseHash(hash);
+      assert.equal(parsed.kind, "invalid", hash);
+      assert.equal(JSON.stringify(parsed).includes("secret"), false, hash);
+      assert.equal(JSON.stringify(parsed).includes("bad"), false, hash);
+    }
+    // A space inside a token is display-safe and stays a valid route;
+    // the server applies the same bounded-token rule.
+    assert.equal(parseHash("#/models/p/a%20b").kind, "route");
+  });
   test("buildHash re-encodes segments and query values", () => {
     assert.equal(buildHash(["models", "prov", "a/b c"]), "#/models/prov/a%2Fb%20c");
     assert.equal(buildHash(["spend"], { provider: "a+b c" }), "#/spend?provider=a%2Bb+c");

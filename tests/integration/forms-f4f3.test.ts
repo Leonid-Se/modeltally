@@ -26,8 +26,12 @@ describe("F4 plan, windows and limits", () => {
       assert.equal(windows[0].basis, "plan");
       assert.equal(windows[0].spec.kind, "calendarMonthly");
       assert.equal("lengthMs" in windows[0].spec, false);
-      const pace = windows[0].pace.data;
-      assert.ok(pace.usedSharePercent !== undefined && pace.capUsedPercent !== undefined);
+      // model-b has no denominator: its fact is a missing contributor,
+      // so the pace sum is unknown — never a known zero (Major 3).
+      assert.equal(windows[0].pace.completeness, "unknown");
+      assert.equal(windows[0].pace.data, undefined);
+      assert.ok(windows[0].pace.unknown.some((u: any) =>
+        u.code === "share" && u.reason === "insufficient_evidence"));
       const denoms = plan.env.data.denominators.data;
       const denomA = denoms.find((r: any) => r.model === "model-a");
       assert.equal(denomA.source, "episode_override");
@@ -419,6 +423,101 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       assert.equal(inEffectTrue.env.data.items.data.length, 2);
       const supersededFalse = await getJson(started.origin, "/api/v1/rules?superseded=false");
       assert.equal(supersededFalse.env.data.items.data.length, 2);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("derived grid needs a usable reset; residual without reset stays all-history", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.saveResidualObservation(tx, {
+          id: "res-noreset-001" as never, accountScope: "opencode-go", kind: "observed",
+          observedAtMs: NOW - 3_600_000,
+          payloadJson: JSON.stringify({
+            windows: [{ key: "monthly", percent: 12, status: "ok" }],
+          }),
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const plan = await getJson(started.origin, "/api/v1/plan");
+      assert.equal(plan.env.data.windows.data[0].basis, "all_history_no_plan");
+      assert.equal(plan.body.includes("derived_from_provider_resetsAt"), false);
+      assert.equal(plan.body.includes('"pace"'), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("derived rows reference the observation that supplied each reset", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.saveResidualObservation(tx, {
+          id: "res-rolling-01" as never, accountScope: "opencode-go", kind: "observed",
+          observedAtMs: NOW - 7_200_000,
+          payloadJson: JSON.stringify({
+            windows: [{ key: "rolling", percent: 5, resetsAtMs: NOW + 3_600_000, status: "ok" }],
+          }),
+        });
+        opened.store.saveResidualObservation(tx, {
+          id: "res-monthly-01" as never, accountScope: "opencode-go", kind: "observed",
+          observedAtMs: NOW - 3_600_000,
+          payloadJson: JSON.stringify({
+            windows: [{ key: "monthly", percent: 12, resetsAtMs: NOW + 2 * DAY, status: "ok" }],
+          }),
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const plan = await getJson(started.origin, "/api/v1/plan");
+      const derived = plan.env.data.windows.data
+        .filter((w: any) => w.basis === "derived_from_provider_resetsAt");
+      assert.equal(derived.length, 2);
+      const byKey = new Map<string, any>(derived.map((w: any) => [w.spec.key, w]));
+      assert.equal(byKey.get("rolling")?.observationId, "res-rolling-01");
+      assert.equal(byKey.get("monthly")?.observationId, "res-monthly-01");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("asOf cutoff excludes later facts from eras; outer provenance.devices matches coverage", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const early = await getJson(started.origin,
+        `/api/v1/plan?asOf=${new Date(T0 + DAY).toISOString()}`);
+      const earlyEras = early.env.data.eras.data;
+      // The free-era fact (T0+35d) is after the asOf cutoff: no
+      // free_period era row may appear in the early view.
+      assert.ok(earlyEras.every((e: any) => e.kind !== "free_period"));
+      // Outer coverage and provenance.devices agree (G13).
+      const devicesIncluded = early.env.coverage.devicesIncluded as string[];
+      const provenanceIds = (early.env.provenance.devices ?? [])
+        .map((d: any) => d.deviceId).filter((id: any) => id !== undefined).sort();
+      assert.deepEqual([...devicesIncluded].sort(), provenanceIds);
+      assert.ok(early.env.provenance.devices.some((d: any) =>
+        d.deviceId === DEVICE && d.origin === "local"));
     } finally {
       await started.close();
       readPort.close();

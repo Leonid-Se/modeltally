@@ -19,7 +19,7 @@ const NOW = Date.UTC(2026, 0, 15, 12);
 function tmpRoot(): string {
   // Temp/opencode root with shared makeTempDir cleanup (PR #42).
   mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
-  return makeTempDir("opencode/forms-");
+  return makeTempDir("forms-");
 }
 
 function makeSidecar(path: string): void {

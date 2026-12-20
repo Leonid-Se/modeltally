@@ -288,6 +288,13 @@ describe("hardening: client static accessibility surface", () => {
     assert.ok(clientSource.includes('?? "Unavailable."'));
   });
 
+  test("plan episode links carry provider and skip future episodes; report fallback distinguishes empty", () => {
+    assert.ok(clientSource.includes("provider: e.provider"));
+    assert.ok(clientSource.includes("e.fromMs <= (props.env.generatedAtMs ?? e.fromMs)"));
+    assert.ok(clientSource.includes("Supplied report carries no usable fields."));
+    assert.ok(clientSource.includes('props.env.error.code.startsWith("artifact_")'));
+  });
+
   test("status conveyed as text badges; unknown codes fall back to a generic message", () => {
     assert.ok(clientSource.includes('class="badge"'));
     assert.ok(clientSource.includes("completeness"));

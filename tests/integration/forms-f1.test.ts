@@ -32,7 +32,7 @@ const PARTIAL_KNOWN = 1_000_000n * 500_000n * 10_000n;
 function tmpRoot(): string {
   // Temp/opencode root with shared makeTempDir cleanup (PR #42).
   mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
-  return makeTempDir("opencode/forms-f1-");
+  return makeTempDir("forms-f1-");
 }
 
 function snapshot(): CatalogSnapshot {

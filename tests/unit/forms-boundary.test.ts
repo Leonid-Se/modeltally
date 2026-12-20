@@ -69,7 +69,7 @@ describe("forms read-only boundary", () => {
   test("facade runtime surface is read-only methods only", () => {
     // Temp/opencode root with shared makeTempDir cleanup (PR #42).
     mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
-    const root = makeTempDir("opencode/forms-boundary-");
+    const root = makeTempDir("forms-boundary-");
     const sidecarPath = join(root, "sidecar.db");
     const opened = openSidecar(sidecarPath, { create: true });
     opened.database.close();
