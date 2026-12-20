@@ -695,6 +695,9 @@ async function main(): Promise<void> {
       ...(sourcePath !== undefined ? { sourcePath } : {}),
       sourceConfigured: sourcePath !== undefined,
       port,
+      ...(formsConfig.identity !== undefined ? { identityRaw: formsConfig.identity } : {}),
+      ...(formsConfig.retention !== undefined ? { retention: formsConfig.retention } : {}),
+      ...(formsConfig.privacy !== undefined ? { privacy: formsConfig.privacy } : {}),
     });
     return;
   }

@@ -76,9 +76,9 @@ describe("forms read-only boundary", () => {
     try {
       const keys = Object.keys(port).sort();
       assert.deepEqual(keys, [
-        "close", "factDetail", "hasSelectedFact", "reportInputs",
-        "revisionDetail", "sidecarError", "sidecarSection",
-        "sourceSection", "tariffInputs",
+        "close", "factDetail", "hasSelectedFact", "modelInputs",
+        "reportInputs", "revisionDetail", "sidecarError",
+        "sidecarSection", "sourceSection", "statusInputs", "tariffInputs",
       ]);
       for (const key of keys) {
         assert.equal(/insert|save|delete|update|write|approve|trust|import|export|set[A-Z]/.test(key), false,

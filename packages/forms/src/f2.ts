@@ -1,0 +1,602 @@
+// F2 model list and card projections (design §3 F2, §4.6). Dated
+// terms/privacy cut over by snapshot-in-effect at asOf; host
+// eligibility is always `unreported` in standalone v1 (no host
+// catalog input exists and no --host-models flag is added);
+// recommendation/per-device/spend blocks are current read-time
+// blocks, labelled as such by the envelope times.
+
+import {
+  countOf, isOpaqueId, isTokenKind, isTokenUnit, listRate, percent,
+  type DeviceOutcomeCountView, type ModelAliasView, type ModelCardData,
+  type ModelListData, type ModelListItemView, type ModelPrivacyView, type ModelRateView,
+  type ModelRecommendationView, type ModelTermsView, type PeakMultiplierView,
+  type PlanCoverageView, type Provenance, type QuotaDenominator, type Section,
+} from "./contract.js";
+import {
+  aggregateEnvelope, knownSection, makeNotice, makeUnknown, partialSection,
+  unknownSection, type EnvelopeOptions,
+} from "./envelope.js";
+import {
+  snapshotInEffectAt, isSnapshotStale,
+  type CatalogModel, type CatalogSnapshot, type CatalogSourceKind,
+} from "../../../src/core/catalog.js";
+import { policyForProvider } from "../../../src/core/policy.js";
+import {
+  computeHostRecommendations, privacyAttributesConsensus, resolvePrivacyPolicy,
+  type PrivacyClassification,
+} from "../../../src/core/privacy.js";
+import { planVersionAt } from "../../../src/domain/plans.js";
+import { buildSpendList } from "./f1.js";
+import type { ModelReadInputs } from "./read-facade.js";
+import { encodePageCursor, PAGE_SIZE, type ModelCardSelectors, type ModelListSelectors } from "./selectors.js";
+import type { StoredOutcome } from "../../../src/core/ports.js";
+
+const CATALOG_MAX_AGE_MS = 24 * 3_600_000;
+const MULTIPLIER_WINDOW_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+
+function safeMs(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function eraOfModel(model: CatalogModel | undefined): "free" | "paid" | "unknown" {
+  if (model === undefined || model.multiplierUnknown === true) return "unknown";
+  if (model.rates.length === 0) return "unknown";
+  return model.rates.some((r) => r.usdMicrosPerMillionTokens > 0n) ? "paid" : "free";
+}
+
+/** Per-source snapshot in effect at asOf (trusted snapshots only). */
+function snapshotsInEffectAt(
+  trusted: readonly CatalogSnapshot[],
+  asOfMs: number,
+): CatalogSnapshot[] {
+  const out: CatalogSnapshot[] = [];
+  for (const kind of ["go", "zen", "modelsdev"] as const satisfies readonly CatalogSourceKind[]) {
+    const snap = snapshotInEffectAt(trusted.filter((s) => s.sourceKind === kind), asOfMs);
+    if (snap !== undefined) out.push(snap);
+  }
+  return out;
+}
+
+function resolveModel(
+  snap: CatalogSnapshot,
+  catalogProviderId: string,
+  modelId: string,
+): CatalogModel | "ambiguous" | undefined {
+  const exact: CatalogModel[] = [];
+  const aliased: CatalogModel[] = [];
+  for (const m of snap.models) {
+    if (m.providerId !== catalogProviderId) continue;
+    if (m.modelId === modelId) exact.push(m);
+    else if (m.canonicalId === modelId || m.aliases.includes(modelId)) aliased.push(m);
+  }
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return "ambiguous";
+  if (aliased.length === 1) return aliased[0];
+  return aliased.length > 1 ? "ambiguous" : undefined;
+}
+
+function outcomeMatches(
+  outcome: StoredOutcome,
+  provider: string,
+  model: string,
+  catalogProviderId: string,
+  snapshots: readonly CatalogSnapshot[],
+): boolean {
+  if (outcome.providerId !== provider) return false;
+  if (outcome.modelId === model) return true;
+  // Alias/canonical outcome ids resolve to the requested catalog
+  // model within the current snapshots of the catalog provider.
+  for (const snap of snapshots) {
+    const resolved = resolveModel(snap, catalogProviderId, outcome.modelId);
+    if (resolved !== undefined && resolved !== "ambiguous" && resolved.modelId === model) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when the model is known to any trusted snapshot, outcome or fact. */
+export function modelCardExists(
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+): boolean {
+  const catalogProviderId = policyForProvider(provider).catalogProviderId;
+  for (const snap of inputs.trustedSnapshots) {
+    if (resolveModel(snap, catalogProviderId, model) !== undefined) return true;
+  }
+  if (inputs.outcomes.some((o) =>
+    outcomeMatches(o, provider, model, catalogProviderId, inputs.latestSnapshots))) {
+    return true;
+  }
+  return inputs.facts.some((f) => f.providerId === provider && f.modelId === model);
+}
+
+// --- List ---
+
+export function buildModelList(
+  nowMs: number,
+  inputs: ModelReadInputs,
+  sel: Extract<ModelListSelectors, { kind: "ok" }>,
+): ReturnType<typeof aggregateEnvelope<ModelListData>> {
+  const byKey = new Map<string, ModelListItemView>();
+  for (const snap of inputs.latestSnapshots) {
+    for (const m of snap.models) {
+      if (sel.provider !== undefined && m.providerId !== sel.provider) continue;
+      const key = `${m.providerId}\u0000${m.modelId}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          provider: m.providerId,
+          model: m.modelId,
+          era: eraOfModel(m),
+          hostAllowed: "unreported",
+        });
+      }
+    }
+  }
+  const all = [...byKey.values()].sort((a, b) =>
+    a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+  const pageItems = all.slice(sel.pageOffset, sel.pageOffset + PAGE_SIZE);
+  const nextOffset = sel.pageOffset + PAGE_SIZE;
+  const itemsSection: Section<readonly ModelListItemView[]> = knownSection(pageItems, {
+    asOfMs: nowMs,
+    generatedAtMs: nowMs,
+    freshness: "unknown",
+    provenance: {
+      sourceKinds: ["sidecar"],
+      snapshots: inputs.latestSnapshots.map((s) => ({
+        id: s.id,
+        sourceKind: s.sourceKind,
+        fetchedAtMs: s.fetchedAtMs,
+        ...(s.lastSeenAtMs !== undefined ? { lastSeenAtMs: s.lastSeenAtMs } : {}),
+      })),
+    },
+  });
+  const data = {
+    items: itemsSection,
+    ...(nextOffset < all.length ? { nextPage: encodePageCursor(nextOffset) } : {}),
+  };
+  return aggregateEnvelope(data, [itemsSection], {
+    asOfMs: nowMs,
+    generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] },
+  });
+}
+
+// --- Card sections ---
+
+function opts(
+  nowMs: number,
+  asOfMs: number,
+  extra: Partial<EnvelopeOptions> = {},
+): EnvelopeOptions {
+  return {
+    asOfMs,
+    generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] },
+    freshness: "not_applicable",
+    ...extra,
+  };
+}
+
+function snapshotProvenance(snap: CatalogSnapshot | undefined): Provenance {
+  return snap === undefined
+    ? { sourceKinds: ["sidecar"] }
+    : {
+        sourceKinds: ["sidecar", snap.sourceKind],
+        snapshots: [{
+          id: snap.id,
+          sourceKind: snap.sourceKind,
+          fetchedAtMs: snap.fetchedAtMs,
+          ...(snap.lastSeenAtMs !== undefined ? { lastSeenAtMs: snap.lastSeenAtMs } : {}),
+        }],
+      };
+}
+
+function buildAliases(
+  selected: readonly CatalogSnapshot[],
+  catalogProviderId: string,
+  model: string,
+): ModelAliasView[] {
+  // Count every owner claiming each alias within the provider, so
+  // an alias shared by two models is ambiguous instead of picking
+  // the requested model silently.
+  const ownersByAlias = new Map<string, Set<string>>();
+  const claimantsOfModel = new Set<string>();
+  for (const snap of selected) {
+    for (const m of snap.models) {
+      if (m.providerId !== catalogProviderId) continue;
+      for (const alias of m.aliases) {
+        const set = ownersByAlias.get(alias) ?? new Set<string>();
+        set.add(m.modelId);
+        ownersByAlias.set(alias, set);
+      }
+      if (m.canonicalId === model || m.aliases.includes(model)) {
+        claimantsOfModel.add(m.modelId);
+      }
+    }
+  }
+  const byAlias = new Map<string, ModelAliasView>();
+  const addEntry = (alias: string) => {
+    const owners = ownersByAlias.get(alias) ?? new Set<string>();
+    byAlias.set(alias, {
+      alias,
+      ambiguous: owners.size > 1,
+      ...(owners.size === 1 ? { canonicalModelId: [...owners][0] as string } : {}),
+    });
+  };
+  for (const snap of selected) {
+    for (const m of snap.models) {
+      if (m.providerId !== catalogProviderId || m.modelId !== model) continue;
+      for (const alias of m.aliases) addEntry(alias);
+    }
+  }
+  if (claimantsOfModel.size > 0) {
+    byAlias.set(model, {
+      alias: model,
+      ambiguous: claimantsOfModel.size > 1,
+      ...(claimantsOfModel.size === 1
+        ? { canonicalModelId: [...claimantsOfModel][0] as string } : {}),
+    });
+  }
+  return [...byAlias.values()].sort((a, b) => a.alias.localeCompare(b.alias));
+}
+
+function buildTerms(
+  nowMs: number,
+  asOfMs: number,
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+): Section<ModelTermsView> {
+  const policy = policyForProvider(provider);
+  const snap = snapshotInEffectAt(
+    inputs.trustedSnapshots.filter((s) => s.sourceKind === policy.sourceKind),
+    asOfMs,
+  );
+  const resolved = snap !== undefined
+    ? resolveModel(snap, policy.catalogProviderId, model) : undefined;
+  if (snap === undefined || resolved === undefined) {
+    return unknownSection([makeUnknown("rate", "insufficient_evidence")],
+      opts(nowMs, asOfMs, { provenance: snapshotProvenance(snap) }));
+  }
+  if (resolved === "ambiguous") {
+    return unknownSection([makeUnknown("rate", "invalid_data")],
+      opts(nowMs, asOfMs, { provenance: snapshotProvenance(snap) }));
+  }
+  let invalid = false;
+  const rates: ModelRateView[] = [];
+  for (const r of resolved.rates) {
+    if (!isTokenKind(r.kind) || !isTokenUnit(r.unit) ||
+        !Number.isSafeInteger(r.tierMinContextTokens) || r.tierMinContextTokens < 0 ||
+        r.usdMicrosPerMillionTokens < 0n) {
+      invalid = true;
+      continue;
+    }
+    rates.push({
+      kind: r.kind,
+      rate: listRate(r.usdMicrosPerMillionTokens, r.unit),
+      tierMinContextTokens: countOf(r.tierMinContextTokens),
+    });
+  }
+  const multipliers: PeakMultiplierView[] = [];
+  for (const t of resolved.timeMultipliers) {
+    if (!Number.isSafeInteger(t.factorScaled) || t.factorScaled < 0) { invalid = true; continue; }
+    const days = t.utcDays.filter((d) => Number.isSafeInteger(d) && d >= 0 && d <= 6);
+    if (days.length !== t.utcDays.length) invalid = true;
+    const windows = t.utcWindows.filter((w) =>
+      MULTIPLIER_WINDOW_RE.test(w.start) && MULTIPLIER_WINDOW_RE.test(w.end));
+    if (windows.length !== t.utcWindows.length) invalid = true;
+    multipliers.push({
+      ruleKind: "time",
+      factorScaled: String(t.factorScaled),
+      ...(days.length > 0 ? { utcDays: days.map(String) } : {}),
+      ...(windows.length > 0 ? { utcWindows: windows } : {}),
+    });
+  }
+  for (const d of resolved.dateMultipliers ?? []) {
+    if (!Number.isSafeInteger(d.factorScaled) || d.factorScaled < 0 || !safeMs(d.fromMs)) {
+      invalid = true;
+      continue;
+    }
+    multipliers.push({
+      ruleKind: "date",
+      factorScaled: String(d.factorScaled),
+      dateFromMs: d.fromMs,
+    });
+  }
+  const historical = asOfMs < nowMs;
+  const freshness = historical
+    ? "not_applicable" as const
+    : isSnapshotStale(snap, nowMs, CATALOG_MAX_AGE_MS) ? "stale" as const : "fresh" as const;
+  const data: ModelTermsView = {
+    asOfMs,
+    era: eraOfModel(resolved),
+    rates,
+    multipliers,
+    provenance: snapshotProvenance(snap),
+  };
+  const sectionOpts = opts(nowMs, asOfMs, {
+    provenance: snapshotProvenance(snap),
+    freshness,
+    notices: freshness === "stale"
+      ? [makeNotice("catalog_stale", "warning", { snapshotId: snap.id })] : [],
+  });
+  return invalid
+    ? partialSection(data, [makeUnknown("rate", "invalid_data")], sectionOpts)
+    : knownSection(data, sectionOpts);
+}
+
+function buildPrivacy(
+  nowMs: number,
+  asOfMs: number,
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+  selected: readonly CatalogSnapshot[],
+): Section<ModelPrivacyView> {
+  const classification: PrivacyClassification =
+    privacyAttributesConsensus(selected, provider, model);
+  let population: PrivacyClassification[] = [classification];
+  if (inputs.privacyLayers.length > 0) {
+    const seen = new Set<string>();
+    population = [];
+    for (const snap of inputs.latestSnapshots) {
+      for (const m of snap.models) {
+        const key = `${m.providerId}\u0000${m.modelId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        population.push(privacyAttributesConsensus(inputs.latestSnapshots, m.providerId, m.modelId));
+      }
+    }
+    if (population.length === 0) population = [classification];
+  }
+  const policy = resolvePrivacyPolicy(inputs.privacyLayers, population);
+  const applied = policy.levelFor(classification.group, classification.label);
+  const source: ModelPrivacyView["policySource"] =
+    applied.source === "builtin" ? "builtin"
+    : applied.source === "explicit" || applied.source === "default" ||
+      applied.source === "most_numerous" ? "owner" : "unknown";
+  const provenance: Provenance = classification.snapshot !== undefined
+    ? {
+        sourceKinds: ["sidecar", classification.snapshot.sourceKind],
+        snapshots: [classification.snapshot],
+      }
+    : { sourceKinds: ["sidecar"] };
+  const data: ModelPrivacyView = {
+    group: classification.group,
+    missingAttributes: [...classification.missingAttributes],
+    ...(classification.limitedRegions !== undefined
+      ? { limitedRegions: classification.limitedRegions } : {}),
+    appliedLevel: applied.level,
+    policySource: source,
+    demotionReasons: [],
+    provenance,
+  };
+  return knownSection(data, opts(nowMs, asOfMs, {
+    provenance,
+    notices: source === "owner" ? [makeNotice("privacy_policy_applied", "info")] : [],
+  }));
+}
+
+function buildRecommendation(
+  nowMs: number,
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+  sel: Extract<ModelCardSelectors, { kind: "ok" }>,
+): Section<ModelRecommendationView> {
+  const catalogProviderId = policyForProvider(provider).catalogProviderId;
+  const filtered = inputs.outcomes.filter((o) =>
+    outcomeMatches(o, provider, model, catalogProviderId, inputs.latestSnapshots) &&
+    (sel.variant === undefined || o.variant === sel.variant) &&
+    (sel.device === undefined || o.deviceId === sel.device));
+  if (filtered.length === 0) {
+    return unknownSection([makeUnknown("outcomes", "not_recorded")], opts(nowMs, nowMs));
+  }
+  const result = computeHostRecommendations(filtered, nowMs, {
+    snapshots: inputs.latestSnapshots,
+    privacyLayers: inputs.privacyLayers,
+    ...(sel.taskClass !== undefined ? { taskClass: sel.taskClass } : {}),
+  });
+  const all = [...result.groups, ...result.deniedGroups];
+  const candidates = all.filter((g) =>
+    (sel.variant === undefined || g.variant === sel.variant) &&
+    (sel.taskClass === undefined || g.taskClass === sel.taskClass));
+  if (candidates.length === 0) {
+    return unknownSection([makeUnknown("outcomes", "insufficient_evidence")], opts(nowMs, nowMs));
+  }
+  candidates.sort((a, b) =>
+    b.total - a.total ||
+    (a.variant ?? "").localeCompare(b.variant ?? "") ||
+    (a.taskClass ?? "").localeCompare(b.taskClass ?? ""));
+  const group = candidates[0] as (typeof candidates)[number];
+  const untagged = result.untaggedFailures.find((u) =>
+    u.providerId === provider && u.modelId === model &&
+    (sel.variant === undefined || u.variant === sel.variant));
+  const data: ModelRecommendationView = {
+    status: group.status,
+    ...(group.total > 0 ? { successRate: percent(group.successRatePercentScaled) } : {}),
+    total: countOf(group.total),
+    outcomesSeen: countOf(group.outcomesSeen),
+    manual: countOf(group.sources.manual),
+    automatic: countOf(group.sources.automatic),
+    untaggedFailures: countOf(group.untaggedFailures?.failures ?? untagged?.failures ?? 0),
+    ...(group.noPositiveEvidence === true ? { noPositiveEvidence: true } : {}),
+  };
+  return knownSection(data, opts(nowMs, nowMs, {
+    coverage: {
+      scope: "selection",
+      devicesIncluded: [...new Set(filtered.flatMap((o) => (o.deviceId !== undefined ? [String(o.deviceId)] : [])))].sort(),
+      unattributed: filtered.some((o) => o.deviceId === undefined),
+      complete: filtered.every((o) => o.deviceId !== undefined),
+    },
+  }));
+}
+
+function buildPerDeviceOutcomes(
+  nowMs: number,
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+  sel: Extract<ModelCardSelectors, { kind: "ok" }>,
+): Section<readonly DeviceOutcomeCountView[]> {
+  const catalogProviderId = policyForProvider(provider).catalogProviderId;
+  const groups = new Map<string, DeviceOutcomeCountView & { successesN: number; failuresN: number }>();
+  for (const o of inputs.outcomes) {
+    if (!outcomeMatches(o, provider, model, catalogProviderId, inputs.latestSnapshots)) continue;
+    if (sel.variant !== undefined && o.variant !== sel.variant) continue;
+    if (sel.taskClass !== undefined && o.taskClass !== sel.taskClass) continue;
+    if (sel.device !== undefined && o.deviceId !== sel.device) continue;
+    const key = o.deviceId !== undefined ? String(o.deviceId) : "";
+    const isLocal = o.deviceId !== undefined && inputs.deviceId !== undefined &&
+      String(o.deviceId) === inputs.deviceId;
+    const cur = groups.get(key) ?? {
+      ...(o.deviceId !== undefined && isOpaqueId(String(o.deviceId))
+        ? { deviceId: String(o.deviceId) } : {}),
+      origin: o.deviceId === undefined ? "unknown" as const
+        : isLocal ? "local" as const : "imported" as const,
+      ...(o.deviceId !== undefined && !isLocal && isOpaqueId(String(o.deviceId))
+        ? { sourceDeviceId: String(o.deviceId) } : {}),
+      successes: countOf(0), failures: countOf(0), total: countOf(0),
+      successesN: 0, failuresN: 0,
+    };
+    if (o.verdict === "success") cur.successesN++; else cur.failuresN++;
+    groups.set(key, cur);
+  }
+  const rows: DeviceOutcomeCountView[] = [...groups.values()]
+    .sort((a, b) => String(a.deviceId ?? "").localeCompare(String(b.deviceId ?? "")))
+    .map((g) => ({
+      ...(g.deviceId !== undefined ? { deviceId: g.deviceId } : {}),
+      origin: g.origin,
+      ...(g.sourceDeviceId !== undefined ? { sourceDeviceId: g.sourceDeviceId } : {}),
+      successes: countOf(g.successesN),
+      failures: countOf(g.failuresN),
+      total: countOf(g.successesN + g.failuresN),
+    }));
+  return knownSection(rows, opts(nowMs, nowMs, {
+    provenance: {
+      sourceKinds: ["sidecar"],
+      devices: rows.map((r) => ({
+        ...(r.deviceId !== undefined ? { deviceId: r.deviceId } : {}),
+        origin: r.origin,
+        ...(r.sourceDeviceId !== undefined ? { sourceDeviceId: r.sourceDeviceId } : {}),
+      })),
+    },
+    coverage: {
+      scope: "selection",
+      devicesIncluded: rows.flatMap((r) => (r.deviceId !== undefined ? [r.deviceId] : [])),
+      unattributed: rows.some((r) => r.deviceId === undefined),
+      complete: rows.every((r) => r.deviceId !== undefined),
+    },
+  }));
+}
+
+function buildPlanCoverage(
+  nowMs: number,
+  asOfMs: number,
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+): Section<PlanCoverageView> {
+  let episodeId: string | undefined;
+  let tier: string | undefined;
+  let override: bigint | undefined;
+  for (const plan of inputs.plans) {
+    if (plan.providerId !== provider) continue;
+    const version = planVersionAt(plan, asOfMs);
+    if (version === undefined) continue;
+    if (episodeId === undefined || version.effectiveFromMs > 0) {
+      episodeId = version.id;
+      tier = version.tierKey;
+      override = version.denominatorsByModelUsdMicros?.[model];
+    }
+  }
+  if (episodeId === undefined) {
+    return unknownSection([makeUnknown("plan", "not_recorded")], opts(nowMs, asOfMs));
+  }
+  let denominator: QuotaDenominator | undefined;
+  if (override !== undefined && override > 0n) {
+    denominator = { unit: "go_denominator_USD_micros", value: override.toString() };
+  } else if (tier !== undefined) {
+    const policy = policyForProvider(provider);
+    const snap = snapshotInEffectAt(
+      inputs.trustedSnapshots.filter((s) => s.sourceKind === policy.sourceKind),
+      asOfMs,
+    );
+    const resolved = snap !== undefined
+      ? resolveModel(snap, policy.catalogProviderId, model) : undefined;
+    const usage = resolved !== undefined && resolved !== "ambiguous"
+      ? resolved.goMonthlyUsageUsdMicros?.[tier] : undefined;
+    if (usage !== undefined && usage > 0n) {
+      denominator = { unit: "go_denominator_USD_micros", value: usage.toString() };
+    }
+  }
+  return knownSection<PlanCoverageView>({
+    provider,
+    episodeId,
+    ...(denominator !== undefined ? { denominator } : {}),
+  }, opts(nowMs, nowMs));
+}
+
+export function buildModelCard(
+  nowMs: number,
+  inputs: ModelReadInputs,
+  provider: string,
+  model: string,
+  sel: Extract<ModelCardSelectors, { kind: "ok" }>,
+): ReturnType<typeof aggregateEnvelope<ModelCardData>> {
+  const asOfMs = sel.asOfMs;
+  const policy = policyForProvider(provider);
+  const selected = snapshotsInEffectAt(inputs.trustedSnapshots, asOfMs);
+  const aliases = buildAliases(selected, policy.catalogProviderId, model);
+  const identity: Section<ModelCardData["identity"]["data"]> = knownSection({
+    provider,
+    model,
+    ...(aliases.length > 0 ? { aliases } : {}),
+  }, opts(nowMs, asOfMs));
+  const terms = buildTerms(nowMs, asOfMs, inputs, provider, model);
+  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected);
+  // Host-allowed demotion reasons surface from the eligible ranking
+  // when privacy demoted the group; the card's privacy section is
+  // the classifier+reread-policy projection above.
+  const hostAllowed = knownSection({ status: "unreported" as const }, opts(nowMs, nowMs, {
+    provenance: { sourceKinds: ["sidecar"] },
+  }));
+  const recommendation = buildRecommendation(nowMs, inputs, provider, model, sel);
+  const perDeviceOutcomes = buildPerDeviceOutcomes(nowMs, inputs, provider, model, sel);
+  const spendEnv = buildSpendList(nowMs, {
+    facts: inputs.facts,
+    snapshots: inputs.trustedSnapshots,
+    plans: inputs.plans,
+    residuals: inputs.residuals,
+    deviceId: inputs.deviceId,
+  }, {
+    kind: "list",
+    toMs: nowMs,
+    provider,
+    model,
+    ...(sel.device !== undefined ? { device: sel.device } : {}),
+  });
+  const spend = (spendEnv.data as { list: Section<ModelCardData["spend"]["data"]> }).list as ModelCardData["spend"];
+  const planCoverage = buildPlanCoverage(nowMs, asOfMs, inputs, provider, model);
+  const sections = [
+    identity, terms, privacy, hostAllowed, recommendation,
+    perDeviceOutcomes, spend, planCoverage,
+  ];
+  const data: ModelCardData = {
+    identity: identity as ModelCardData["identity"],
+    terms,
+    privacy,
+    hostAllowed,
+    recommendation,
+    perDeviceOutcomes,
+    spend,
+    planCoverage,
+  };
+  return aggregateEnvelope(data, sections, {
+    asOfMs,
+    generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] },
+  });
+}

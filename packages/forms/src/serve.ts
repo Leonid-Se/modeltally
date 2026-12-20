@@ -3,7 +3,7 @@
 // this helper owns startup, the printed origin, signal shutdown and
 // closing the single read-only sidecar open.
 
-import { openFormsReadPort } from "./read-facade.js";
+import { openFormsReadPort, type OpenFormsReadOptions } from "./read-facade.js";
 import { startFormsServer } from "./server.js";
 
 export interface ServeFormsOptions {
@@ -14,6 +14,10 @@ export interface ServeFormsOptions {
   readonly staticDir?: string;
   readonly print?: (line: string) => void;
   readonly now?: () => number;
+  /** Raw local `identity` config section (validated in the projection). */
+  readonly identityRaw?: unknown;
+  readonly retention?: OpenFormsReadOptions["retention"];
+  readonly privacy?: OpenFormsReadOptions["privacy"];
 }
 
 export async function serveFormsCommand(options: ServeFormsOptions): Promise<void> {
@@ -22,6 +26,9 @@ export async function serveFormsCommand(options: ServeFormsOptions): Promise<voi
     sidecarPath: options.sidecarPath,
     ...(options.sourcePath !== undefined ? { sourcePath: options.sourcePath } : {}),
     sourceConfigured: options.sourceConfigured,
+    ...(options.identityRaw !== undefined ? { identityRaw: options.identityRaw } : {}),
+    ...(options.retention !== undefined ? { retention: options.retention } : {}),
+    ...(options.privacy !== undefined ? { privacy: options.privacy } : {}),
   });
   const started = await startFormsServer({
     readPort,

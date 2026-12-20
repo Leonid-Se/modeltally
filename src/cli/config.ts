@@ -30,6 +30,14 @@ export interface ModeltallyConfig {
   readonly providerAliases?: Readonly<Record<string, string>>;
   /** Privacy eligibility policy for recommend (per-group levels). */
   readonly privacy?: PrivacyPolicyConfig;
+  /**
+   * Local-only identity labels (design §7.2). Kept raw here: the
+   * forms projection validates it (version, closed keys, existing
+   * planVersionId matches) and an invalid section is ignored with a
+   * safe notice instead of failing every command. Labels never
+   * enter the sidecar or an export.
+   */
+  readonly identity?: unknown;
   /** Payload retention; omitted fields keep the core defaults. */
   readonly retention?: {
     readonly payloadMaxBytes?: number;

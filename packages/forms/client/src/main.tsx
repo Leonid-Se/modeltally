@@ -5,8 +5,9 @@ import {
   type ParsedRoute, type RouteName,
 } from "../../src/routes.js";
 import type {
-  ExactCost, Percent, PercentDelta, Provenance, QuotaData, Section,
-  SpendDetailData, SpendListData, SpendResponseData, TariffReportView,
+  ExactCost, ModelCardData, ModelListData, Percent, PercentDelta,
+  Provenance, QuotaData,
+  Section, SpendDetailData, SpendListData, SpendResponseData, TariffReportView,
   ViewEnvelope,
 } from "../../src/contract.js";
 import {
@@ -55,6 +56,15 @@ const NOTICE_TEXT: Record<string, string> = {
   observation_reset_passed: "The reset time has passed.",
   observation_stale: "The observation is stale.",
   partial_facts_excluded: "Partial facts are excluded from totals.",
+  snapshot_archived: "This catalog snapshot is archived (not trusted).",
+  catalog_stale: "This catalog snapshot is stale by age.",
+  identity_config_invalid: "Some local identity entries were invalid and ignored.",
+  payload_evicted: "Some stored payloads were evicted; metadata only is shown.",
+  privacy_policy_applied: "An owner privacy policy layer was applied.",
+  counterfactual_excluded: "Counterfactual era shares are comparison assumptions and are excluded from quota totals.",
+  assumption_used: "A derived/assumed value is used; assumed fields are named.",
+  rule_unverified: "This rule is imported and unverified.",
+  report_unmatched: "No matching report is recorded.",
 };
 const UNKNOWN_TEXT: Record<string, string> = {
   not_recorded: "not recorded",
@@ -128,7 +138,359 @@ function SectionFields(props: { readonly label: string; readonly section: Envelo
   );
 }
 
-function StatusView(props: { readonly env: EnvelopeLike }) {
+function CopyButton(props: { readonly label: string; readonly text: string }) {
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        void navigator.clipboard?.writeText(props.text).catch(() => undefined);
+      }}
+    >
+      {props.label}
+    </button>
+  );
+}
+
+type AnyRecord = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+function TimeOrUnknown(props: { readonly ms?: number }) {
+  return props.ms !== undefined ? <TimeText ms={props.ms} /> : <span>unknown</span>;
+}
+
+function StatusSectionBody(props: { readonly name: string; readonly data: AnyRecord }) {
+  const d = () => props.data;
+  switch (props.name) {
+    case "source":
+      return (
+        <dl>
+          <dt>Source</dt><dd>{d()["sourceLabel"] ?? "unknown"}</dd>
+          <dt>Schema gate</dt><dd>{d()["schemaGate"] ?? "unknown"}</dd>
+        </dl>
+      );
+    case "sidecar":
+      return (
+        <dl>
+          <dt>Layout</dt><dd>{d()["layout"] ?? "unknown"}</dd>
+          <dt>Size (bytes)</dt><dd>{d()["sizeBytes"] ?? "unknown"}</dd>
+          <dt>Device id</dt>
+          <dd>{d()["deviceId"] !== undefined ? <code>{d()["deviceId"]}</code> : "unknown"}</dd>
+          <dt>Integrity check</dt><dd>{d()["integrityCheck"] ?? "unknown"}</dd>
+          <dt>Foreign-key check</dt><dd>{d()["foreignKeyCheck"] ?? "unknown"}</dd>
+        </dl>
+      );
+    case "identity": {
+      const inst = d()["installation"] as AnyRecord | undefined;
+      return (
+        <>
+          <p>
+            {d()["installationInitialized"] === true
+              ? <>
+                  {"This installation: "}
+                  <code>{inst?.["deviceId"]}</code>
+                  {inst?.["localLabel"] !== undefined
+                    ? ` (${String(inst["localLabel"])} — local label)`
+                    : " (no local label)"}
+                </>
+              : "Installation not initialized."}
+          </p>
+          <Show when={(d()["subscriptions"] ?? []).length > 0}>
+            <table>
+              <caption>Local subscription labels</caption>
+              <thead><tr>
+                <th scope="col">Provider</th><th scope="col">Tier</th>
+                <th scope="col">Plan version</th><th scope="col">Local label</th>
+                <th scope="col">Owner label</th>
+              </tr></thead>
+              <tbody>
+                {(d()["subscriptions"] ?? []).map((s: AnyRecord) => (
+                  <tr>
+                    <td>{s["provider"]}</td><td>{s["tier"]}</td>
+                    <td>{s["planVersionId"] !== undefined ? <code>{s["planVersionId"]}</code> : "unknown"}</td>
+                    <td>{s["localLabel"] ?? "no local label"}</td>
+                    <td>{s["localOwnerLabel"] ?? "no owner label"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+          <Show when={(d()["devices"] ?? []).length > 0} fallback={<p>No devices recorded.</p>}>
+            <table>
+              <caption>Devices seen in this data</caption>
+              <thead><tr>
+                <th scope="col">Device fingerprint</th><th scope="col">Origin</th>
+                <th scope="col">Local label</th><th scope="col">Revisions</th>
+                <th scope="col">Facts</th><th scope="col">Outcomes</th>
+                <th scope="col">Launches</th><th scope="col">First activity</th>
+                <th scope="col">Last activity</th>
+              </tr></thead>
+              <tbody>
+                {(d()["devices"] ?? []).map((dv: AnyRecord) => (
+                  <tr>
+                    <td>{dv["deviceId"] !== undefined ? <code>{dv["deviceId"]}</code> : "unattributed"}</td>
+                    <td>{dv["origin"]}</td>
+                    <td>{dv["localLabel"] ?? "no local label"}</td>
+                    <td>{dv["revisions"]}</td><td>{dv["facts"]}</td>
+                    <td>{dv["outcomes"]}</td><td>{dv["launches"]}</td>
+                    <td><TimeOrUnknown ms={dv["firstActivityMs"]} /></td>
+                    <td><TimeOrUnknown ms={dv["lastActivityMs"]} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </>
+      );
+    }
+    case "catalog": {
+      const snapshots = (d()["snapshots"] ?? d()["snapshot"] !== undefined
+        ? (d()["snapshot"] !== undefined ? [d()["snapshot"]] : d()["snapshots"]) : []) as AnyRecord[];
+      return (
+        <Show when={snapshots.length > 0} fallback={<p>No catalog snapshots recorded.</p>}>
+          <table>
+            <caption>Catalog snapshots</caption>
+            <thead><tr>
+              <th scope="col">Snapshot</th><th scope="col">Source</th>
+              <th scope="col">Fetched</th><th scope="col">Last seen</th>
+              <th scope="col">Models / rates / multipliers</th>
+              <th scope="col">Trust</th><th scope="col">Freshness</th>
+            </tr></thead>
+            <tbody>
+              {snapshots.map((s) => (
+                <tr>
+                  <td>
+                    <a href={buildHash(["status"], { section: "catalog", id: String(s["id"] ?? "") })}>
+                      <code>{s["id"]}</code>
+                    </a>
+                  </td>
+                  <td>{s["sourceKind"]}</td>
+                  <td><TimeOrUnknown ms={s["fetchedAtMs"]} /></td>
+                  <td><TimeOrUnknown ms={s["lastSeenAtMs"]} /></td>
+                  <td>{`${s["counts"]?.["models"] ?? "unknown"} / ${s["counts"]?.["rates"] ?? "unknown"} / ${s["counts"]?.["multipliers"] ?? "unknown"}`}</td>
+                  <td>
+                    {s["trustState"] === "archived"
+                      ? <>
+                          {"archived "}
+                          <code>{`modeltally catalog trust --snapshot ${String(s["id"])} --sidecar <sidecar> --db <db>`}</code>
+                          <CopyButton label="Copy trust command" text={`modeltally catalog trust --snapshot ${String(s["id"])} --sidecar <sidecar> --db <db>`} />
+                        </>
+                      : s["trustState"]}
+                  </td>
+                  <td>{s["freshness"]}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      );
+    }
+    case "ingest":
+      return (
+        <dl>
+          <dt>Cursor rowid</dt><dd>{d()["cursorRowid"] ?? "unknown"}</dd>
+          <dt>Watermark</dt><dd>{d()["watermark"] ?? "unknown"}</dd>
+          <dt>Last state update</dt><dd><TimeOrUnknown ms={d()["lastStateUpdateMs"]} /></dd>
+          <dt>Last full resync</dt><dd><TimeOrUnknown ms={d()["lastFullResyncMs"]} /></dd>
+          <dt>Change flags</dt>
+          <dd>{(d()["changeFlags"] ?? []).length > 0 ? (d()["changeFlags"] as string[]).join(", ") : "unknown"}</dd>
+        </dl>
+      );
+    case "observations":
+      return (
+        <>
+          <Show when={(d()["catalogObservations"] ?? []).length > 0}>
+            <table>
+              <caption>Catalog observations</caption>
+              <thead><tr>
+                <th scope="col">Id</th><th scope="col">Kind</th><th scope="col">Source</th>
+                <th scope="col">Status</th><th scope="col">Completeness</th>
+                <th scope="col">HTTP</th><th scope="col">Observed</th>
+                <th scope="col">Accepted</th><th scope="col">Payload</th>
+                <th scope="col">Payload expiry</th>
+              </tr></thead>
+              <tbody>
+                {(d()["catalogObservations"] ?? []).map((o: AnyRecord) => (
+                  <tr>
+                    <td><code>{o["id"]}</code></td><td>{o["kind"]}</td><td>{o["sourceKind"]}</td>
+                    <td>{o["status"]}</td><td>{o["completeness"]}</td>
+                    <td>{o["httpStatus"] ?? "unknown"}</td>
+                    <td><TimeOrUnknown ms={o["observedAtMs"]} /></td>
+                    <td><TimeOrUnknown ms={o["acceptedAtMs"]} /></td>
+                    <td>{o["payloadState"]}</td>
+                    <td><TimeOrUnknown ms={o["payloadExpiresAtMs"]} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+          <Show when={(d()["interpretations"] ?? []).length > 0}>
+            <table>
+              <caption>Interpretations</caption>
+              <thead><tr>
+                <th scope="col">Id</th><th scope="col">Observation</th><th scope="col">Interpreter</th>
+                <th scope="col">Interpreted</th><th scope="col">Inventory</th>
+                <th scope="col">Prices</th><th scope="col">Attributes</th>
+              </tr></thead>
+              <tbody>
+                {(d()["interpretations"] ?? []).map((i: AnyRecord) => (
+                  <tr>
+                    <td><code>{i["id"]}</code></td>
+                    <td><code>{i["observationId"]}</code></td>
+                    <td>{i["interpreter"]}</td>
+                    <td><TimeOrUnknown ms={i["interpretedAtMs"]} /></td>
+                    <td>{i["inventoryStatus"]}</td><td>{i["pricesStatus"]}</td>
+                    <td>{i["attributesStatus"]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+          <Show when={(d()["residualObservations"] ?? []).length > 0}>
+            <table>
+              <caption>Residual provider observations</caption>
+              <thead><tr>
+                <th scope="col">Observation</th><th scope="col">Account scope</th>
+                <th scope="col">Kind</th><th scope="col">Observed</th>
+                <th scope="col">Windows</th><th scope="col">Payload</th>
+              </tr></thead>
+              <tbody>
+                {(d()["residualObservations"] ?? []).map((r: AnyRecord) => (
+                  <tr>
+                    <td><code>{r["observationId"]}</code></td>
+                    <td>{r["accountScope"]}</td><td>{r["kind"]}</td>
+                    <td><TimeOrUnknown ms={r["observedAtMs"]} /></td>
+                    <td>
+                      {(r["windows"] ?? []).map((w: AnyRecord) =>
+                        `${String(w["windowKey"])}: ${w["usedPercent"] !== undefined ? `${w["usedPercent"]["value"]} scaled %` : "unknown"}${w["status"] === "unknown" ? " (status unknown)" : ""}`)}
+                    </td>
+                    <td>{r["payloadState"]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+          <Show when={(d()["catalogObservations"] ?? []).length === 0 &&
+            (d()["interpretations"] ?? []).length === 0 &&
+            (d()["residualObservations"] ?? []).length === 0}>
+            <p>No observations recorded.</p>
+          </Show>
+        </>
+      );
+    case "retention":
+      return (
+        <>
+          <dl>
+            <dt>Payload max bytes</dt><dd>{d()["payloadMaxBytes"] ?? "not recorded"}</dd>
+            <dt>Payload TTL (ms)</dt><dd>{d()["payloadTtlMs"] ?? "not recorded"}</dd>
+            <dt>Payload budget bytes</dt><dd>{d()["payloadBudgetBytes"] ?? "not recorded"}</dd>
+            <dt>Raw-data days</dt><dd>{d()["rawDataDays"] ?? "not recorded"}</dd>
+            <dt>Observer committed-marker cap</dt>
+            <dd>{d()["observerCommittedMarkerCap"] ?? "not recorded"}</dd>
+          </dl>
+          <Show when={(d()["payloadExpiries"] ?? []).length > 0}>
+            <table>
+              <caption>Payload expiries</caption>
+              <thead><tr><th scope="col">Payload</th><th scope="col">Expires</th></tr></thead>
+              <tbody>
+                {(d()["payloadExpiries"] ?? []).map((e: AnyRecord) => (
+                  <tr><td><code>{e["id"]}</code></td><td><TimeOrUnknown ms={e["expiresAtMs"]} /></td></tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </>
+      );
+    case "launches":
+      return (
+        <Show when={(d()["launches"] ?? []).length > 0} fallback={<p>No launches recorded.</p>}>
+          <table>
+            <caption>Observer launches</caption>
+            <thead><tr>
+              <th scope="col">Run</th><th scope="col">Device</th><th scope="col">Anchor</th>
+              <th scope="col">Source</th><th scope="col">Launched</th><th scope="col">Heartbeat</th>
+              <th scope="col">Closed</th><th scope="col">Refresh</th><th scope="col">Covered</th>
+            </tr></thead>
+            <tbody>
+              {(d()["launches"] ?? []).map((l: AnyRecord) => (
+                <tr>
+                  <td><code>{l["runId"]}</code></td>
+                  <td>{l["deviceId"] !== undefined ? <code>{l["deviceId"]}</code> : "unknown"}</td>
+                  <td>{l["anchor"] ?? "unknown"}</td><td>{l["source"] ?? "unknown"}</td>
+                  <td><TimeOrUnknown ms={l["launchedAtMs"]} /></td>
+                  <td><TimeOrUnknown ms={l["heartbeatAtMs"]} /></td>
+                  <td><TimeOrUnknown ms={l["closedAtMs"]} /></td>
+                  <td>{l["refreshStatus"] ?? "unknown"}</td>
+                  <td>{l["covered"] === null ? "unknown" : l["covered"] ? "covered" : "uncovered"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      );
+    case "generations":
+      return (
+        <dl>
+          <dt>Normalization generations (normgen-*)</dt>
+          <dd>{(d()["normGenerations"] ?? []).map((g: AnyRecord) => `${String(g["stamp"])}: ${String(g["rows"])} rows`).join("; ") || "none recorded"}</dd>
+          <dt>Pricing generations (pricegen-*)</dt>
+          <dd>{(d()["priceGenerations"] ?? []).map((g: AnyRecord) => `${String(g["stamp"])}: ${String(g["rows"])} rows`).join("; ") || "none recorded"}</dd>
+        </dl>
+      );
+    case "counts":
+      return (
+        <>
+          <dl>
+            <dt>Revisions</dt><dd>{d()["revisions"] ?? "unknown"}</dd>
+            <dt>Pricing attempts</dt><dd>{d()["pricingAttempts"] ?? "unknown"}</dd>
+          </dl>
+          <Show when={(d()["populations"] ?? []).length > 0}>
+            <table>
+              <caption>Populations (attempts and fact rows are not distinct calls)</caption>
+              <thead><tr><th scope="col">Population</th><th scope="col">Count</th></tr></thead>
+              <tbody>
+                {(d()["populations"] ?? []).map((p: AnyRecord) => (
+                  <tr><td>{p["code"]}</td><td>{p["count"]}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+          <Show when={(d()["pricedByProvider"] ?? []).length > 0}>
+            <table>
+              <caption>By provider</caption>
+              <thead><tr>
+                <th scope="col">Provider</th><th scope="col">Full facts</th>
+                <th scope="col">Partial facts</th><th scope="col">Unpriced revisions</th>
+              </tr></thead>
+              <tbody>
+                {(d()["pricedByProvider"] ?? []).map((p: AnyRecord) => (
+                  <tr>
+                    <td>{p["provider"]}</td><td>{p["fullFacts"]}</td>
+                    <td>{p["partialFacts"]}</td><td>{p["unpricedRevisions"]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </>
+      );
+    default:
+      return <SectionFields label={props.name} section={{ completeness: "known", data: d() }} />;
+  }
+}
+
+const STATUS_SECTION_LINKS: readonly { readonly name: string; readonly label: string }[] = [
+  { name: "source", label: "Source" },
+  { name: "sidecar", label: "Sidecar" },
+  { name: "identity", label: "Identity" },
+  { name: "catalog", label: "Catalog" },
+  { name: "ingest", label: "Ingest" },
+  { name: "observations", label: "Observations" },
+  { name: "retention", label: "Retention" },
+  { name: "launches", label: "Launches" },
+  { name: "generations", label: "Generations" },
+  { name: "counts", label: "Counts" },
+];
+
+function StatusView(props: { readonly env: EnvelopeLike; readonly route: ParsedRoute }) {
   const sections = (): [string, EnvelopeLike][] => {
     const data = (props.env.data ?? {}) as Record<string, unknown>;
     if (data["result"] !== undefined && typeof data["result"] === "object") {
@@ -138,12 +500,322 @@ function StatusView(props: { readonly env: EnvelopeLike }) {
       return typeof v === "object" && v !== null && "completeness" in (v as object);
     }) as [string, EnvelopeLike][];
   };
+  const isDetail = () => props.route.query["section"] === "catalog" && props.route.query["id"] !== undefined;
+  return (
+    <>
+      <Show when={!isDetail()}>
+        <nav aria-label="Status sections">
+          <ul>
+            {STATUS_SECTION_LINKS.map((s) => (
+              <li><a href={buildHash(["status"], { section: s.name })}>{s.label}</a></li>
+            ))}
+          </ul>
+        </nav>
+      </Show>
+      <Show when={isDetail()}>
+        <Breadcrumbs trail={[
+          { label: "Data status", href: buildHash(["status"]) },
+          { label: "Catalog snapshot" },
+        ]} />
+      </Show>
+      <EnvelopeMessages env={props.env} />
+      {sections().map(([name, section]) => (
+        <section aria-label={name}>
+          <h2>{name}</h2>
+          <p><span class="badge">{section.completeness ?? "unknown"}</span>
+            <span class="badge">{section.freshness ?? "unknown"}</span></p>
+          <EnvelopeMessages env={section} />
+          <Show when={section.data !== undefined} fallback={<p>No data in this section.</p>}>
+            <StatusSectionBody name={name} data={(section.data ?? {}) as AnyRecord} />
+          </Show>
+        </section>
+      ))}
+    </>
+  );
+}
+
+function formatFactor(scaled: string): string {
+  let value: bigint;
+  try { value = BigInt(scaled); } catch { return scaled; }
+  const whole = value / 10_000n;
+  const frac = (value % 10_000n).toString().padStart(4, "0").replace(/0+$/, "");
+  return `×${whole.toString()}${frac === "" ? "" : `.${frac}`}`;
+}
+
+function ModelsView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<ModelListData> }) {
+  const data = () => props.env.data;
+  const [provider, setProvider] = createSignal(props.route.query["provider"] ?? "");
   return (
     <>
       <EnvelopeMessages env={props.env} />
-      {sections().map(([name, section]) => (
-        <SectionFields label={name} section={section} />
-      ))}
+      <p>Current catalog at read time. Host eligibility is unreported in standalone v1.</p>
+      <form
+        class="filters"
+        onSubmit={(ev: SubmitEvent) => {
+          ev.preventDefault();
+          const params: Record<string, string> = {};
+          if (provider().trim() !== "") params["provider"] = provider().trim();
+          window.location.hash = buildHash(["models"], params);
+        }}
+      >
+        <label for="models-provider">Provider
+          <input id="models-provider" type="text" value={provider()} onInput={(ev) => setProvider((ev.target as HTMLInputElement).value)} />
+        </label>
+        <button type="submit">Filter</button>
+      </form>
+      <Show when={data()?.items.data !== undefined} fallback={<EnvelopeMessages env={data()?.items ?? props.env} />}>
+        <Show when={(data()?.items.data ?? []).length > 0} fallback={<p>No models in the current catalog.</p>}>
+          <table>
+            <caption>Models</caption>
+            <thead><tr>
+              <th scope="col">Provider</th><th scope="col">Model</th>
+              <th scope="col">Era</th><th scope="col">Host eligibility</th>
+            </tr></thead>
+            <tbody>
+              {(data()?.items.data ?? []).map((m) => (
+                <tr>
+                  <td>{m.provider}</td>
+                  <td><a href={buildHash(["models", m.provider, m.model])}>{m.model}</a></td>
+                  <td>{m.era}</td>
+                  <td>{m.hostAllowed === "unreported" ? "unreported" : m.hostAllowed}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+        <Show when={data()?.nextPage !== undefined}>
+          <p>
+            <a href={buildHash(["models"], {
+              ...(props.route.query["provider"] !== undefined ? { provider: props.route.query["provider"] as string } : {}),
+              page: data()?.nextPage as string,
+            })}>Next page</a>
+          </p>
+        </Show>
+      </Show>
+    </>
+  );
+}
+
+function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<ModelCardData> }) {
+  const data = () => props.env.data;
+  const provider = () => props.route.pathParams["provider"] ?? "";
+  const model = () => props.route.pathParams["model"] ?? "";
+  const [asOf, setAsOf] = createSignal(isoToLocalInput(props.route.query["asOf"]));
+  const [variant, setVariant] = createSignal(props.route.query["variant"] ?? "");
+  const [taskClass, setTaskClass] = createSignal(props.route.query["taskClass"] ?? "");
+  const [device, setDevice] = createSignal(props.route.query["device"] ?? "");
+  const terms = () => data()?.terms;
+  const privacy = () => data()?.privacy;
+  const spend = () => data()?.spend;
+  return (
+    <>
+      <Breadcrumbs trail={[
+        { label: "Models", href: buildHash(["models"]) },
+        { label: `${provider()} / ${model()}` },
+      ]} />
+      <EnvelopeMessages env={props.env} />
+      <section aria-label="Host eligibility">
+        <h2>Host eligibility</h2>
+        <p>
+          <span class="badge">{data()?.hostAllowed.data?.status ?? "unreported"}</span>
+          {" — unreported: standalone v1 has no host catalog input."}
+        </p>
+      </section>
+      <form
+        class="filters"
+        onSubmit={(ev: SubmitEvent) => {
+          ev.preventDefault();
+          const params: Record<string, string> = {};
+          if (asOf() !== "") params["asOf"] = localInputToIso(asOf());
+          if (variant().trim() !== "") params["variant"] = variant().trim();
+          if (taskClass().trim() !== "") params["taskClass"] = taskClass().trim();
+          if (device().trim() !== "") params["device"] = device().trim();
+          window.location.hash = buildHash(["models", provider(), model()], params);
+        }}
+      >
+        <label for="card-asof">As of (catalog/privacy cutoff, local)
+          <input id="card-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="card-variant">Variant
+          <input id="card-variant" type="text" value={variant()} onInput={(ev) => setVariant((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="card-task">Task class
+          <input id="card-task" type="text" value={taskClass()} onInput={(ev) => setTaskClass((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="card-device">Device
+          <input id="card-device" type="text" value={device()} onInput={(ev) => setDevice((ev.target as HTMLInputElement).value)} />
+        </label>
+        <button type="submit">Apply</button>
+      </form>
+      <section aria-label="Identity">
+        <h2>Identity</h2>
+        <dl>
+          <dt>Provider</dt><dd>{data()?.identity.data?.provider ?? provider()}</dd>
+          <dt>Model</dt><dd><code>{data()?.identity.data?.model ?? model()}</code></dd>
+        </dl>
+        <Show when={(data()?.identity.data?.aliases ?? []).length > 0}>
+          <table>
+            <caption>Aliases</caption>
+            <thead><tr><th scope="col">Alias</th><th scope="col">Canonical model</th><th scope="col">Ambiguous</th></tr></thead>
+            <tbody>
+              {(data()?.identity.data?.aliases ?? []).map((a) => (
+                <tr>
+                  <td><code>{a.alias}</code></td>
+                  <td>{a.canonicalModelId !== undefined ? <code>{a.canonicalModelId}</code> : "unknown"}</td>
+                  <td>{a.ambiguous ? "ambiguous" : "no"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      </section>
+      <section aria-label="Catalog terms">
+        <h2>Catalog terms (dated)</h2>
+        <EnvelopeMessages env={terms() ?? props.env} />
+        <Show when={terms()?.data !== undefined} fallback={<p>Price unknown at the selected date.</p>}>
+          <p>
+            {"Era: "}<strong>{terms()?.data?.era}</strong>
+            {" at "}
+            <TimeText ms={terms()?.data?.asOfMs ?? 0} />
+            {" — provenance: "}
+            <ProvenanceSummary provenance={terms()?.provenance} />
+          </p>
+          <Show when={(terms()?.data?.rates ?? []).length > 0}>
+            <table>
+              <caption>Rate ladder</caption>
+              <thead><tr>
+                <th scope="col">Kind</th><th scope="col">Unit (per million)</th>
+                <th scope="col">Rate (USD micros)</th><th scope="col">From context (tokens)</th>
+              </tr></thead>
+              <tbody>
+                {(terms()?.data?.rates ?? []).map((r) => (
+                  <tr>
+                    <td>{r.kind}</td><td>{r.rate.perUnit}</td>
+                    <td><code>{r.rate.value}</code></td><td>{r.tierMinContextTokens}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+          <Show when={(terms()?.data?.multipliers ?? []).length > 0}>
+            <table>
+              <caption>Peak / date multipliers</caption>
+              <thead><tr>
+                <th scope="col">Rule kind</th><th scope="col">Factor</th><th scope="col">Condition</th>
+              </tr></thead>
+              <tbody>
+                {(terms()?.data?.multipliers ?? []).map((m) => (
+                  <tr>
+                    <td>{m.ruleKind}</td>
+                    <td>{`${formatFactor(m.factorScaled)} (scaled ${m.factorScaled})`}{m.factorScaled === "0" ? " — explicit free" : ""}</td>
+                    <td>
+                      {m.ruleKind === "date"
+                        ? <>from <TimeOrUnknown ms={m.dateFromMs} /></>
+                        : `${m.utcDays?.join(", ") ?? ""} ${m.utcWindows?.map((w) => `${w.start}-${w.end}`).join(", ") ?? ""}`}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </Show>
+      </section>
+      <section aria-label="Privacy">
+        <h2>Privacy</h2>
+        <EnvelopeMessages env={privacy() ?? props.env} />
+        <Show when={privacy()?.data !== undefined}>
+          <dl>
+            <dt>Group</dt>
+            <dd>{`${privacy()?.data?.group}`}{privacy()?.data?.group === "UNK" ? " (unknown)" : ""}</dd>
+            <dt>Missing attributes</dt>
+            <dd>{(privacy()?.data?.missingAttributes ?? []).join(", ") || "none"}</dd>
+            <dt>Limited regions</dt>
+            <dd>{privacy()?.data?.limitedRegions === undefined ? "unknown" : privacy()?.data?.limitedRegions ? "yes" : "no"}</dd>
+            <dt>Applied level (today's policy)</dt><dd>{privacy()?.data?.appliedLevel}</dd>
+            <dt>Policy source</dt><dd>{privacy()?.data?.policySource}</dd>
+            <dt>Demotion reasons</dt>
+            <dd>{(privacy()?.data?.demotionReasons ?? []).join(", ") || "none"}</dd>
+            <dt>Provenance</dt><dd><ProvenanceSummary provenance={privacy()?.provenance} /></dd>
+          </dl>
+        </Show>
+      </section>
+      <section aria-label="Recommendation">
+        <h2>Recommendation evidence (current, read time)</h2>
+        <EnvelopeMessages env={data()?.recommendation ?? props.env} />
+        <Show when={data()?.recommendation.data !== undefined} fallback={<p>No outcomes.</p>}>
+          <p>Ranking evidence only — not actionable advice while host eligibility is unreported.</p>
+          <dl>
+            <dt>Status</dt><dd>{data()?.recommendation.data?.status}</dd>
+            <dt>Success rate</dt>
+            <dd><PercentText value={data()?.recommendation.data?.successRate} /></dd>
+            <dt>Total (ranked sample)</dt><dd>{data()?.recommendation.data?.total}</dd>
+            <dt>Outcomes seen</dt><dd>{data()?.recommendation.data?.outcomesSeen}</dd>
+            <dt>Manual</dt><dd>{data()?.recommendation.data?.manual}</dd>
+            <dt>Automatic</dt><dd>{data()?.recommendation.data?.automatic}</dd>
+            <dt>Untagged failures</dt><dd>{data()?.recommendation.data?.untaggedFailures}</dd>
+            <dt>No positive evidence</dt>
+            <dd>{data()?.recommendation.data?.noPositiveEvidence === true ? "yes" : "no"}</dd>
+          </dl>
+        </Show>
+        <details>
+          <summary>Per-device outcome counts</summary>
+          <Show when={(data()?.perDeviceOutcomes.data ?? []).length > 0} fallback={<p>No per-device outcomes.</p>}>
+            <table>
+              <caption>Outcomes by device</caption>
+              <thead><tr>
+                <th scope="col">Device</th><th scope="col">Origin</th>
+                <th scope="col">Successes</th><th scope="col">Failures</th><th scope="col">Total</th>
+              </tr></thead>
+              <tbody>
+                {(data()?.perDeviceOutcomes.data ?? []).map((d) => (
+                  <tr>
+                    <td>{d.deviceId !== undefined ? <code>{d.deviceId}</code> : "unattributed"}</td>
+                    <td>{d.origin}</td><td>{d.successes}</td>
+                    <td>{d.failures}</td><td>{d.total}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </details>
+      </section>
+      <section aria-label="Spend">
+        <h2>Spend (current)</h2>
+        <EnvelopeMessages env={spend() ?? props.env} />
+        <Show when={(spend()?.data?.groups ?? []).length > 0} fallback={<p>No priced usage for this model.</p>}>
+          <table>
+            <caption>Spend groups for this model</caption>
+            <thead><tr>
+              <th scope="col">Group</th><th scope="col">Key</th>
+              <th scope="col">Amount (exact scaled USD)</th><th scope="col">Facts</th>
+              <th scope="col">Completeness</th>
+            </tr></thead>
+            <tbody>
+              {(spend()?.data?.groups ?? []).map((g) => (
+                <tr>
+                  <td>{g.groupBy}</td><td>{g.key}</td>
+                  <td><ExactAmount amount={g.amount} /></td>
+                  <td>{g.facts}</td><td>{g.completeness}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      </section>
+      <section aria-label="Plan coverage">
+        <h2>Plan coverage</h2>
+        <EnvelopeMessages env={data()?.planCoverage ?? props.env} />
+        <Show when={data()?.planCoverage.data !== undefined} fallback={<p>No recorded plan episode covers the selected date.</p>}>
+          <dl>
+            <dt>Provider</dt><dd>{data()?.planCoverage.data?.provider}</dd>
+            <dt>Episode (plan version)</dt>
+            <dd>{data()?.planCoverage.data?.episodeId !== undefined ? <code>{data()?.planCoverage.data?.episodeId}</code> : "unknown"}</dd>
+            <dt>Denominator</dt>
+            <dd>{data()?.planCoverage.data?.denominator !== undefined ? <code>{data()?.planCoverage.data?.denominator?.value} go_denominator_USD_micros</code> : "unknown (does not prove exclusion)"}</dd>
+          </dl>
+          <p><a href={buildHash(["plan"])}>Open plan view</a></p>
+        </Show>
+      </section>
     </>
   );
 }
@@ -700,14 +1372,21 @@ function RouteView(props: { readonly route: ParsedRoute }) {
         if (props.route.name === "spend") {
           return <SpendView route={props.route} env={rawEnv as ViewEnvelope<SpendResponseData>} />;
         }
-        return props.route.name === "status"
-          ? <StatusView env={env} />
-          : (
-            <>
-              <EnvelopeMessages env={env} />
-              <p>This view is not available in this build.</p>
-            </>
-          );
+        if (props.route.name === "status") {
+          return <StatusView env={env} route={props.route} />;
+        }
+        if (props.route.name === "models") {
+          return <ModelsView route={props.route} env={rawEnv as ViewEnvelope<ModelListData>} />;
+        }
+        if (props.route.name === "modelCard") {
+          return <ModelCardView route={props.route} env={rawEnv as ViewEnvelope<ModelCardData>} />;
+        }
+        return (
+          <>
+            <EnvelopeMessages env={env} />
+            <p>This view is not available in this build.</p>
+          </>
+        );
       })()}
     </Show>
   );

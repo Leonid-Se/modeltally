@@ -247,6 +247,93 @@ export function parseSpendSelectors(
   };
 }
 
+/** Opaque page cursor: base64url of `v1:<offset>`; size is server-fixed. */
+export function encodePageCursor(offset: number): string {
+  return Buffer.from(`v1:${offset}`, "utf8").toString("base64url");
+}
+export function decodePageCursor(value: string): number | undefined {
+  if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 64) return undefined;
+  let text: string;
+  try {
+    text = Buffer.from(value, "base64url").toString("utf8");
+  } catch {
+    return undefined;
+  }
+  const m = /^v1:(0|[1-9][0-9]*)$/.exec(text);
+  if (m === null) return undefined;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+export const PAGE_SIZE = 50;
+
+function parseAsOf(
+  params: ReadonlyMap<string, string>,
+  nowMs: number,
+): { readonly ok: true; readonly asOfMs: number } | { readonly ok: false; readonly field: SelectorField } {
+  const raw = params.get("asOf");
+  if (raw === undefined) return { ok: true, asOfMs: nowMs };
+  const parsed = parseIsoTimestampMs(raw);
+  if (parsed === undefined) return { ok: false, field: "asOf" };
+  return { ok: true, asOfMs: parsed };
+}
+
+export type ModelListSelectors =
+  | { readonly kind: "ok"; readonly provider?: string; readonly pageOffset: number }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+export function parseModelListSelectors(params: ReadonlyMap<string, string>): ModelListSelectors {
+  const unknown = firstUnknownKey(params, ["provider", "page"]);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const provider = params.get("provider");
+  if (provider !== undefined && !isBoundedToken(provider)) return { kind: "invalid", field: "provider" };
+  let pageOffset = 0;
+  const page = params.get("page");
+  if (page !== undefined) {
+    const decoded = decodePageCursor(page);
+    if (decoded === undefined) return { kind: "invalid", field: "page" };
+    pageOffset = decoded;
+  }
+  return {
+    kind: "ok",
+    ...(provider !== undefined ? { provider } : {}),
+    pageOffset,
+  };
+}
+
+export type ModelCardSelectors =
+  | {
+      readonly kind: "ok";
+      readonly asOfMs: number;
+      readonly variant?: string;
+      readonly taskClass?: string;
+      readonly device?: string;
+    }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+export function parseModelCardSelectors(
+  params: ReadonlyMap<string, string>,
+  nowMs: number,
+): ModelCardSelectors {
+  const unknown = firstUnknownKey(params, ["asOf", "variant", "taskClass", "device"]);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const asOf = parseAsOf(params, nowMs);
+  if (!asOf.ok) return { kind: "invalid", field: asOf.field };
+  for (const name of ["variant", "taskClass"] as const) {
+    const v = params.get(name);
+    if (v !== undefined && !isBoundedToken(v)) return { kind: "invalid", field: name };
+  }
+  const device = params.get("device");
+  if (device !== undefined && !isOpaqueId(device)) return { kind: "invalid", field: "device" };
+  return {
+    kind: "ok",
+    asOfMs: asOf.asOfMs,
+    ...(params.get("variant") !== undefined ? { variant: params.get("variant") } : {}),
+    ...(params.get("taskClass") !== undefined ? { taskClass: params.get("taskClass") } : {}),
+    ...(device !== undefined ? { device } : {}),
+  };
+}
+
 export type QuotaSelectors =
   | { readonly kind: "ok" }
   | { readonly kind: "invalid"; readonly field: SelectorField };

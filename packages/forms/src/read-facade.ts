@@ -20,10 +20,12 @@ import {
   type OpenedSidecar,
   type RevisionDetailRow,
 } from "../../../src/adapters/sidecar/sidecar.js";
-import type { PricedFact } from "../../../src/core/ports.js";
+import type { PricedFact, StoredOutcome } from "../../../src/core/ports.js";
 import type { CatalogSnapshot } from "../../../src/core/catalog.js";
-import type { Plan } from "../../../src/domain/plans.js";
+import type { Plan, PlanVersion } from "../../../src/domain/plans.js";
+import type { PrivacyPolicyConfig } from "../../../src/core/privacy.js";
 import type { TariffReportReadInputs } from "../../../src/core/tariff-report-read.js";
+import type { StorageTransaction } from "../../../src/storage/port.js";
 import {
   SchemaGateError, schemaGate,
 } from "../../../src/adapters/opencode-db/reader.js";
@@ -76,6 +78,109 @@ export interface ReportInputs {
   readonly deviceId: string | undefined;
 }
 
+/** Raw catalog-observation row (projection allowlists every field). */
+export interface CatalogObservationRow {
+  readonly id: string;
+  readonly kind: string;
+  readonly sourceKind: string;
+  readonly status: string;
+  readonly completeness?: string;
+  readonly httpStatus?: number;
+  readonly observedAtMs?: number;
+  readonly acceptedAtMs?: number;
+  readonly payloadBlobId?: string;
+}
+export interface InterpretationRow {
+  readonly id: string;
+  readonly observationId: string;
+  readonly interpreter: string;
+  readonly interpretedAtMs?: number;
+  readonly inventoryStatus?: string;
+  readonly pricesStatus?: string;
+  readonly attributesStatus?: string;
+}
+export interface ResidualObservationRow {
+  readonly id: string;
+  readonly accountScope: string;
+  readonly kind: string;
+  readonly observedAtMs: number;
+  readonly hasPayload: boolean;
+  readonly windows: readonly LatestResidualWindowRow[];
+}
+export interface LaunchRow {
+  readonly runId: string;
+  readonly deviceId?: string;
+  readonly anchor?: string;
+  readonly source?: string;
+  readonly launchedAtMs?: number;
+  readonly heartbeatAtMs?: number;
+  readonly closedAtMs?: number;
+  readonly refreshStatus?: string;
+}
+export interface DeviceActivityRow {
+  readonly deviceId?: string;
+  readonly revisions: number;
+  readonly facts: number;
+  readonly outcomes: number;
+  readonly launches: number;
+  readonly firstActivityMs?: number;
+  readonly lastActivityMs?: number;
+}
+export interface RetentionSettings {
+  readonly payloadMaxBytes?: number;
+  readonly payloadTtlMs?: number;
+  readonly payloadBudgetBytes?: number;
+  readonly rawDataDays?: number;
+}
+
+/** Everything the F5 status sections project, in one transaction. */
+export interface StatusReadInputs {
+  readonly deviceId: string | undefined;
+  readonly plans: readonly Plan[];
+  readonly invalidPlanVersionIds: readonly string[];
+  readonly trustedSnapshots: readonly CatalogSnapshot[];
+  readonly archivedSnapshots: readonly CatalogSnapshot[];
+  readonly ingest: {
+    readonly cursorRowid?: number;
+    readonly watermarkMs?: number;
+    readonly lastFullResyncMs?: number;
+    readonly updatedAtMs?: number;
+    readonly changeJson?: string;
+  } | undefined;
+  readonly catalogObservations: readonly CatalogObservationRow[];
+  readonly interpretations: readonly InterpretationRow[];
+  readonly residualObservations: readonly ResidualObservationRow[];
+  readonly payloadBlobs: readonly {
+    readonly id: string;
+    readonly expiresAtMs?: number;
+    readonly present: boolean;
+  }[];
+  readonly launches: readonly LaunchRow[];
+  readonly normGenerations: readonly { readonly stamp: string; readonly rows: number }[];
+  readonly priceGenerations: readonly { readonly stamp: string; readonly rows: number }[];
+  readonly revisionsCount: number;
+  readonly facts: readonly PricedFact[];
+  readonly unpricedByProvider: readonly { readonly providerId: string; readonly count: number }[];
+  readonly pricingAttempts: number;
+  readonly devices: readonly DeviceActivityRow[];
+  readonly unattributedActivity: boolean;
+  readonly identityRaw: unknown;
+  readonly retentionSettings: RetentionSettings;
+}
+
+export interface ModelReadInputs {
+  readonly trustedSnapshots: readonly CatalogSnapshot[];
+  readonly archivedSnapshots: readonly CatalogSnapshot[];
+  readonly latestSnapshots: readonly CatalogSnapshot[];
+  readonly facts: readonly PricedFact[];
+  readonly plans: readonly Plan[];
+  readonly invalidPlanVersionIds: readonly string[];
+  readonly outcomes: readonly StoredOutcome[];
+  readonly residuals: readonly LatestResidualWindowRow[];
+  readonly deviceId: string | undefined;
+  readonly privacyLayers: readonly PrivacyPolicyConfig[];
+}
+
 export interface FormsReadPort {
   /** Safe diagnostic cause when the sidecar could not be opened. */
   readonly sidecarError: SidecarDiagnosticCode | undefined;
@@ -87,6 +192,12 @@ export interface FormsReadPort {
   revisionDetail(revisionId: string): RevisionDetailRow | undefined;
   hasSelectedFact(revisionId: string): boolean;
   tariffInputs(revisionId: string, asOfMs: number): TariffReportReadInputs;
+  /** F5 status inputs in one transaction; requires an opened sidecar. */
+  statusInputs(): StatusReadInputs;
+  /** F2 model inputs in one transaction; requires an opened sidecar. */
+  modelInputs(): ModelReadInputs;
+  /** F4 plan inputs (lenient plan hydration); requires an opened sidecar. */
+  /** F3 rule rows; requires an opened sidecar. */
   close(): void;
 }
 
@@ -95,6 +206,110 @@ export interface OpenFormsReadOptions {
   readonly sourcePath?: string;
   /** True when a source was explicitly configured (flag/config). */
   readonly sourceConfigured: boolean;
+  /** Raw local `identity` config section; validated in the projection. */
+  readonly identityRaw?: unknown;
+  /** Operator payload-retention settings from config (absent = omitted). */
+  readonly retention?: {
+    readonly payloadMaxBytes?: number;
+    readonly payloadTtlDays?: number;
+    readonly payloadBudgetBytes?: number;
+    readonly rawDataDays?: number;
+  };
+  /** Owner privacy policy layers for the F2 applied level. */
+  readonly privacy?: PrivacyPolicyConfig;
+}
+
+function safeCount(value: unknown): number {
+  const n = typeof value === "bigint" ? Number(value) : Number(value ?? 0);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+function safeMs(value: unknown): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  const n = typeof value === "bigint" ? Number(value) : Number(value);
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+type AnyRow = Readonly<Record<string, unknown>>;
+
+function queryAll(
+  tx: StorageTransaction,
+  sql: string,
+  params: readonly (string | number)[] = [],
+): AnyRow[] {
+  return tx.query(sql, params, (row) => ({ ...row }) as AnyRow);
+}
+
+/**
+ * Lenient plan hydration for the forms read path: an invalid
+ * windows/denominators JSON marks only that version (its id is
+ * returned for the invalid-block state) instead of failing the
+ * whole report, and never substitutes an assumed grid.
+ */
+function lenientPlans(
+  tx: StorageTransaction,
+): { readonly plans: Plan[]; readonly invalidPlanVersionIds: string[] } {
+  const invalid = new Set<string>();
+  const plans: Plan[] = [];
+  for (const p of queryAll(tx, "SELECT id, provider_id, tier_key FROM plan ORDER BY id")) {
+    const planId = String(p["id"]);
+    const versions: PlanVersion[] = [];
+    for (
+      const v of queryAll(
+        tx,
+        `SELECT id, version, monthly_price_usd_micros, effective_from, tier_key,
+                windows_json, kind, effective_to, denominators_json
+         FROM plan_version WHERE plan_id = ? ORDER BY version ASC`,
+        [planId],
+      )
+    ) {
+      const versionId = String(v["id"]);
+      let windows: PlanVersion["windows"] = [];
+      try {
+        const parsed: unknown = JSON.parse(String(v["windows_json"] ?? "[]"));
+        if (!Array.isArray(parsed)) throw new Error("windows must be an array");
+        windows = parsed as PlanVersion["windows"];
+      } catch {
+        invalid.add(versionId);
+      }
+      let denominators: Record<string, bigint> | undefined;
+      if (v["denominators_json"] != null) {
+        try {
+          const parsed = JSON.parse(String(v["denominators_json"])) as Record<string, unknown>;
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("denominators must be an object");
+          }
+          denominators = {};
+          for (const [modelId, micros] of Object.entries(parsed)) {
+            if (!/^\d+$/.test(String(micros))) throw new Error("bad denominator");
+            denominators[modelId] = BigInt(String(micros));
+          }
+        } catch {
+          invalid.add(versionId);
+          denominators = undefined;
+        }
+      }
+      const kindRaw = v["kind"] == null ? "subscription" : String(v["kind"]);
+      const priceRaw = String(v["monthly_price_usd_micros"] ?? "");
+      versions.push({
+        id: versionId as PlanVersion["id"],
+        version: Number(v["version"]),
+        monthlyPriceUsdMicros: (/^\d+$/.test(priceRaw) ? BigInt(priceRaw) : 0n) as PlanVersion["monthlyPriceUsdMicros"],
+        effectiveFromMs: Number(v["effective_from"]),
+        ...(safeMs(v["effective_to"]) !== undefined ? { effectiveToMs: safeMs(v["effective_to"]) } : {}),
+        kind: kindRaw === "free_period" ? "free_period" : "subscription",
+        tierKey: String(v["tier_key"]),
+        windows,
+        ...(denominators !== undefined ? { denominatorsByModelUsdMicros: denominators } : {}),
+      });
+    }
+    plans.push({
+      id: planId as Plan["id"],
+      providerId: String(p["provider_id"]),
+      tierKey: String(p["tier_key"]),
+      versions,
+    });
+  }
+  return { plans, invalidPlanVersionIds: [...invalid] };
 }
 
 export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort {
@@ -187,6 +402,235 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
       const current = opened;
       return current.database.transaction((tx) =>
         current.store.tariffReportInputs(tx, revisionId, asOfMs));
+    },
+    statusInputs() {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      const retentionSettings: RetentionSettings = {
+        ...(options.retention?.payloadMaxBytes !== undefined &&
+        Number.isSafeInteger(options.retention.payloadMaxBytes) && options.retention.payloadMaxBytes >= 0
+          ? { payloadMaxBytes: options.retention.payloadMaxBytes } : {}),
+        ...(options.retention?.payloadTtlDays !== undefined &&
+        Number.isSafeInteger(options.retention.payloadTtlDays) && options.retention.payloadTtlDays >= 0 &&
+        options.retention.payloadTtlDays * 86_400_000 <= Number.MAX_SAFE_INTEGER
+          ? { payloadTtlMs: options.retention.payloadTtlDays * 86_400_000 } : {}),
+        ...(options.retention?.payloadBudgetBytes !== undefined &&
+        Number.isSafeInteger(options.retention.payloadBudgetBytes) && options.retention.payloadBudgetBytes >= 0
+          ? { payloadBudgetBytes: options.retention.payloadBudgetBytes } : {}),
+        ...(options.retention?.rawDataDays !== undefined &&
+        Number.isSafeInteger(options.retention.rawDataDays) && options.retention.rawDataDays >= 0
+          ? { rawDataDays: options.retention.rawDataDays } : {}),
+      };
+      return current.database.transaction((tx): StatusReadInputs => {
+        const deviceId = current.store.deviceId(tx);
+        const { plans, invalidPlanVersionIds } = lenientPlans(tx);
+        const ingestRow = deviceId !== undefined
+          ? tx.queryOne(
+              `SELECT cursor_rowid, updated_watermark_ms, change_json, last_full_resync_at, updated_at
+               FROM ingest_state WHERE device_id = ?`,
+              [deviceId],
+              (row) => ({ ...row }) as AnyRow,
+            )
+          : undefined;
+        // Residual observations with their windows (payload bytes and
+        // payload_json contents never enter the projection).
+        const windowRows = queryAll(
+          tx,
+          "SELECT observation_id, window_key, percent_scaled, resets_at, status FROM residual_window",
+        );
+        const windowsByObs = new Map<string, LatestResidualWindowRow[]>();
+        for (const w of windowRows) {
+          const obsId = String(w["observation_id"]);
+          const list = windowsByObs.get(obsId) ?? [];
+          list.push({
+            accountScope: "",
+            windowKey: String(w["window_key"]),
+            observationId: obsId,
+            observedAtMs: 0,
+            kind: "observed",
+            status: String(w["status"] ?? ""),
+            ...(w["percent_scaled"] !== null && w["percent_scaled"] !== undefined
+              ? { percentScaled: BigInt(String(w["percent_scaled"])) } : {}),
+            ...(safeMs(w["resets_at"]) !== undefined ? { resetsAtMs: safeMs(w["resets_at"]) } : {}),
+          } as LatestResidualWindowRow);
+          windowsByObs.set(obsId, list);
+        }
+        const residualObservations: ResidualObservationRow[] = queryAll(
+          tx,
+          `SELECT id, account_scope, kind, observed_at, payload_json
+           FROM residual_observation ORDER BY observed_at DESC, id DESC LIMIT 50`,
+        ).flatMap((r) => {
+          const obsId = String(r["id"]);
+          const observedAtMs = safeMs(r["observed_at"]);
+          if (observedAtMs === undefined) return [];
+          const wins = (windowsByObs.get(obsId) ?? []).map((w) => ({
+            ...w,
+            accountScope: String(r["account_scope"]),
+            observedAtMs,
+            kind: String(r["kind"]),
+          }));
+          return [{
+            id: obsId,
+            accountScope: String(r["account_scope"]),
+            kind: String(r["kind"]),
+            observedAtMs,
+            hasPayload: String(r["payload_json"] ?? "").length > 2,
+            windows: wins,
+          }];
+        });
+        // Per-device activity aggregates (counts + first/last only).
+        const deviceMap = new Map<string, {
+          deviceId: string; revisions: number; facts: number; outcomes: number; launches: number;
+          firstActivityMs?: number; lastActivityMs?: number;
+        }>();
+        let unattributedActivity = false;
+        const bump = (
+          device: unknown, field: "revisions" | "facts" | "outcomes" | "launches",
+          count: number, first: unknown, last: unknown,
+        ) => {
+          const id = device === null || device === undefined || String(device) === ""
+            ? undefined : String(device);
+          if (id === undefined) { unattributedActivity = true; return; }
+          const cur = deviceMap.get(id) ?? {
+            deviceId: id, revisions: 0, facts: 0, outcomes: 0, launches: 0,
+          };
+          cur[field] += count;
+          const f = safeMs(first), l = safeMs(last);
+          if (f !== undefined) cur.firstActivityMs = cur.firstActivityMs === undefined ? f : Math.min(cur.firstActivityMs, f);
+          if (l !== undefined) cur.lastActivityMs = cur.lastActivityMs === undefined ? l : Math.max(cur.lastActivityMs, l);
+          deviceMap.set(id, cur);
+        };
+        for (const r of queryAll(tx,
+          "SELECT device_id, COUNT(*) AS c, MIN(created_at) AS f, MAX(created_at) AS l FROM src_message_revision GROUP BY device_id")) {
+          bump(r["device_id"], "revisions", safeCount(r["c"]), r["f"], r["l"]);
+        }
+        for (const r of queryAll(tx,
+          `SELECT r.device_id AS device_id, COUNT(*) AS c, MIN(m.priced_at) AS f, MAX(m.priced_at) AS l
+           FROM msg_cost m JOIN src_message_revision r ON r.revision_id = m.revision_id GROUP BY r.device_id`)) {
+          bump(r["device_id"], "facts", safeCount(r["c"]), r["f"], r["l"]);
+        }
+        for (const r of queryAll(tx,
+          "SELECT device_id, COUNT(*) AS c, MIN(recorded_at) AS f, MAX(recorded_at) AS l FROM model_outcome GROUP BY device_id")) {
+          bump(r["device_id"], "outcomes", safeCount(r["c"]), r["f"], r["l"]);
+        }
+        for (const r of queryAll(tx,
+          "SELECT device_id, COUNT(*) AS c, MIN(launched_at) AS f, MAX(launched_at) AS l FROM launch GROUP BY device_id")) {
+          bump(r["device_id"], "launches", safeCount(r["c"]), r["f"], r["l"]);
+        }
+        const unpricedAgg = new Map<string, number>();
+        for (const u of current.store.countUnpricedByProvider(tx)) {
+          unpricedAgg.set(u.providerId, (unpricedAgg.get(u.providerId) ?? 0) + u.count);
+        }
+        return {
+          deviceId: deviceId ?? undefined,
+          plans,
+          invalidPlanVersionIds,
+          trustedSnapshots: current.store.listSnapshots(tx),
+          archivedSnapshots: current.store.listArchivedSnapshots(tx),
+          ingest: ingestRow === undefined ? undefined : {
+            ...(safeMs(ingestRow["cursor_rowid"]) !== undefined
+              ? { cursorRowid: safeMs(ingestRow["cursor_rowid"]) } : {}),
+            ...(safeMs(ingestRow["updated_watermark_ms"]) !== undefined
+              ? { watermarkMs: safeMs(ingestRow["updated_watermark_ms"]) } : {}),
+            ...(safeMs(ingestRow["last_full_resync_at"]) !== undefined
+              ? { lastFullResyncMs: safeMs(ingestRow["last_full_resync_at"]) } : {}),
+            ...(safeMs(ingestRow["updated_at"]) !== undefined
+              ? { updatedAtMs: safeMs(ingestRow["updated_at"]) } : {}),
+            changeJson: String(ingestRow["change_json"] ?? "{}"),
+          },
+          catalogObservations: queryAll(tx,
+            `SELECT id, kind, source_kind, status, completeness, http_status,
+                    observed_at, accepted_at, payload_blob_id
+             FROM observation ORDER BY observed_at DESC, id DESC LIMIT 200`,
+          ).map((r) => ({
+            id: String(r["id"]),
+            kind: String(r["kind"]),
+            sourceKind: String(r["source_kind"]),
+            status: String(r["status"]),
+            ...(typeof r["completeness"] === "string" ? { completeness: r["completeness"] } : {}),
+            ...(typeof r["http_status"] === "number" && Number.isSafeInteger(r["http_status"])
+              ? { httpStatus: r["http_status"] } : {}),
+            ...(safeMs(r["observed_at"]) !== undefined ? { observedAtMs: safeMs(r["observed_at"]) } : {}),
+            ...(safeMs(r["accepted_at"]) !== undefined ? { acceptedAtMs: safeMs(r["accepted_at"]) } : {}),
+            ...(r["payload_blob_id"] != null ? { payloadBlobId: String(r["payload_blob_id"]) } : {}),
+          })),
+          interpretations: queryAll(tx,
+            `SELECT id, observation_id, interpreter, interpreted_at,
+                    inventory_status, prices_status, attributes_status
+             FROM interpretation ORDER BY interpreted_at DESC, id DESC LIMIT 200`,
+          ).map((r) => ({
+            id: String(r["id"]),
+            observationId: String(r["observation_id"]),
+            interpreter: String(r["interpreter"]),
+            ...(safeMs(r["interpreted_at"]) !== undefined
+              ? { interpretedAtMs: safeMs(r["interpreted_at"]) } : {}),
+            ...(typeof r["inventory_status"] === "string" ? { inventoryStatus: r["inventory_status"] } : {}),
+            ...(typeof r["prices_status"] === "string" ? { pricesStatus: r["prices_status"] } : {}),
+            ...(typeof r["attributes_status"] === "string" ? { attributesStatus: r["attributes_status"] } : {}),
+          })),
+          residualObservations,
+          payloadBlobs: queryAll(tx,
+            `SELECT id, retention_expires_at, (data IS NOT NULL) AS has_data
+             FROM payload_blob ORDER BY created_at DESC, id DESC LIMIT 200`,
+          ).map((r) => ({
+            id: String(r["id"]),
+            ...(safeMs(r["retention_expires_at"]) !== undefined
+              ? { expiresAtMs: safeMs(r["retention_expires_at"]) } : {}),
+            present: Number(r["has_data"] ?? 0) !== 0,
+          })),
+          launches: queryAll(tx,
+            `SELECT run_id, device_id, anchor, source, launched_at, heartbeat_at, closed_at, refresh_status
+             FROM launch ORDER BY launched_at DESC, id DESC LIMIT 200`,
+          ).map((r) => ({
+            runId: String(r["run_id"]),
+            ...(r["device_id"] != null ? { deviceId: String(r["device_id"]) } : {}),
+            ...(typeof r["anchor"] === "string" ? { anchor: r["anchor"] } : {}),
+            ...(typeof r["source"] === "string" ? { source: r["source"] } : {}),
+            ...(safeMs(r["launched_at"]) !== undefined ? { launchedAtMs: safeMs(r["launched_at"]) } : {}),
+            ...(safeMs(r["heartbeat_at"]) !== undefined ? { heartbeatAtMs: safeMs(r["heartbeat_at"]) } : {}),
+            ...(safeMs(r["closed_at"]) !== undefined ? { closedAtMs: safeMs(r["closed_at"]) } : {}),
+            ...(typeof r["refresh_status"] === "string" ? { refreshStatus: r["refresh_status"] } : {}),
+          })),
+          normGenerations: queryAll(tx,
+            "SELECT norm_version AS stamp, COUNT(*) AS c FROM revision_norm GROUP BY norm_version ORDER BY stamp",
+          ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })),
+          priceGenerations: queryAll(tx,
+            "SELECT algo_version AS stamp, COUNT(*) AS c FROM msg_cost GROUP BY algo_version ORDER BY stamp",
+          ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })),
+          revisionsCount: safeCount(
+            queryAll(tx, "SELECT COUNT(*) AS c FROM src_message_revision")[0]?.["c"]),
+          facts: current.store.listPricedFacts(tx),
+          unpricedByProvider: [...unpricedAgg.entries()]
+            .map(([providerId, count]) => ({ providerId, count }))
+            .sort((a, b) => a.providerId.localeCompare(b.providerId)),
+          pricingAttempts: safeCount(
+            queryAll(tx, "SELECT COUNT(*) AS c FROM pricing_attempt")[0]?.["c"]),
+          devices: [...deviceMap.values()]
+            .sort((a, b) => String(a.deviceId).localeCompare(String(b.deviceId))),
+          unattributedActivity,
+          identityRaw: options.identityRaw,
+          retentionSettings,
+        };
+      });
+    },
+    modelInputs() {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx): ModelReadInputs => {
+        const { plans, invalidPlanVersionIds } = lenientPlans(tx);
+        return {
+          trustedSnapshots: current.store.listSnapshots(tx),
+          archivedSnapshots: current.store.listArchivedSnapshots(tx),
+          latestSnapshots: current.store.listLatestSnapshots(tx),
+          facts: current.store.listPricedFacts(tx),
+          plans,
+          invalidPlanVersionIds,
+          outcomes: current.store.listOutcomes(tx, 100_000),
+          residuals: current.store.listLatestResidualWindows(tx),
+          deviceId: current.store.deviceId(tx) ?? undefined,
+          privacyLayers: options.privacy !== undefined ? [options.privacy] : [],
+        };
+      });
     },
     close() {
       try { opened?.database.close(); } catch { /* already closed */ }

@@ -9,22 +9,28 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-  Section, SidecarStatusData, SourceStatusData, StatusShellData,
-  ViewEnvelope,
+import {
+  STATUS_SECTION_NAMES,
+  type DimensionCode, type Section, type SidecarStatusData, type SourceStatusData,
+  type StatusResponseData, type StatusSummaryData, type ViewEnvelope,
 } from "./contract.js";
 import {
-  aggregateEnvelope, makeError, makeUnknown, validateViewEnvelope, wholeFailure,
+  aggregateEnvelope, makeError, makeUnknown, unknownSection, validateViewEnvelope,
+  wholeFailure,
 } from "./envelope.js";
 import type { ResourceCode } from "./messages.js";
 import type { FormsReadPort } from "./read-facade.js";
 import {
-  parseQuotaSelectors, parseRawQuery, parseSpendSelectors, parseStatusSelectors,
+  isBoundedToken, parseModelCardSelectors, parseModelListSelectors,
+  parseQuotaSelectors, parseRawQuery,
+  parseSpendSelectors, parseStatusSelectors,
 } from "./selectors.js";
 import {
   buildFactDetail, buildQuota, buildRevisionDetail, buildSpendList,
   buildTariffSection, wrapDetail,
 } from "./f1.js";
+import { buildCatalogDetailSection, buildStatusSections } from "./f5.js";
+import { buildModelCard, buildModelList, modelCardExists } from "./f2.js";
 
 export interface FormsServerOptions {
   readonly readPort: FormsReadPort;
@@ -183,25 +189,132 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
     ) };
   }
   const readPort = ctx.options.readPort;
+  const source: Section<SourceStatusData> = readPort.sourceSection(nowMs);
+  const sidecar: Section<SidecarStatusData> = readPort.sidecarSection(nowMs);
+  const diagnosticSection = <T,>(dimension: DimensionCode): Section<T> =>
+    unknownSection([makeUnknown(dimension, "request_failed")], {
+      ...opts,
+      error: makeError(readPort.sidecarError ?? "io_failed"),
+    });
+  const allSections = (): StatusSummaryData => {
+    if (readPort.sidecarError !== undefined) {
+      return {
+        source, sidecar,
+        identity: diagnosticSection("identity"),
+        catalog: diagnosticSection("catalog"),
+        ingest: diagnosticSection("ingest"),
+        observations: diagnosticSection("observations"),
+        retention: diagnosticSection("retention"),
+        launches: diagnosticSection("launches"),
+        generations: diagnosticSection("generations"),
+        counts: diagnosticSection("counts"),
+      };
+    }
+    return buildStatusSections(nowMs, readPort.statusInputs(), source, sidecar);
+  };
   if (selectors.kind === "summary") {
-    const source: Section<SourceStatusData> = readPort.sourceSection(nowMs);
-    const sidecar: Section<SidecarStatusData> = readPort.sidecarSection(nowMs);
-    const data: StatusShellData = { source, sidecar };
-    return { status: 200, env: aggregateEnvelope(data, [source, sidecar], opts) };
+    const data = allSections();
+    const sections = STATUS_SECTION_NAMES.map((n) => data[n]) as Section<unknown>[];
+    return { status: 200, env: aggregateEnvelope(data, sections, opts) };
   }
   if (selectors.kind === "section") {
-    if (selectors.section === "source" || selectors.section === "sidecar") {
-      const result = selectors.section === "source"
-        ? readPort.sourceSection(nowMs)
-        : readPort.sidecarSection(nowMs);
-      const data = { section: selectors.section, result };
-      return { status: 200, env: aggregateEnvelope(data, [result], opts) };
-    }
-    // Other status sections arrive with the F5 slice; fail honestly.
-    return { status: 404, env: notFoundEnvelope(ctx, "status", nowMs) };
+    const result = allSections()[selectors.section];
+    const data = { section: selectors.section, result };
+    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
   }
-  // catalogDetail arrives with the F5 slice.
-  return { status: 404, env: notFoundEnvelope(ctx, "catalog_snapshot", nowMs) };
+  if (readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  const detail = buildCatalogDetailSection(nowMs, readPort.statusInputs(), selectors.id);
+  if (detail === undefined) {
+    return { status: 404, env: notFoundEnvelope(ctx, "catalog_snapshot", nowMs) };
+  }
+  const data: StatusResponseData = {
+    section: "catalog",
+    id: selectors.id,
+    result: detail,
+  };
+  return { status: 200, env: aggregateEnvelope(data, [detail], opts) };
+}
+
+function decodePathSegment(raw: string): string | undefined {
+  if (/%(?![0-9A-Fa-f]{2})/.test(raw)) return undefined;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function isSafePathToken(value: string): boolean {
+  return isBoundedToken(value) && !value.includes("\\");
+}
+
+function invalidSelector(
+  ctx: HandlerContext,
+  field: Parameters<typeof failureEnvelope>[1],
+  nowMs: number,
+): { status: number; env: ViewEnvelope<unknown> } {
+  return { status: 400, env: failureEnvelope(ctx, field, "invalid_selector", nowMs) };
+}
+
+function queryOrInvalid(
+  ctx: HandlerContext,
+  rawSearch: string,
+  nowMs: number,
+): { ok: true; params: ReadonlyMap<string, string> } | { ok: false; handled: { status: number; env: ViewEnvelope<unknown> } } {
+  const parsed = parseRawQuery(rawSearch);
+  if (!parsed.ok) {
+    return { ok: false, handled: { status: 400, env: wholeFailure(
+      [makeUnknown("view", "request_failed")],
+      makeError("invalid_selector", { field: parsed.field }),
+      { asOfMs: nowMs, generatedAtMs: nowMs, provenance: { sourceKinds: ["sidecar"] } },
+    ) } };
+  }
+  return { ok: true, params: parsed.params };
+}
+
+function handleModelsList(
+  ctx: HandlerContext,
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const parsed = queryOrInvalid(ctx, rawSearch, nowMs);
+  if (!parsed.ok) return parsed.handled;
+  const selectors = parseModelListSelectors(parsed.params);
+  if (selectors.kind === "invalid") return invalidSelector(ctx, selectors.field, nowMs);
+  if (ctx.options.readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  return { status: 200, env: buildModelList(nowMs, ctx.options.readPort.modelInputs(), selectors) };
+}
+
+function handleModelCard(
+  ctx: HandlerContext,
+  rawSegments: readonly string[],
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const provider = decodePathSegment(rawSegments[3] ?? "");
+  const model = decodePathSegment(rawSegments[4] ?? "");
+  if (provider === undefined || !isSafePathToken(provider)) {
+    return invalidSelector(ctx, "provider", nowMs);
+  }
+  if (model === undefined || !isSafePathToken(model)) {
+    return invalidSelector(ctx, "model", nowMs);
+  }
+  const parsed = queryOrInvalid(ctx, rawSearch, nowMs);
+  if (!parsed.ok) return parsed.handled;
+  const selectors = parseModelCardSelectors(parsed.params, nowMs);
+  if (selectors.kind === "invalid") return invalidSelector(ctx, selectors.field, nowMs);
+  if (ctx.options.readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  const inputs = ctx.options.readPort.modelInputs();
+  if (!modelCardExists(inputs, provider, model)) {
+    return { status: 404, env: notFoundEnvelope(ctx, "model", nowMs) };
+  }
+  return { status: 200, env: buildModelCard(nowMs, inputs, provider, model, selectors) };
 }
 
 function diagnosticEnvelope(ctx: HandlerContext, nowMs: number): ViewEnvelope<unknown> {
@@ -424,14 +537,18 @@ export function createFormsServer(options: FormsServerOptions): Server {
             sendHandled(handleSpend(ctx, url.search));
             return;
           }
-          if (resource === "models" || resource === "plan" || resource === "rules" || resource === "transfer") {
-            // Implemented in later slices; until then answer
+          if (resource === "models" && segments.length === 3) {
+            sendHandled(handleModelsList(ctx, url.search));
+            return;
+          }
+          if (resource === "models" && segments.length === 5) {
+            sendHandled(handleModelCard(ctx, segments, url.search));
+            return;
+          }
+          if (resource === "transfer") {
+            // F6 arrives in a later slice; until then answer
             // honestly, never a fake empty success.
-            sendJson(res, 404, notFoundEnvelope(
-              ctx,
-              resource === "models" ? "model_list" : resource === "plan" ? "plan" : resource === "rules" ? "rules" : "transfer_artifact",
-              nowMs(),
-            ));
+            sendJson(res, 404, notFoundEnvelope(ctx, "transfer_artifact", nowMs()));
             return;
           }
           sendJson(res, 404, notFoundEnvelope(ctx, "view", nowMs()));

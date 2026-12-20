@@ -119,7 +119,10 @@ describe("forms server shell and status", () => {
           sidecar: { completeness: string; data?: { layout?: string; integrityCheck?: string } };
         };
       };
-      assert.equal(env.completeness, "known");
+      // F5 summary now carries all ten sections: on a fresh empty
+      // sidecar, ingest/retention have no recorded data, so the
+      // honest outer state is partial (source/sidecar stay known).
+      assert.equal(env.completeness, "partial");
       assert.equal(env.data.source.data?.schemaGate, "passed");
       assert.equal(env.data.source.data?.sourceLabel?.includes(root), false);
       assert.equal(env.data.sidecar.data?.layout, "current");
@@ -130,17 +133,23 @@ describe("forms server shell and status", () => {
       assert.equal(oneEnv.data.section, "sidecar");
       assert.equal(oneEnv.data.result.completeness, "known");
 
-      // Unimplemented resources fail honestly (never fake empty success).
-      for (const path of ["/api/v1/models", "/api/v1/plan", "/api/v1/transfer", "/api/v1/nope"]) {
+      // Implemented resources answer honestly; the still-unimplemented
+      // transfer resource and unknown routes fail (never fake empty success).
+      for (const path of ["/api/v1/transfer", "/api/v1/nope"]) {
         const r = await fetch(`${started.origin}${path}`);
         assert.equal(r.status, 404, path);
         const e = await r.json() as { completeness: string; error?: { code?: string } };
         assert.equal(e.completeness, "unknown", path);
         assert.equal(e.error?.code, "not_found", path);
       }
-      // Unimplemented status section (F5 slice) is not_found, not fake success.
+      // Empty sidecar: models is a known empty selection.
+      const modelsRes = await fetch(`${started.origin}/api/v1/models`);
+      assert.equal(modelsRes.status, 200);
+      // F5 identity section is served (uninitialized on a fresh sidecar).
       const ident = await fetch(`${started.origin}/api/v1/status?section=identity`);
-      assert.equal(ident.status, 404);
+      assert.equal(ident.status, 200);
+      const identEnv = await ident.json() as { data: { result: { data?: { installationInitialized?: boolean } } } };
+      assert.equal(identEnv.data.result.data?.installationInitialized, false);
     } finally {
       await stop(started, readPort);
     }

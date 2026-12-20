@@ -286,6 +286,245 @@ export interface StatusShellData {
   readonly sidecar: Section<SidecarStatusData>;
 }
 
+// --- F5 status sections (design §4.6): every section is its own
+// typed envelope; all ten names are the closed v1 set. ---
+export interface DeviceSeenView {
+  readonly deviceId?: OpaqueId;
+  readonly origin: "local" | "imported" | "mixed" | "unknown";
+  readonly sourceDeviceId?: OpaqueId;
+  readonly localLabel?: string;
+  readonly revisions: Count;
+  readonly facts: Count;
+  readonly outcomes: Count;
+  readonly launches: Count;
+  readonly firstActivityMs?: number;
+  readonly lastActivityMs?: number;
+}
+export interface SubscriptionLabelView {
+  readonly provider: string;
+  readonly tier: string;
+  readonly planVersionId?: OpaqueId;
+  readonly localLabel?: string;
+  readonly localOwnerLabel?: string;
+}
+export interface IdentityStatusData {
+  readonly installationInitialized: boolean;
+  readonly installation?: { readonly deviceId: OpaqueId; readonly localLabel?: string };
+  readonly subscriptions: readonly SubscriptionLabelView[];
+  readonly devices: readonly DeviceSeenView[];
+}
+export interface CatalogSnapshotView {
+  readonly id: OpaqueId;
+  readonly sourceKind: "go" | "zen" | "modelsdev";
+  readonly fetchedAtMs: number;
+  readonly lastSeenAtMs?: number;
+  readonly counts: { readonly models: Count; readonly rates: Count; readonly multipliers: Count };
+  readonly trustState: "trusted" | "archived" | "unknown";
+  readonly freshness: Freshness;
+}
+export interface CatalogStatusData {
+  readonly snapshots: readonly CatalogSnapshotView[];
+}
+export interface CatalogSnapshotDetailData {
+  readonly snapshot: CatalogSnapshotView;
+}
+export interface IngestStatusData {
+  readonly cursorRowid?: ScaledInt;
+  readonly watermark?: string;
+  readonly lastStateUpdateMs?: number;
+  readonly lastFullResyncMs?: number;
+  readonly changeFlags?: readonly string[];
+}
+export interface CatalogObservationView {
+  readonly id: OpaqueId;
+  readonly kind: string;
+  readonly sourceKind: string;
+  readonly status: "success" | "failed" | "partial" | "unavailable";
+  readonly completeness: "complete" | "partial" | "unknown";
+  readonly httpStatus?: number;
+  readonly observedAtMs?: number;
+  readonly acceptedAtMs?: number;
+  readonly payloadState: "present" | "evicted" | "missing" | "unknown";
+  readonly payloadExpiresAtMs?: number;
+}
+export interface InterpretationView {
+  readonly id: OpaqueId;
+  readonly observationId: OpaqueId;
+  readonly interpreter: string;
+  readonly interpretedAtMs?: number;
+  readonly inventoryStatus: "complete" | "partial" | "unknown";
+  readonly pricesStatus: "complete" | "partial" | "unknown";
+  readonly attributesStatus: "complete" | "partial" | "unknown";
+}
+export interface ResidualObservationView {
+  readonly observationId: OpaqueId;
+  readonly accountScope: string;
+  readonly kind: string;
+  readonly observedAtMs: number;
+  readonly windows: readonly ResidualWindowView[];
+  readonly payloadState: "present" | "evicted" | "missing" | "unknown";
+  readonly payloadExpiresAtMs?: number;
+}
+export interface ObservationsStatusData {
+  readonly catalogObservations: readonly CatalogObservationView[];
+  readonly interpretations: readonly InterpretationView[];
+  readonly residualObservations: readonly ResidualObservationView[];
+}
+export interface RetentionStatusData {
+  readonly payloadMaxBytes?: ScaledInt;
+  readonly payloadTtlMs?: ScaledInt;
+  readonly payloadBudgetBytes?: ScaledInt;
+  readonly rawDataDays?: ScaledInt;
+  readonly observerCommittedMarkerCap?: ScaledInt;
+  readonly payloadExpiries?: readonly { readonly id: OpaqueId; readonly expiresAtMs?: number }[];
+}
+export interface LaunchView {
+  readonly runId: OpaqueId;
+  readonly deviceId?: OpaqueId;
+  readonly anchor?: string;
+  readonly source?: string;
+  readonly launchedAtMs?: number;
+  readonly heartbeatAtMs?: number;
+  readonly closedAtMs?: number;
+  readonly refreshStatus?: string;
+  readonly covered: boolean | null;
+}
+export interface LaunchesStatusData { readonly launches: readonly LaunchView[] }
+export interface GenerationCountView {
+  readonly stamp: string;
+  readonly rows: Count;
+}
+export interface GenerationsStatusData {
+  readonly normGenerations: readonly GenerationCountView[];
+  readonly priceGenerations: readonly GenerationCountView[];
+}
+export interface ProviderCountView {
+  readonly provider: string;
+  readonly fullFacts: Count;
+  readonly partialFacts: Count;
+  readonly unpricedRevisions: Count;
+}
+export interface CountsStatusData {
+  readonly revisions: Count;
+  readonly pricedByProvider: readonly ProviderCountView[];
+  readonly pricingAttempts: Count;
+  readonly populations: readonly {
+    readonly code: "revisions" | "full_facts" | "partial_facts" | "unpriced_revisions" | "pricing_attempts";
+    readonly count: Count;
+  }[];
+}
+export interface StatusSectionMap {
+  source: SourceStatusData;
+  sidecar: SidecarStatusData;
+  identity: IdentityStatusData;
+  catalog: CatalogStatusData;
+  ingest: IngestStatusData;
+  observations: ObservationsStatusData;
+  retention: RetentionStatusData;
+  launches: LaunchesStatusData;
+  generations: GenerationsStatusData;
+  counts: CountsStatusData;
+}
+export type StatusSummaryData = {
+  readonly [K in StatusSectionName]: Section<StatusSectionMap[K]>;
+};
+export type StatusSectionResult = {
+  [K in StatusSectionName]: { readonly section: K; readonly result: Section<StatusSectionMap[K]> };
+}[StatusSectionName];
+export type StatusDetailResult = {
+  readonly section: "catalog";
+  readonly id: OpaqueId;
+  readonly result: Section<CatalogSnapshotDetailData>;
+};
+export type StatusResponseData = StatusSummaryData | StatusSectionResult | StatusDetailResult;
+
+// --- F2 model list and card (design §4.6). ---
+export interface ModelListItemView {
+  readonly provider: string;
+  readonly model: string;
+  readonly era: "free" | "paid" | "unknown";
+  readonly hostAllowed: "allowed" | "denied" | "unreported";
+  readonly hostRestriction?: "not_in_host_catalog";
+}
+export interface ModelListData {
+  readonly items: Section<readonly ModelListItemView[]>;
+  readonly nextPage?: string;
+}
+export interface ModelAliasView {
+  readonly alias: string;
+  readonly canonicalModelId?: string;
+  readonly ambiguous: boolean;
+}
+export interface ModelIdentityView {
+  readonly provider: string;
+  readonly model: string;
+  readonly aliases?: readonly ModelAliasView[];
+}
+export interface PeakMultiplierView {
+  readonly ruleKind: "time" | "date";
+  readonly factorScaled: ScaledInt;
+  readonly utcDays?: readonly string[];
+  readonly utcWindows?: readonly { readonly start: string; readonly end: string }[];
+  readonly dateFromMs?: number;
+}
+export interface ModelRateView {
+  readonly kind: TokenKind;
+  readonly rate: ListRate;
+  readonly tierMinContextTokens: ScaledInt;
+}
+export interface ModelTermsView {
+  readonly asOfMs: number;
+  readonly era: "free" | "paid" | "unknown";
+  readonly rates: readonly ModelRateView[];
+  readonly multipliers: readonly PeakMultiplierView[];
+  readonly provenance: Provenance;
+}
+export interface ModelPrivacyView {
+  readonly group: "ZDR+" | "ZDR<n>" | "ZDR-" | "TRN" | "UNK";
+  readonly missingAttributes: readonly string[];
+  readonly limitedRegions?: boolean;
+  readonly appliedLevel: "advise" | "shadow" | "deny";
+  readonly policySource: "builtin" | "owner" | "unknown";
+  readonly demotionReasons: readonly string[];
+  readonly provenance: Provenance;
+}
+export interface ModelRecommendationView {
+  readonly status: "advise" | "shadow" | "denied";
+  readonly successRate?: Percent;
+  readonly total: Count;
+  readonly outcomesSeen: Count;
+  readonly manual: Count;
+  readonly automatic: Count;
+  readonly untaggedFailures: Count;
+  readonly noPositiveEvidence?: boolean;
+}
+export interface DeviceOutcomeCountView {
+  readonly deviceId?: OpaqueId;
+  readonly origin: "local" | "imported" | "mixed" | "unknown";
+  readonly sourceDeviceId?: OpaqueId;
+  readonly successes: Count;
+  readonly failures: Count;
+  readonly total: Count;
+}
+export interface PlanCoverageView {
+  readonly provider: string;
+  readonly episodeId?: OpaqueId;
+  readonly denominator?: QuotaDenominator;
+}
+export interface ModelCardData {
+  readonly identity: Section<ModelIdentityView>;
+  readonly terms: Section<ModelTermsView>;
+  readonly privacy: Section<ModelPrivacyView>;
+  readonly hostAllowed: Section<{
+    readonly status: "allowed" | "denied" | "unreported";
+    readonly reason?: "not_in_host_catalog";
+  }>;
+  readonly recommendation: Section<ModelRecommendationView>;
+  readonly perDeviceOutcomes: Section<readonly DeviceOutcomeCountView[]>;
+  readonly spend: Section<SpendListData>;
+  readonly planCoverage: Section<PlanCoverageView>;
+}
+
 // --- F1 quota/spend (design §4.6). ---
 export type PricingBasis = "at_time" | "retroactive_estimate" | "fallback_assumption" | "no_usage";
 export type FundedClock = "accepted" | "recorded";
