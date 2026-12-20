@@ -334,6 +334,120 @@ export function parseModelCardSelectors(
   };
 }
 
+export type PlanSelectors =
+  | {
+      readonly kind: "ok";
+      readonly asOfMs: number;
+      readonly provider?: string;
+      readonly tier?: string;
+    }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+export function parsePlanSelectors(
+  params: ReadonlyMap<string, string>,
+  nowMs: number,
+): PlanSelectors {
+  const unknown = firstUnknownKey(params, ["asOf", "provider", "tier"]);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const asOf = parseAsOf(params, nowMs);
+  if (!asOf.ok) return { kind: "invalid", field: asOf.field };
+  for (const name of ["provider", "tier"] as const) {
+    const v = params.get(name);
+    if (v !== undefined && !isBoundedToken(v)) return { kind: "invalid", field: name };
+  }
+  return {
+    kind: "ok",
+    asOfMs: asOf.asOfMs,
+    ...(params.get("provider") !== undefined ? { provider: params.get("provider") } : {}),
+    ...(params.get("tier") !== undefined ? { tier: params.get("tier") } : {}),
+  };
+}
+
+export type RulesListSelectors =
+  | {
+      readonly kind: "ok";
+      readonly asOfMs: number;
+      readonly stored?: "active" | "imported_unverified";
+      readonly inEffect?: boolean;
+      readonly superseded?: boolean;
+      readonly conflict?: boolean;
+      readonly category?: string;
+      readonly provider?: string;
+      readonly model?: string;
+      readonly pageOffset: number;
+    }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+function parseTriState(
+  params: ReadonlyMap<string, string>,
+  name: string,
+): { readonly ok: true; readonly value?: boolean } | { readonly ok: false } {
+  const raw = params.get(name);
+  if (raw === undefined) return { ok: true };
+  if (raw === "true") return { ok: true, value: true };
+  if (raw === "false") return { ok: true, value: false };
+  return { ok: false };
+}
+
+export function parseRulesListSelectors(
+  params: ReadonlyMap<string, string>,
+  nowMs: number,
+): RulesListSelectors {
+  const unknown = firstUnknownKey(params,
+    ["stored", "inEffect", "superseded", "conflict", "category", "provider", "model", "page", "asOf"]);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const asOf = parseAsOf(params, nowMs);
+  if (!asOf.ok) return { kind: "invalid", field: asOf.field };
+  const stored = params.get("stored");
+  if (stored !== undefined && stored !== "active" && stored !== "imported_unverified") {
+    return { kind: "invalid", field: "stored" };
+  }
+  const tri: Record<string, boolean | undefined> = {};
+  for (const name of ["inEffect", "superseded", "conflict"] as const) {
+    const parsed = parseTriState(params, name);
+    if (!parsed.ok) return { kind: "invalid", field: name };
+    tri[name] = parsed.value;
+  }
+  for (const name of ["category", "provider", "model"] as const) {
+    const v = params.get(name);
+    if (v !== undefined && !isBoundedToken(v)) return { kind: "invalid", field: name };
+  }
+  let pageOffset = 0;
+  const page = params.get("page");
+  if (page !== undefined) {
+    const decoded = decodePageCursor(page);
+    if (decoded === undefined) return { kind: "invalid", field: "page" };
+    pageOffset = decoded;
+  }
+  return {
+    kind: "ok",
+    asOfMs: asOf.asOfMs,
+    ...(stored !== undefined ? { stored: stored as "active" | "imported_unverified" } : {}),
+    ...(tri["inEffect"] !== undefined ? { inEffect: tri["inEffect"] } : {}),
+    ...(tri["superseded"] !== undefined ? { superseded: tri["superseded"] } : {}),
+    ...(tri["conflict"] !== undefined ? { conflict: tri["conflict"] } : {}),
+    ...(params.get("category") !== undefined ? { category: params.get("category") } : {}),
+    ...(params.get("provider") !== undefined ? { provider: params.get("provider") } : {}),
+    ...(params.get("model") !== undefined ? { model: params.get("model") } : {}),
+    pageOffset,
+  };
+}
+
+export type RuleDetailSelectors =
+  | { readonly kind: "ok"; readonly asOfMs: number }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+export function parseRuleDetailSelectors(
+  params: ReadonlyMap<string, string>,
+  nowMs: number,
+): RuleDetailSelectors {
+  const unknown = firstUnknownKey(params, ["asOf"]);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const asOf = parseAsOf(params, nowMs);
+  if (!asOf.ok) return { kind: "invalid", field: asOf.field };
+  return { kind: "ok", asOfMs: asOf.asOfMs };
+}
+
 export type QuotaSelectors =
   | { readonly kind: "ok" }
   | { readonly kind: "invalid"; readonly field: SelectorField };

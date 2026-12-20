@@ -525,6 +525,128 @@ export interface ModelCardData {
   readonly planCoverage: Section<PlanCoverageView>;
 }
 
+// --- F4 plan, windows and limits (design §4.6). ---
+export type WindowSpecView =
+  | { readonly key: string; readonly kind: "fixed"; readonly lengthMs: number; readonly anchorMs: number; readonly capPercent: Percent }
+  | { readonly key: string; readonly kind: "calendarMonthly"; readonly anchorMs: number; readonly capPercent: Percent };
+export interface WindowPaceView {
+  readonly interval: { readonly startMs: number; readonly endMs: number };
+  readonly usedSharePercent: Percent;
+  readonly capUsedPercent: Percent;
+  readonly resetsAtMs?: number;
+  readonly exhaustionEstimateMs?: number;
+}
+export type PlanWindowView =
+  | { readonly basis: "plan"; readonly planVersionId: OpaqueId; readonly spec: WindowSpecView; readonly pace: Section<WindowPaceView> }
+  | {
+      readonly basis: "derived_from_provider_resetsAt";
+      readonly observationId: OpaqueId;
+      readonly observedAtMs: number;
+      readonly spec: WindowSpecView;
+      readonly assumedFields: readonly ("anchorMs" | "lengthMs" | "capPercent")[];
+      readonly pace: Section<WindowPaceView>;
+    }
+  | { readonly basis: "all_history_no_plan"; readonly fromMs: number; readonly toMs: number; readonly computedShare?: Percent };
+export interface PlanEpisodeView {
+  readonly id: OpaqueId;
+  readonly planVersionId: OpaqueId;
+  readonly provider: string;
+  readonly tier: string;
+  readonly kind: "subscription" | "free_period";
+  readonly price?: SubscriptionMonthlyPrice;
+  readonly fromMs: number;
+  readonly toMs?: number;
+}
+export interface PlanGapView { readonly fromMs: number; readonly toMs: number }
+export interface DenominatorRowView {
+  readonly provider: string;
+  readonly tier: string;
+  readonly model: string;
+  readonly denominator?: QuotaDenominator;
+  readonly source: "episode_override" | "catalog_snapshot" | "missing";
+  readonly planVersionId?: OpaqueId;
+  readonly snapshotId?: OpaqueId;
+  readonly assumedTier?: boolean;
+}
+export interface EraRowView {
+  readonly eraId: string;
+  readonly kind: "subscription" | "free_period" | "unknown";
+  readonly ownShare?: Percent;
+  readonly counterfactualShare?: Percent;
+  readonly listUsdEquivalent?: ExactCost;
+  readonly eraPrice?: SubscriptionMonthlyPrice;
+  readonly devicesIncluded: readonly OpaqueId[];
+}
+export interface PlanData {
+  readonly episodes: Section<readonly PlanEpisodeView[]>;
+  readonly gaps: Section<readonly PlanGapView[]>;
+  readonly windows: Section<readonly PlanWindowView[]>;
+  readonly denominators: Section<readonly DenominatorRowView[]>;
+  readonly eras: Section<readonly EraRowView[]>;
+}
+
+// --- F3 rules and approval (design §4.6). ---
+export type RuleStoredStatus = "active" | "imported_unverified" | "unknown";
+export interface RuleDerivedStates {
+  readonly asOfMs: number;
+  readonly superseded: boolean | null;
+  readonly inEffect: boolean | null;
+  readonly conflict: boolean | null;
+}
+export interface RuleListItemView {
+  readonly id: OpaqueId;
+  readonly category: string;
+  readonly storedStatus: RuleStoredStatus;
+  readonly derived: RuleDerivedStates;
+  readonly effectiveFromMs?: number;
+  readonly effectiveToMs?: number;
+}
+export interface RuleListData {
+  readonly items: Section<readonly RuleListItemView[]>;
+  readonly nextPage?: string;
+}
+export interface RuleScopeView {
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly sourceKind?: string;
+}
+export type RulePredicateView =
+  | { readonly op: "all" | "any"; readonly args: readonly RulePredicateView[] }
+  | { readonly op: "not"; readonly arg: RulePredicateView }
+  | { readonly op: "eq"; readonly field: string; readonly value: string | number | boolean };
+export interface RuleRateOverrideView {
+  readonly kind: TokenKind;
+  readonly unit: TokenUnit;
+  readonly usdMicrosPerMillionTokens: string;
+  readonly tierMinContextTokens: ScaledInt;
+}
+export interface RuleValueView {
+  readonly factorScaled?: ScaledInt;
+  readonly when?: RulePredicateView;
+  readonly rateOverrides?: readonly RuleRateOverrideView[];
+}
+export type RuleEvidenceRef =
+  | { readonly kind: "observation" | "boundary_evidence" | "interpretation"; readonly id: OpaqueId }
+  | { readonly kind: "unknown" };
+export interface RuleDetailData {
+  readonly id: OpaqueId;
+  readonly category: string;
+  readonly format: "modeltally.tariff-rule.v1" | "unsupported" | "invalid";
+  readonly storedStatus: RuleStoredStatus;
+  readonly derived: RuleDerivedStates;
+  readonly scope?: RuleScopeView;
+  readonly effectiveFromMs?: number;
+  readonly effectiveToMs?: number;
+  readonly recordedAtMs?: number;
+  readonly acceptedAtMs?: number;
+  readonly supersedes?: OpaqueId;
+  readonly corrects?: OpaqueId;
+  readonly value: Section<RuleValueView>;
+  readonly evidence: Section<readonly RuleEvidenceRef[]>;
+  readonly approvalCommand?: string;
+  readonly approvalDryRunCommand?: string;
+}
+
 // --- F1 quota/spend (design §4.6). ---
 export type PricingBasis = "at_time" | "retroactive_estimate" | "fallback_assumption" | "no_usage";
 export type FundedClock = "accepted" | "recorded";

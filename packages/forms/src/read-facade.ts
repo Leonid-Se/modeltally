@@ -23,6 +23,7 @@ import {
 import type { PricedFact, StoredOutcome } from "../../../src/core/ports.js";
 import type { CatalogSnapshot } from "../../../src/core/catalog.js";
 import type { Plan, PlanVersion } from "../../../src/domain/plans.js";
+import type { RuleAssertionInput } from "../../../src/core/observations.js";
 import type { PrivacyPolicyConfig } from "../../../src/core/privacy.js";
 import type { TariffReportReadInputs } from "../../../src/core/tariff-report-read.js";
 import type { StorageTransaction } from "../../../src/storage/port.js";
@@ -181,6 +182,15 @@ export interface ModelReadInputs {
   readonly privacyLayers: readonly PrivacyPolicyConfig[];
 }
 
+export interface PlanReadInputs {
+  readonly facts: readonly PricedFact[];
+  readonly snapshots: readonly CatalogSnapshot[];
+  readonly plans: readonly Plan[];
+  readonly invalidPlanVersionIds: readonly string[];
+  readonly residuals: readonly LatestResidualWindowRow[];
+  readonly deviceId: string | undefined;
+}
+
 export interface FormsReadPort {
   /** Safe diagnostic cause when the sidecar could not be opened. */
   readonly sidecarError: SidecarDiagnosticCode | undefined;
@@ -197,7 +207,9 @@ export interface FormsReadPort {
   /** F2 model inputs in one transaction; requires an opened sidecar. */
   modelInputs(): ModelReadInputs;
   /** F4 plan inputs (lenient plan hydration); requires an opened sidecar. */
+  planInputs(): PlanReadInputs;
   /** F3 rule rows; requires an opened sidecar. */
+  ruleInputs(): { readonly rules: readonly RuleAssertionInput[] };
   close(): void;
 }
 
@@ -631,6 +643,28 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           privacyLayers: options.privacy !== undefined ? [options.privacy] : [],
         };
       });
+    },
+    planInputs() {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx): PlanReadInputs => {
+        const { plans, invalidPlanVersionIds } = lenientPlans(tx);
+        return {
+          facts: current.store.listPricedFacts(tx),
+          snapshots: current.store.listSnapshots(tx),
+          plans,
+          invalidPlanVersionIds,
+          residuals: current.store.listLatestResidualWindows(tx),
+          deviceId: current.store.deviceId(tx) ?? undefined,
+        };
+      });
+    },
+    ruleInputs() {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx) => ({
+        rules: current.store.listRuleAssertions(tx),
+      }));
     },
     close() {
       try { opened?.database.close(); } catch { /* already closed */ }

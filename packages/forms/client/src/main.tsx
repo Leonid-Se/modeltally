@@ -5,8 +5,8 @@ import {
   type ParsedRoute, type RouteName,
 } from "../../src/routes.js";
 import type {
-  ExactCost, ModelCardData, ModelListData, Percent, PercentDelta,
-  Provenance, QuotaData,
+  ExactCost, ModelCardData, ModelListData, Percent, PercentDelta, PlanData,
+  Provenance, QuotaData, RuleDetailData, RuleListData, RulePredicateView,
   Section, SpendDetailData, SpendListData, SpendResponseData, TariffReportView,
   ViewEnvelope,
 } from "../../src/contract.js";
@@ -542,6 +542,10 @@ function formatFactor(scaled: string): string {
   return `×${whole.toString()}${frac === "" ? "" : `.${frac}`}`;
 }
 
+function TriStateText(props: { readonly value: boolean | null | undefined }) {
+  return <span>{props.value === true ? "yes" : props.value === false ? "no" : "unknown"}</span>;
+}
+
 function ModelsView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<ModelListData> }) {
   const data = () => props.env.data;
   const [provider, setProvider] = createSignal(props.route.query["provider"] ?? "");
@@ -816,6 +820,398 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
           <p><a href={buildHash(["plan"])}>Open plan view</a></p>
         </Show>
       </section>
+    </>
+  );
+}
+
+function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<PlanData> }) {
+  const data = () => props.env.data;
+  const [asOf, setAsOf] = createSignal(isoToLocalInput(props.route.query["asOf"]));
+  const [provider, setProvider] = createSignal(props.route.query["provider"] ?? "");
+  const [tier, setTier] = createSignal(props.route.query["tier"] ?? "");
+  return (
+    <>
+      <EnvelopeMessages env={props.env} />
+      <form
+        class="filters"
+        onSubmit={(ev: SubmitEvent) => {
+          ev.preventDefault();
+          const params: Record<string, string> = {};
+          if (asOf() !== "") params["asOf"] = localInputToIso(asOf());
+          if (provider().trim() !== "") params["provider"] = provider().trim();
+          if (tier().trim() !== "") params["tier"] = tier().trim();
+          window.location.hash = buildHash(["plan"], params);
+        }}
+      >
+        <label for="plan-asof">As of (local)
+          <input id="plan-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="plan-provider">Provider
+          <input id="plan-provider" type="text" value={provider()} onInput={(ev) => setProvider((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="plan-tier">Tier
+          <input id="plan-tier" type="text" value={tier()} onInput={(ev) => setTier((ev.target as HTMLInputElement).value)} />
+        </label>
+        <button type="submit">Apply</button>
+      </form>
+      <section aria-label="Episodes">
+        <h2>Plan episodes</h2>
+        <EnvelopeMessages env={data()?.episodes ?? props.env} />
+        <Show when={(data()?.episodes.data ?? []).length > 0} fallback={<p>No recorded plan episode.</p>}>
+          <ol>
+            {(data()?.episodes.data ?? []).map((e) => (
+              <li>
+                {`${e.provider} / ${e.tier} (${e.kind}) from `}
+                <TimeText ms={e.fromMs} />
+                {e.toMs !== undefined ? <>{" to "}<TimeText ms={e.toMs} /></> : " (open-ended)"}
+                {e.price !== undefined ? ` — ${e.price.value} subscription_USD_micros_per_month` : ""}
+                {" — plan version "}<code>{e.planVersionId}</code>
+              </li>
+            ))}
+          </ol>
+        </Show>
+        <Show when={(data()?.gaps.data ?? []).length > 0}>
+          <h3>Unattributed gaps</h3>
+          <ol>
+            {(data()?.gaps.data ?? []).map((g) => (
+              <li>
+                {"gap from "}<TimeText ms={g.fromMs} />{" to "}<TimeText ms={g.toMs} />
+                {" (not assigned to any episode)"}
+              </li>
+            ))}
+          </ol>
+        </Show>
+      </section>
+      <section aria-label="Windows">
+        <h2>Windows and caps</h2>
+        <EnvelopeMessages env={data()?.windows ?? props.env} />
+        <Show when={data()?.windows.data !== undefined} fallback={<p>No usable window block.</p>}>
+          <table>
+            <caption>Subscription windows</caption>
+            <thead><tr>
+              <th scope="col">Basis</th><th scope="col">Window</th>
+              <th scope="col">Share of monthly allowance used</th>
+              <th scope="col">Percent of window cap used</th>
+              <th scope="col">Reset</th><th scope="col">Exhaustion estimate</th>
+            </tr></thead>
+            <tbody>
+              {(data()?.windows.data ?? []).map((w) => (
+                <tr>
+                  <Show when={w.basis === "all_history_no_plan"} fallback={
+                    <td>
+                      {w.basis}
+                      {w.basis === "derived_from_provider_resetsAt"
+                        ? <>{" — observation "}<code>{w.observationId}</code>
+                            {" observed "}<TimeText ms={w.observedAtMs} />
+                            {`, assumed: ${w.assumedFields.join(", ")}`}</>
+                        : <>{" — plan version "}<code>{(w as { planVersionId: string }).planVersionId}</code></>}
+                    </td>
+                  }>
+                    <td>all_history_no_plan — no spec, reset, countdown or pace</td>
+                  </Show>
+                  <td>
+                    {w.basis === "all_history_no_plan"
+                      ? <>{"all history "}<TimeText ms={w.fromMs} />{" to "}<TimeText ms={w.toMs} /></>
+                      : `${w.spec.key} (${w.spec.kind}, cap ${w.spec.capPercent.value} scaled %)`}
+                  </td>
+                  <td>
+                    {w.basis === "all_history_no_plan"
+                      ? <PercentText value={w.computedShare} />
+                      : <PercentText value={w.pace.data?.usedSharePercent} />}
+                  </td>
+                  <td>
+                    {w.basis === "all_history_no_plan"
+                      ? "no pace"
+                      : <PercentText value={w.pace.data?.capUsedPercent} />}
+                  </td>
+                  <td>
+                    {w.basis === "all_history_no_plan"
+                      ? "no reset"
+                      : <TimeOrUnknown ms={w.pace.data?.resetsAtMs} />}
+                  </td>
+                  <td>
+                    {w.basis === "all_history_no_plan"
+                      ? "none"
+                      : w.pace.data?.exhaustionEstimateMs !== undefined
+                        ? <><TimeText ms={w.pace.data.exhaustionEstimateMs} /> (estimated)</>
+                        : "unknown"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      </section>
+      <section aria-label="Denominators">
+        <h2>Quota denominators</h2>
+        <EnvelopeMessages env={data()?.denominators ?? props.env} />
+        <Show when={(data()?.denominators.data ?? []).length > 0} fallback={<p>No denominator rows.</p>}>
+          <table>
+            <caption>Denominators by model</caption>
+            <thead><tr>
+              <th scope="col">Provider</th><th scope="col">Tier</th><th scope="col">Model</th>
+              <th scope="col">Denominator</th><th scope="col">Source</th>
+            </tr></thead>
+            <tbody>
+              {(data()?.denominators.data ?? []).map((r) => (
+                <tr>
+                  <td>{r.provider}</td><td>{r.tier}{r.assumedTier === true ? " (assumed tier)" : ""}</td>
+                  <td><code>{r.model}</code></td>
+                  <td>{r.denominator !== undefined ? <code>{r.denominator.value} go_denominator_USD_micros</code> : "unknown"}</td>
+                  <td>{r.source}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      </section>
+      <section aria-label="Eras">
+        <h2>Era comparison</h2>
+        <EnvelopeMessages env={data()?.eras ?? props.env} />
+        <Show when={(data()?.eras.data ?? []).length > 0} fallback={<p>No era comparison available.</p>}>
+          <table>
+            <caption>Eras (counterfactual shares are labelled assumptions, never quota)</caption>
+            <thead><tr>
+              <th scope="col">Era</th><th scope="col">Kind</th><th scope="col">Own share</th>
+              <th scope="col">Counterfactual share</th><th scope="col">List USD equivalent</th>
+              <th scope="col">Era price</th><th scope="col">Devices included</th>
+            </tr></thead>
+            <tbody>
+              {(data()?.eras.data ?? []).map((e) => (
+                <tr>
+                  <td><code>{e.eraId}</code></td><td>{e.kind}</td>
+                  <td><PercentText value={e.ownShare} /></td>
+                  <td>{e.counterfactualShare !== undefined ? <><PercentText value={e.counterfactualShare} />{" (counterfactual)"}</> : "unknown"}</td>
+                  <td><ExactAmount amount={e.listUsdEquivalent} /></td>
+                  <td>{e.eraPrice !== undefined ? <code>{e.eraPrice.value}</code> : "unknown"}</td>
+                  <td>{e.devicesIncluded.join(", ") || "unknown"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+      </section>
+    </>
+  );
+}
+
+function RulesView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<RuleListData> }) {
+  const data = () => props.env.data;
+  const q = props.route.query;
+  const [stored, setStored] = createSignal(q["stored"] ?? "");
+  const [inEffect, setInEffect] = createSignal(q["inEffect"] ?? "");
+  const [superseded, setSuperseded] = createSignal(q["superseded"] ?? "");
+  const [conflict, setConflict] = createSignal(q["conflict"] ?? "");
+  const [category, setCategory] = createSignal(q["category"] ?? "");
+  const [provider, setProvider] = createSignal(q["provider"] ?? "");
+  const [model, setModel] = createSignal(q["model"] ?? "");
+  const [asOf, setAsOf] = createSignal(isoToLocalInput(q["asOf"]));
+  const triSelect = (id: string, label: string, value: () => string, set: (v: string) => void) => (
+    <label for={id}>{label}
+      <select id={id} value={value()} onChange={(ev) => set((ev.target as HTMLSelectElement).value)}>
+        <option value="">Any</option><option value="true">yes</option><option value="false">no</option>
+      </select>
+    </label>
+  );
+  return (
+    <>
+      <EnvelopeMessages env={props.env} />
+      <form
+        class="filters"
+        onSubmit={(ev: SubmitEvent) => {
+          ev.preventDefault();
+          const params: Record<string, string> = {};
+          if (stored() !== "") params["stored"] = stored();
+          if (inEffect() !== "") params["inEffect"] = inEffect();
+          if (superseded() !== "") params["superseded"] = superseded();
+          if (conflict() !== "") params["conflict"] = conflict();
+          if (category().trim() !== "") params["category"] = category().trim();
+          if (provider().trim() !== "") params["provider"] = provider().trim();
+          if (model().trim() !== "") params["model"] = model().trim();
+          if (asOf() !== "") params["asOf"] = localInputToIso(asOf());
+          window.location.hash = buildHash(["rules"], params);
+        }}
+      >
+        <label for="rules-stored">Stored status
+          <select id="rules-stored" value={stored()} onChange={(ev) => setStored((ev.target as HTMLSelectElement).value)}>
+            <option value="">Any</option>
+            <option value="active">active</option>
+            <option value="imported_unverified">imported_unverified</option>
+          </select>
+        </label>
+        {triSelect("rules-in-effect", "In effect", inEffect, setInEffect)}
+        {triSelect("rules-superseded", "Superseded", superseded, setSuperseded)}
+        {triSelect("rules-conflict", "Conflict", conflict, setConflict)}
+        <label for="rules-category">Category
+          <input id="rules-category" type="text" value={category()} onInput={(ev) => setCategory((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="rules-provider">Provider
+          <input id="rules-provider" type="text" value={provider()} onInput={(ev) => setProvider((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="rules-model">Model
+          <input id="rules-model" type="text" value={model()} onInput={(ev) => setModel((ev.target as HTMLInputElement).value)} />
+        </label>
+        <label for="rules-asof">As of (derived states, local)
+          <input id="rules-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+        </label>
+        <button type="submit">Apply filters</button>
+      </form>
+      <Show when={data()?.items.data !== undefined} fallback={<EnvelopeMessages env={data()?.items ?? props.env} />}>
+        <Show when={(data()?.items.data ?? []).length > 0} fallback={<p>No rules.</p>}>
+          <table>
+            <caption>Tariff rules</caption>
+            <thead><tr>
+              <th scope="col">Rule</th><th scope="col">Category</th><th scope="col">Stored status</th>
+              <th scope="col">In effect</th><th scope="col">Superseded</th><th scope="col">Conflict</th>
+              <th scope="col">Effective</th>
+            </tr></thead>
+            <tbody>
+              {(data()?.items.data ?? []).map((r) => (
+                <tr>
+                  <td><a href={buildHash(["rules", r.id])}><code>{r.id}</code></a></td>
+                  <td>{r.category}</td>
+                  <td>{r.storedStatus === "imported_unverified" ? "imported_unverified (unverified)" : r.storedStatus}</td>
+                  <td><TriStateText value={r.derived.inEffect} /></td>
+                  <td><TriStateText value={r.derived.superseded} /></td>
+                  <td><TriStateText value={r.derived.conflict} /></td>
+                  <td>
+                    <TimeOrUnknown ms={r.effectiveFromMs} />{" to "}<TimeOrUnknown ms={r.effectiveToMs} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+        <Show when={data()?.nextPage !== undefined}>
+          <p><a href={buildHash(["rules"], { ...q, page: data()?.nextPage as string })}>Next page</a></p>
+        </Show>
+      </Show>
+    </>
+  );
+}
+
+function predicateText(p: RulePredicateView): string {
+  if (p.op === "eq") return `${p.field} = ${String(p.value)}`;
+  if (p.op === "not") return `not(${predicateText(p.arg)})`;
+  return `${p.op}(${p.args.map(predicateText).join(", ")})`;
+}
+
+function RuleDetailView(props: { readonly env: ViewEnvelope<RuleDetailData> }) {
+  const data = () => props.env.data;
+  return (
+    <>
+      <Breadcrumbs trail={[
+        { label: "Rules", href: buildHash(["rules"]) },
+        { label: "Rule detail" },
+      ]} />
+      <EnvelopeMessages env={props.env} />
+      <Show when={data() !== undefined}>
+        <dl>
+          <dt>Rule</dt><dd><code>{data()?.id}</code></dd>
+          <dt>Category</dt><dd>{data()?.category}</dd>
+          <dt>Format</dt><dd>{data()?.format}</dd>
+          <dt>Stored status</dt>
+          <dd>{data()?.storedStatus === "imported_unverified" ? "imported_unverified (unverified)" : data()?.storedStatus}</dd>
+          <dt>Derived at as-of</dt>
+          <dd>
+            {"in effect "}<TriStateText value={data()?.derived.inEffect} />
+            {", superseded "}<TriStateText value={data()?.derived.superseded} />
+            {", conflict "}<TriStateText value={data()?.derived.conflict} />
+          </dd>
+          <dt>Effective from</dt><dd><TimeOrUnknown ms={data()?.effectiveFromMs} /></dd>
+          <dt>Effective to</dt><dd><TimeOrUnknown ms={data()?.effectiveToMs} /></dd>
+          <dt>Recorded</dt><dd><TimeOrUnknown ms={data()?.recordedAtMs} /></dd>
+          <dt>Accepted</dt><dd><TimeOrUnknown ms={data()?.acceptedAtMs} /></dd>
+          <Show when={data()?.supersedes !== undefined}>
+            <dt>Supersedes</dt>
+            <dd><a href={buildHash(["rules", data()?.supersedes ?? ""])}><code>{data()?.supersedes}</code></a></dd>
+          </Show>
+          <Show when={data()?.corrects !== undefined}>
+            <dt>Corrects</dt>
+            <dd><a href={buildHash(["rules", data()?.corrects ?? ""])}><code>{data()?.corrects}</code></a></dd>
+          </Show>
+        </dl>
+        <section aria-label="Scope">
+          <h2>Scope</h2>
+          <Show when={data()?.scope !== undefined} fallback={<p>Scope unknown for this rule format.</p>}>
+            <dl>
+              <dt>Provider</dt><dd>{data()?.scope?.providerId ?? "any"}</dd>
+              <dt>Model</dt>
+              <dd>
+                {data()?.scope?.modelId ?? "any"}
+                <Show when={data()?.scope?.providerId !== undefined && data()?.scope?.modelId !== undefined}>
+                  {" "}
+                  <a href={buildHash(["models", data()?.scope?.providerId ?? "", data()?.scope?.modelId ?? ""])}>Open model card</a>
+                </Show>
+              </dd>
+              <dt>Source kind</dt><dd>{data()?.scope?.sourceKind ?? "any"}</dd>
+            </dl>
+          </Show>
+        </section>
+        <section aria-label="Value">
+          <h2>Value</h2>
+          <EnvelopeMessages env={data()?.value ?? props.env} />
+          <Show when={data()?.value.data !== undefined} fallback={<p>Value unknown.</p>}>
+            <dl>
+              <Show when={data()?.value.data?.factorScaled !== undefined}>
+                <dt>Factor</dt>
+                <dd>{formatFactor(data()?.value.data?.factorScaled ?? "")}{data()?.value.data?.factorScaled === "0" ? " — explicit free rule" : ""}</dd>
+              </Show>
+              <Show when={data()?.value.data?.when !== undefined}>
+                <dt>When</dt><dd><code>{predicateText(data()?.value.data?.when as RulePredicateView)}</code></dd>
+              </Show>
+            </dl>
+            <Show when={(data()?.value.data?.rateOverrides ?? []).length > 0}>
+              <table>
+                <caption>Rate overrides</caption>
+                <thead><tr>
+                  <th scope="col">Kind</th><th scope="col">Unit</th>
+                  <th scope="col">USD micros per million</th><th scope="col">From context (tokens)</th>
+                </tr></thead>
+                <tbody>
+                  {(data()?.value.data?.rateOverrides ?? []).map((o) => (
+                    <tr>
+                      <td>{o.kind}</td><td>{o.unit}</td>
+                      <td><code>{o.usdMicrosPerMillionTokens}</code></td>
+                      <td>{o.tierMinContextTokens}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Show>
+          </Show>
+        </section>
+        <section aria-label="Evidence">
+          <h2>Evidence</h2>
+          <EnvelopeMessages env={data()?.evidence ?? props.env} />
+          <Show when={(data()?.evidence.data ?? []).length > 0} fallback={<p>No evidence references.</p>}>
+            <ul>
+              {(data()?.evidence.data ?? []).map((e) => (
+                <li>
+                  {e.kind === "unknown" ? "unknown reference" : <><code>{e.kind}</code>{": "}<code>{(e as { id: string }).id}</code></>}
+                </li>
+              ))}
+            </ul>
+          </Show>
+        </section>
+        <section aria-label="Approval">
+          <h2>Approval (CLI only)</h2>
+          <Show when={data()?.approvalCommand !== undefined} fallback={
+            <p>No approval command is offered for this rule in this form.</p>
+          }>
+            <p>
+              {"Run on the server that owns the sidecar (the form cannot approve): "}
+              <code>{data()?.approvalCommand}</code>
+              <CopyButton label="Copy approval command" text={data()?.approvalCommand ?? ""} />
+            </p>
+            <p>
+              {"Dry run: "}<code>{data()?.approvalDryRunCommand}</code>
+              <CopyButton label="Copy dry-run command" text={data()?.approvalDryRunCommand ?? ""} />
+            </p>
+            <p>The CLI rechecks the stored status and any existing active approval before writing.</p>
+          </Show>
+        </section>
+      </Show>
     </>
   );
 }
@@ -1380,6 +1776,15 @@ function RouteView(props: { readonly route: ParsedRoute }) {
         }
         if (props.route.name === "modelCard") {
           return <ModelCardView route={props.route} env={rawEnv as ViewEnvelope<ModelCardData>} />;
+        }
+        if (props.route.name === "plan") {
+          return <PlanView route={props.route} env={rawEnv as ViewEnvelope<PlanData>} />;
+        }
+        if (props.route.name === "rules") {
+          return <RulesView route={props.route} env={rawEnv as ViewEnvelope<RuleListData>} />;
+        }
+        if (props.route.name === "ruleDetail") {
+          return <RuleDetailView env={rawEnv as ViewEnvelope<RuleDetailData>} />;
         }
         return (
           <>

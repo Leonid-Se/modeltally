@@ -1,0 +1,437 @@
+// F3 rules and approval projections (design §3 F3, §4.6). Stored
+// status is projected only for the recognized codes — the raw
+// free-form `status` text is never echoed. Derived tri-state
+// fields (superseded/inEffect/conflict) are independent of the
+// stored status and evaluated at asOf. Unknown formats expose
+// safe metadata plus an unknown value, never raw JSON. The GUI
+// shows approval command templates only; there is no Run button.
+
+import {
+  isOpaqueId, isTokenKind, isTokenUnit, countOf,
+  type RuleDetailData, type RuleDerivedStates, type RuleEvidenceRef,
+  type RuleListItemView, type RulePredicateView, type RuleScopeView,
+  type RuleStoredStatus, type RuleValueView, type Section, type ViewEnvelope,
+} from "./contract.js";
+import {
+  aggregateEnvelope, knownSection, makeNotice, makeUnknown,
+  unknownSection, type EnvelopeOptions,
+} from "./envelope.js";
+import {
+  TARIFF_RULE_FORMAT, validateImportedTariffRule,
+} from "../../../src/core/tariff-rules.js";
+import { parseTariffPredicate, type TariffPredicate } from "../../../src/core/tariff-predicate.js";
+import type { RuleAssertionInput } from "../../../src/core/observations.js";
+import { encodePageCursor, PAGE_SIZE, type RulesListSelectors } from "./selectors.js";
+
+const SAFE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const MAX_RULE_JSON = 64 * 1024;
+
+function safeToken(value: string | undefined): string | undefined {
+  return value !== undefined && SAFE_TOKEN_RE.test(value) ? value : undefined;
+}
+function safeMs(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0;
+}
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+export function storedStatusOf(rule: RuleAssertionInput): RuleStoredStatus {
+  return rule.status === "active" ? "active"
+    : rule.status === "imported_unverified" ? "imported_unverified"
+    : "unknown";
+}
+
+function parseJson(text: string | undefined): unknown {
+  if (text === undefined || text === "") return {};
+  if (text.length > MAX_RULE_JSON) throw new Error("too large");
+  return JSON.parse(text) as unknown;
+}
+
+/** Typed scope for the supported rule format; undefined when invalid. */
+function parseScopeView(rule: RuleAssertionInput): RuleScopeView | undefined {
+  let raw: unknown;
+  try {
+    raw = parseJson(rule.scopeJson);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(raw)) return undefined;
+  const out: { providerId?: string; modelId?: string; sourceKind?: string } = {};
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(raw)) {
+    const field =
+      key === "providerId" || key === "provider_id" || key === "provider" ? "providerId"
+      : key === "modelId" || key === "model_id" || key === "model" ? "modelId"
+      : key === "sourceKind" || key === "source_kind" || key === "source" ? "sourceKind"
+      : undefined;
+    if (field === undefined || typeof value !== "string") return undefined;
+    if (seen.has(field)) return undefined;
+    seen.add(field);
+    const tok = safeToken(value);
+    if (tok === undefined) return undefined;
+    out[field] = tok;
+  }
+  return out;
+}
+
+function predicateView(p: TariffPredicate): RulePredicateView | undefined {
+  if (p.op === "eq") {
+    // eq values may be null in the core predicate; the DTO admits
+    // only string | number | boolean, so a null invalidates the view.
+    if (p.value === null) return undefined;
+    return { op: "eq", field: p.field, value: p.value };
+  }
+  if (p.op === "all" || p.op === "any") {
+    const args = p.args.flatMap((a) => {
+      const v = predicateView(a);
+      return v === undefined ? [] : [v];
+    });
+    return args.length === p.args.length ? { op: p.op, args } : undefined;
+  }
+  if (p.op === "not") {
+    const arg = predicateView(p.arg);
+    return arg === undefined ? undefined : { op: "not", arg };
+  }
+  return undefined;
+}
+
+interface ParsedValue {
+  readonly view: RuleValueView;
+}
+
+function parseValueView(rule: RuleAssertionInput): ParsedValue | undefined {
+  let raw: unknown;
+  try {
+    raw = parseJson(rule.valueJson);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(raw)) return undefined;
+  if (Object.keys(raw).some((k) =>
+    k !== "factorScaled" && k !== "when" && k !== "rateOverrides")) return undefined;
+  const hasFactor = raw["factorScaled"] !== undefined;
+  const hasOverrides = raw["rateOverrides"] !== undefined;
+  if (!hasFactor && !hasOverrides) return undefined;
+  let factorScaled: string | undefined;
+  if (hasFactor) {
+    const f = raw["factorScaled"];
+    if (typeof f !== "number" || !Number.isSafeInteger(f) || f < 0) return undefined;
+    factorScaled = String(f);
+  }
+  let when: RulePredicateView | undefined;
+  if (raw["when"] !== undefined) {
+    let pred: TariffPredicate;
+    try {
+      pred = parseTariffPredicate(raw["when"]);
+    } catch {
+      return undefined;
+    }
+    const view = predicateView(pred);
+    if (view === undefined) return undefined;
+    when = view;
+  }
+  let rateOverrides: RuleValueView["rateOverrides"];
+  if (hasOverrides) {
+    const list = raw["rateOverrides"];
+    if (!Array.isArray(list) || list.length === 0 || list.length > 256) return undefined;
+    const seen = new Set<string>();
+    const out: NonNullable<RuleValueView["rateOverrides"]>[number][] = [];
+    for (const entry of list) {
+      if (!isRecord(entry)) return undefined;
+      if (Object.keys(entry).some((k) =>
+        k !== "kind" && k !== "unit" && k !== "usdMicrosPerMillionTokens" &&
+        k !== "tierMinContextTokens")) return undefined;
+      const kind = entry["kind"];
+      const unit = entry["unit"];
+      if (typeof kind !== "string" || !isTokenKind(kind)) return undefined;
+      if (typeof unit !== "string" || !isTokenUnit(unit)) return undefined;
+      const tierRaw = entry["tierMinContextTokens"];
+      const tier = tierRaw === undefined ? 0 : tierRaw;
+      if (typeof tier !== "number" || !Number.isSafeInteger(tier) || tier < 0) return undefined;
+      const amountRaw = entry["usdMicrosPerMillionTokens"];
+      let amount: string;
+      if (typeof amountRaw === "number") {
+        if (!Number.isSafeInteger(amountRaw) || amountRaw < 0) return undefined;
+        amount = BigInt(amountRaw).toString();
+      } else if (typeof amountRaw === "string" && /^\d{1,40}$/.test(amountRaw)) {
+        amount = BigInt(amountRaw).toString();
+      } else {
+        return undefined;
+      }
+      const key = `${kind}\u0000${unit}\u0000${tier}`;
+      if (seen.has(key)) return undefined;
+      seen.add(key);
+      out.push({
+        kind,
+        unit,
+        usdMicrosPerMillionTokens: amount,
+        tierMinContextTokens: countOf(tier),
+      });
+    }
+    rateOverrides = out;
+  }
+  return {
+    view: {
+      ...(factorScaled !== undefined ? { factorScaled } : {}),
+      ...(when !== undefined ? { when } : {}),
+      ...(rateOverrides !== undefined ? { rateOverrides } : {}),
+    },
+  };
+}
+
+/** "valid" supported format, "invalid" supported-but-malformed, else "unsupported". */
+function ruleFormatOf(rule: RuleAssertionInput): RuleDetailData["format"] {
+  if (rule.ruleFormat !== TARIFF_RULE_FORMAT) return "unsupported";
+  try {
+    validateImportedTariffRule(rule);
+  } catch {
+    return "invalid";
+  }
+  if (parseScopeView(rule) === undefined || parseValueView(rule) === undefined) return "invalid";
+  return "modeltally.tariff-rule.v1";
+}
+
+function canonicalScopeKey(rule: RuleAssertionInput): string {
+  const scope = parseScopeView(rule);
+  if (scope !== undefined) {
+    return `scope:${scope.providerId ?? ""}\u0000${scope.modelId ?? ""}\u0000${scope.sourceKind ?? ""}`;
+  }
+  return `raw:${rule.scopeJson ?? ""}`;
+}
+function canonicalValueKey(rule: RuleAssertionInput): string {
+  const parsed = parseValueView(rule);
+  if (parsed !== undefined) return `value:${JSON.stringify(parsed.view)}`;
+  return `raw:${rule.valueJson ?? ""}`;
+}
+
+function inEffectAt(rule: RuleAssertionInput, asOfMs: number): boolean | null {
+  const from = rule.effectiveFromMs;
+  const to = rule.effectiveToMs;
+  if ((from !== undefined && !safeMs(from)) || (to !== undefined && !safeMs(to))) return null;
+  if (from !== undefined && to !== undefined && to <= from) return null;
+  if (from !== undefined && asOfMs < from) return false;
+  if (to !== undefined && asOfMs >= to) return false;
+  return true;
+}
+
+export function derivedStatesOf(
+  rule: RuleAssertionInput,
+  all: readonly RuleAssertionInput[],
+  asOfMs: number,
+): RuleDerivedStates {
+  if (!isOpaqueId(rule.id)) {
+    return { asOfMs, superseded: null, inEffect: null, conflict: null };
+  }
+  const inEffect = inEffectAt(rule, asOfMs);
+  let superseded: boolean | null = false;
+  let conflict: boolean | null = false;
+  const myScope = canonicalScopeKey(rule);
+  const myValue = canonicalValueKey(rule);
+  const myStored = storedStatusOf(rule);
+  for (const other of all) {
+    if (other.id === rule.id) continue;
+    if (other.supersedes === rule.id && safeMs(other.acceptedAtMs) && other.acceptedAtMs <= asOfMs) {
+      superseded = true;
+    }
+    if (conflict === true) continue;
+    if (other.category !== rule.category) continue;
+    if (inEffect !== true) continue;
+    if (inEffectAt(other, asOfMs) !== true) continue;
+    if (canonicalScopeKey(other) !== myScope) continue;
+    if (canonicalValueKey(other) === myValue) continue;
+    // A conflicting value at equal authority makes the resolution
+    // unknown; a differently-authoritative assertion does not.
+    if (storedStatusOf(other) !== myStored) continue;
+    const otherValid = ruleFormatOf(other) === "modeltally.tariff-rule.v1";
+    const mineValid = ruleFormatOf(rule) === "modeltally.tariff-rule.v1";
+    conflict = otherValid && mineValid ? true : null;
+  }
+  if (inEffect !== true) conflict = inEffect === false ? false : null;
+  return { asOfMs, superseded, inEffect, conflict };
+}
+
+function evidenceRefs(rule: RuleAssertionInput): RuleEvidenceRef[] | undefined {
+  if (rule.evidenceJson === undefined || rule.evidenceJson === "") return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rule.evidenceJson) as unknown;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return [{ kind: "unknown" }];
+  return parsed.map((item): RuleEvidenceRef => {
+    if (!isRecord(item)) return { kind: "unknown" };
+    const kind = item["kind"];
+    const idRaw = item["id"] ??
+      (kind === "observation" ? item["observationId"] : undefined) ??
+      (kind === "boundary_evidence" ? item["boundaryEvidenceId"] : undefined) ??
+      (kind === "interpretation" ? item["interpretationId"] : undefined);
+    if ((kind === "observation" || kind === "boundary_evidence" ||
+        kind === "interpretation") &&
+        typeof idRaw === "string" && isOpaqueId(idRaw)) {
+      return { kind, id: idRaw };
+    }
+    return { kind: "unknown" };
+  });
+}
+
+function listItem(
+  rule: RuleAssertionInput,
+  derived: RuleDerivedStates,
+): RuleListItemView {
+  return {
+    id: rule.id,
+    category: safeToken(rule.category) ?? "unknown",
+    storedStatus: storedStatusOf(rule),
+    derived,
+    ...(safeMs(rule.effectiveFromMs) ? { effectiveFromMs: rule.effectiveFromMs } : {}),
+    ...(safeMs(rule.effectiveToMs) ? { effectiveToMs: rule.effectiveToMs } : {}),
+  };
+}
+
+function scopeMatches(
+  rule: RuleAssertionInput,
+  provider: string | undefined,
+  model: string | undefined,
+): boolean {
+  if (provider === undefined && model === undefined) return true;
+  const scope = parseScopeView(rule);
+  if (scope !== undefined) {
+    if (provider !== undefined && scope.providerId !== provider) return false;
+    if (model !== undefined && scope.modelId !== model) return false;
+    return true;
+  }
+  // Best-effort lenient scope read for unsupported formats; only
+  // plain bounded tokens ever match, raw text never leaves.
+  try {
+    const raw = parseJson(rule.scopeJson);
+    if (!isRecord(raw)) return false;
+    const p = raw["providerId"] ?? raw["provider_id"] ?? raw["provider"];
+    const m = raw["modelId"] ?? raw["model_id"] ?? raw["model"];
+    if (provider !== undefined && (typeof p !== "string" || safeToken(p) !== provider)) return false;
+    if (model !== undefined && (typeof m !== "string" || safeToken(m) !== model)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function buildRulesList(
+  nowMs: number,
+  rules: readonly RuleAssertionInput[],
+  sel: Extract<RulesListSelectors, { kind: "ok" }>,
+): ViewEnvelope<{ items: Section<readonly RuleListItemView[]>; nextPage?: string }> {
+  const asOfMs = sel.asOfMs;
+  const filtered = rules.flatMap((rule) => {
+    if (!isOpaqueId(rule.id)) return [];
+    const stored = storedStatusOf(rule);
+    if (sel.stored !== undefined && stored !== sel.stored) return [];
+    if (sel.category !== undefined && rule.category !== sel.category) return [];
+    if (!scopeMatches(rule, sel.provider, sel.model)) return [];
+    const derived = derivedStatesOf(rule, rules, asOfMs);
+    if (sel.inEffect !== undefined && derived.inEffect !== sel.inEffect) return [];
+    if (sel.superseded !== undefined && derived.superseded !== sel.superseded) return [];
+    if (sel.conflict !== undefined && derived.conflict !== sel.conflict) return [];
+    return [listItem(rule, derived)];
+  });
+  filtered.sort((a, b) => a.id.localeCompare(b.id));
+  const pageItems = filtered.slice(sel.pageOffset, sel.pageOffset + PAGE_SIZE);
+  const nextOffset = sel.pageOffset + PAGE_SIZE;
+  const itemsSection: Section<readonly RuleListItemView[]> = knownSection(pageItems, {
+    asOfMs,
+    generatedAtMs: nowMs,
+    freshness: "not_applicable",
+    provenance: { sourceKinds: ["sidecar"] },
+    notices: pageItems
+      .filter((i) => i.storedStatus === "imported_unverified")
+      .map((i) => makeNotice("rule_unverified", "warning", { ruleId: i.id })),
+  });
+  const data = {
+    items: itemsSection,
+    ...(nextOffset < filtered.length ? { nextPage: encodePageCursor(nextOffset) } : {}),
+  };
+  return aggregateEnvelope(data, [itemsSection], {
+    asOfMs,
+    generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] },
+  });
+}
+
+export function buildRuleDetail(
+  nowMs: number,
+  rules: readonly RuleAssertionInput[],
+  target: RuleAssertionInput,
+  asOfMs: number,
+): ViewEnvelope<RuleDetailData> {
+  const sectionOpts = (extra: Partial<EnvelopeOptions> = {}): EnvelopeOptions => ({
+    asOfMs,
+    generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] },
+    freshness: "not_applicable",
+    ...extra,
+  });
+  const format = ruleFormatOf(target);
+  const stored = storedStatusOf(target);
+  const derived = derivedStatesOf(target, rules, asOfMs);
+  const scope = format === "modeltally.tariff-rule.v1" ? parseScopeView(target) : undefined;
+
+  let valueSection: Section<RuleValueView>;
+  if (format === "modeltally.tariff-rule.v1") {
+    const parsed = parseValueView(target);
+    valueSection = parsed !== undefined
+      ? knownSection(parsed.view, sectionOpts())
+      : unknownSection([makeUnknown("rules", "invalid_data")], sectionOpts());
+  } else if (format === "invalid") {
+    valueSection = unknownSection([makeUnknown("rules", "invalid_data")], sectionOpts());
+  } else {
+    valueSection = unknownSection([makeUnknown("rules", "unsupported")], sectionOpts());
+  }
+
+  const refs = evidenceRefs(target);
+  const evidenceSection: Section<readonly RuleEvidenceRef[]> = refs !== undefined
+    ? knownSection(refs, sectionOpts())
+    : unknownSection([makeUnknown("rules", "invalid_data")], sectionOpts());
+
+  const hasActiveSuperseder = rules.some((r) =>
+    r.supersedes === target.id && storedStatusOf(r) === "active");
+  const eligible = stored === "imported_unverified" && format === "modeltally.tariff-rule.v1" &&
+    !hasActiveSuperseder && isOpaqueId(target.id);
+
+  const detail: RuleDetailData = {
+    id: target.id,
+    category: safeToken(target.category) ?? "unknown",
+    format,
+    storedStatus: stored,
+    derived,
+    ...(scope !== undefined ? { scope } : {}),
+    ...(safeMs(target.effectiveFromMs) ? { effectiveFromMs: target.effectiveFromMs } : {}),
+    ...(safeMs(target.effectiveToMs) ? { effectiveToMs: target.effectiveToMs } : {}),
+    ...(safeMs(target.recordedAtMs) ? { recordedAtMs: target.recordedAtMs } : {}),
+    ...(safeMs(target.acceptedAtMs) ? { acceptedAtMs: target.acceptedAtMs } : {}),
+    ...(target.supersedes !== undefined && isOpaqueId(target.supersedes)
+      ? { supersedes: target.supersedes } : {}),
+    ...(target.corrects !== undefined && isOpaqueId(target.corrects)
+      ? { corrects: target.corrects } : {}),
+    value: valueSection,
+    evidence: evidenceSection,
+    ...(eligible
+      ? {
+          approvalCommand: `modeltally tariff approve --rule ${target.id} --sidecar <sidecar> --db <db>`,
+          approvalDryRunCommand: `modeltally tariff approve --rule ${target.id} --dry-run --sidecar <sidecar> --db <db>`,
+        }
+      : {}),
+  };
+  const notices = stored === "imported_unverified"
+    ? [makeNotice("rule_unverified", "warning", { ruleId: target.id })]
+    : [];
+  // Outer data is the detail object itself; its value/evidence
+  // sections drive outer completeness aggregation.
+  return aggregateEnvelope(detail, [valueSection, evidenceSection], {
+    ...sectionOpts({ notices }),
+    provenance: {
+      sourceKinds: ["sidecar"],
+      ...(isOpaqueId(target.id) ? { ruleAssertionIds: [target.id] } : {}),
+    },
+  });
+}

@@ -142,9 +142,11 @@ describe("forms server shell and status", () => {
         assert.equal(e.completeness, "unknown", path);
         assert.equal(e.error?.code, "not_found", path);
       }
-      // Empty sidecar: models is a known empty selection.
-      const modelsRes = await fetch(`${started.origin}/api/v1/models`);
-      assert.equal(modelsRes.status, 200);
+      // Empty sidecar: models/plan/rules are known empty selections.
+      for (const path of ["/api/v1/models", "/api/v1/plan", "/api/v1/rules"]) {
+        const r = await fetch(`${started.origin}${path}`);
+        assert.equal(r.status, 200, path);
+      }
       // F5 identity section is served (uninitialized on a fresh sidecar).
       const ident = await fetch(`${started.origin}/api/v1/status?section=identity`);
       assert.equal(ident.status, 200);

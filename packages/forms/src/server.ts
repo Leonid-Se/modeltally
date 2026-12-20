@@ -21,8 +21,8 @@ import {
 import type { ResourceCode } from "./messages.js";
 import type { FormsReadPort } from "./read-facade.js";
 import {
-  isBoundedToken, parseModelCardSelectors, parseModelListSelectors,
-  parseQuotaSelectors, parseRawQuery,
+  isBoundedToken, parseModelCardSelectors, parseModelListSelectors, parsePlanSelectors,
+  parseQuotaSelectors, parseRuleDetailSelectors, parseRawQuery, parseRulesListSelectors,
   parseSpendSelectors, parseStatusSelectors,
 } from "./selectors.js";
 import {
@@ -31,6 +31,8 @@ import {
 } from "./f1.js";
 import { buildCatalogDetailSection, buildStatusSections } from "./f5.js";
 import { buildModelCard, buildModelList, modelCardExists } from "./f2.js";
+import { buildPlan } from "./f4.js";
+import { buildRuleDetail, buildRulesList } from "./f3.js";
 
 export interface FormsServerOptions {
   readonly readPort: FormsReadPort;
@@ -317,6 +319,64 @@ function handleModelCard(
   return { status: 200, env: buildModelCard(nowMs, inputs, provider, model, selectors) };
 }
 
+function handlePlan(
+  ctx: HandlerContext,
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const parsed = queryOrInvalid(ctx, rawSearch, nowMs);
+  if (!parsed.ok) return parsed.handled;
+  const selectors = parsePlanSelectors(parsed.params, nowMs);
+  if (selectors.kind === "invalid") return invalidSelector(ctx, selectors.field, nowMs);
+  if (ctx.options.readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  return { status: 200, env: buildPlan(nowMs, ctx.options.readPort.planInputs(), selectors) };
+}
+
+function handleRulesList(
+  ctx: HandlerContext,
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const parsed = queryOrInvalid(ctx, rawSearch, nowMs);
+  if (!parsed.ok) return parsed.handled;
+  const selectors = parseRulesListSelectors(parsed.params, nowMs);
+  if (selectors.kind === "invalid") return invalidSelector(ctx, selectors.field, nowMs);
+  if (ctx.options.readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  return { status: 200, env: buildRulesList(nowMs, ctx.options.readPort.ruleInputs().rules, selectors) };
+}
+
+function handleRuleDetail(
+  ctx: HandlerContext,
+  rawSegments: readonly string[],
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const id = decodePathSegment(rawSegments[3] ?? "");
+  if (id === undefined || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+    return invalidSelector(ctx, "id", nowMs);
+  }
+  const parsed = queryOrInvalid(ctx, rawSearch, nowMs);
+  if (!parsed.ok) return parsed.handled;
+  const selectors = parseRuleDetailSelectors(parsed.params, nowMs);
+  if (selectors.kind === "invalid") return invalidSelector(ctx, selectors.field, nowMs);
+  if (ctx.options.readPort.sidecarError !== undefined) {
+    return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
+  }
+  const { rules } = ctx.options.readPort.ruleInputs();
+  const target = rules.find((r) => r.id === id);
+  if (target === undefined) {
+    return { status: 404, env: notFoundEnvelope(ctx, "rule", nowMs) };
+  }
+  return {
+    status: 200,
+    env: buildRuleDetail(nowMs, rules, target, selectors.asOfMs),
+  };
+}
+
 function diagnosticEnvelope(ctx: HandlerContext, nowMs: number): ViewEnvelope<unknown> {
   const code = ctx.options.readPort.sidecarError ?? "io_failed";
   return wholeFailure(
@@ -543,6 +603,18 @@ export function createFormsServer(options: FormsServerOptions): Server {
           }
           if (resource === "models" && segments.length === 5) {
             sendHandled(handleModelCard(ctx, segments, url.search));
+            return;
+          }
+          if (resource === "plan" && segments.length === 3) {
+            sendHandled(handlePlan(ctx, url.search));
+            return;
+          }
+          if (resource === "rules" && segments.length === 3) {
+            sendHandled(handleRulesList(ctx, url.search));
+            return;
+          }
+          if (resource === "rules" && segments.length === 4) {
+            sendHandled(handleRuleDetail(ctx, segments, url.search));
             return;
           }
           if (resource === "transfer") {
