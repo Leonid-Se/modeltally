@@ -78,7 +78,9 @@ state, keeps `source: "host-limits"` end to end, and its reason stays
 `host_limits_unjudged`. A form must label it as such.
 
 `remainingBoundScaled` is an upper bound on what remains (`100% − floored
-percent`), not an exact remainder.
+percent`), not an exact remainder. Thresholds (`warnRemainingPercent`,
+`blockRemainingPercent`) are small configuration numbers on the wire; a DTO
+projection renders them as `Percent` strings like every other percentage.
 
 ### 1.3 Recommendations
 
@@ -87,7 +89,9 @@ taskClass)` with successes, failures, total, outcomes seen, decayed effective
 strings, a scaled success rate, `status: advise | shadow`, manual/automatic
 source counts, an optional `noPositiveEvidence` flag, and an untagged-failure
 aggregate. `src/core/privacy.ts` wraps groups with privacy classification
-(`ZDR+`, `ZDR<n>`, `ZDR-`, `TRN`, `UNK`; missing attributes → `UNK`), the
+(`ZDR+`, `ZDR<n>`, `ZDR-`, `TRN`, `UNK`; missing attributes are listed,
+training true yields `TRN` even without a retention value, other unknown
+axes yield `UNK`), the
 applied level (advise/shadow/deny), the policy source, demotion reasons, the
 snapshot used, `limitedRegions`, and `hostAllowed` when a host catalog was
 supplied. Models outside the host catalog move to `deniedGroups` with
@@ -145,6 +149,15 @@ Therefore:
 - No other 2.6.x GUI slot is claimed. If a later GUI SDK exposes panels,
   commands or settings pages, the forms may be offered there behind the
   same DTO contract; until then this is a separate check, not an assumption.
+
+Since host 2.6.6 (release notes, 2026-12-20), experimental GUI plugins also
+work in OpenCode Web and with remote servers in Desktop, isolated per server
+while the host server's plugins stay loaded. A form instance therefore
+belongs to exactly one server and one sidecar: it shows that installation's
+device fingerprint and never merges windows, spend or rules across servers.
+Switching servers reloads the data; it is not a coverage filter over mixed
+installations. The experimental label means the full plugin API on a remote
+server is not assumed; it is checked separately.
 
 ### 2.2 Standalone web application (primary)
 
@@ -216,8 +229,8 @@ cost, and can I trust the number" for a chosen as-of instant.
 **Sections.** "Now" (windows, reset, tone, hint), "Reconcile" (computed vs
 provider percent with the floored interval and the ±2 pp verdict),
 "Spend" (period selector, basis split, full/partial split, unknown lines),
-"Per model" (share contributors), "Coverage" (devices included, complete or
-not).
+"Per model" (share contributors), "Coverage" (device fingerprints with
+local/imported origin, complete or not; an incomplete sum is provisional).
 
 **States.**
 
@@ -266,17 +279,21 @@ status and outcome counts.
   instant is unobserved and labelled as such.
 - Privacy: `model_privacy` attributes → group (`ZDR+`, `ZDR<n>`, `ZDR-`,
   `TRN`, `UNK`), missing attributes, limited regions, applied level and
-  policy source. Missing is `UNK` and denied by default.
+  policy source. `UNK` is denied by default; an explicit owner level may
+  differ, and missing attributes never mean permission.
 - Host-allowed: `hostAllowed` true / false (`not_in_host_catalog`) /
   unreported ("no host catalog supplied"). Host restrictions are shown
   first and are never re-derived from a price catalog or alias.
 - Recommendation: status (`advise`, `shadow`, `denied`), success rate,
   sample counts, manual/automatic split, untagged failures, `noPositiveEvidence`.
-- Outcomes: counts only; never the free-text reason.
+- Outcomes: counts only; never the free-text reason. Per-device counts
+  appear only in an expandable detail, labelled by installation fingerprint.
 - Spend for this model: full/partial facts with basis split.
 
-**States.** *Empty*: no snapshot → price unknown, privacy `UNK`, host
-unreported; say "no catalog snapshot". *Partial*: snapshot exists but a
+**States.** *Empty*: no snapshot → price unknown and privacy unknown with the
+classification reason `no_snapshot` (not an attribute list); host status is
+shown independently from the host catalog, or unreported only when the host
+catalog is unavailable; say "no catalog snapshot". *Partial*: snapshot exists but a
 model is absent, or attributes missing, or alias ambiguous. *Stale*:
 snapshot `last_seen_at` older than the freshness policy → marked, not
 hidden. *Error*: unreadable sidecar or malformed snapshot row.
@@ -351,7 +368,10 @@ length, anchor, cap, used percent of cap, minutes to reset, minutes to
 exhaustion *estimate*); denominators table (operator-recorded vs catalog vs
 fallback tier, per model, with origin); era comparison with every
 counterfactual labelled an assumption and never feeding quota totals;
-balance only where a real source exists, otherwise "no source".
+balance only where a real source exists, otherwise "no source". The
+subscription card names provider, tier and episode; account scope is an
+opaque provider label, never an account name, and an owner label appears
+only when locally declared.
 
 **States.** *Empty*: no plan → the report falls back to grids labelled
 `derived_from_provider_resetsAt` or `all_history_no_plan`. *Partial*: missing
@@ -379,6 +399,12 @@ with captions; "estimated" always a word, not a color.
   behind an explicit reveal), schema-gate result.
 - Sidecar: layout marker (current), file basename, size, `integrity_check`
   result, device id (opaque), foreign-key check.
+- Installations and subscriptions: this installation's device fingerprint
+  (short form, full id copyable), its local label or "no local label",
+  subscriptions with provider/tier and opaque account scope, and a table of
+  devices seen in the data (fingerprint, local label, origin
+  local/imported, counts of revisions/facts/outcomes/launches, first and
+  last seen). Owner labels are local declarations, never inferred.
 - Catalog: snapshots with source kind, fetched/last seen, stored counts,
   trusted/archived (trust marker from `meta`, not exported), stale flags.
 - Ingest: last run, cursor, watermark, fingerprint identity/change summary
@@ -404,7 +430,7 @@ foreign-key failure, source missing.
 
 **Where.** Standalone web app.
 
-**Navigation.** `/status#source`, `#sidecar`, `#catalog`, `#ingest`,
+**Navigation.** `/status#source`, `#sidecar`, `#identity`, `#catalog`, `#ingest`,
 `#observations`, `#retention`, `#launches`, `#generations`.
 
 **Accessibility.** Status table with text in every cell; long ids in
@@ -416,17 +442,18 @@ foreign-key failure, source missing.
 export, and read an import report, while keeping the actual operation in the
 CLI.
 
-**Data and source.** Envelope v3 fields (schema version, device id, cursor,
-exported time, checksum) and the sanitized entity counts; import report
-(inserted, deduplicated, `<table>_dropped_existing_snapshot`, archived
-snapshots, unverified imported rules, FK-order errors, out-of-range
-timestamps); v2 is readable, v4 refused; checksum failure is an error.
+**Data and source.** Envelope v3 fields (schema version, device fingerprint
+with copyable full id, cursor, exported time, checksum) and the sanitized
+entity counts; import report (source device id, inserted, deduplicated,
+`<table>_dropped_existing_snapshot`, archived snapshots, unverified imported
+rules, FK-order errors, out-of-range timestamps); v2 is readable, v4 refused;
+checksum failure is an error.
 
-**Sections.** Export preview (counts per entity, cursor, checksum, target
-path, exact command `modeltally export --out <file>`); Import (file metadata,
-checksum verification, dry-run command, the report after a run); a permanent
-notice that imported snapshots stay archived until trusted and imported
-rules stay unverified until approved.
+**Sections.** Export preview (device fingerprint, counts per entity, cursor,
+checksum, target path, exact command `modeltally export --out <file>`);
+Import (file metadata, checksum verification, dry-run command, the report
+after a run); a permanent notice that imported snapshots stay archived until
+trusted and imported rules stay unverified until approved.
 
 **States.** *Empty*: nothing to export → the preview says zero entities.
 *Partial*: some tables sanitized away fields → listed by table, not by
@@ -469,6 +496,8 @@ interface ViewEnvelope<T> {
   readonly staleAgeMs?: number;
   readonly ttlMs?: number;
   readonly hardStaleMs?: number;
+  // Required on every view that aggregates device-scoped rows
+  // (facts, outcomes, launches); configuration-only views omit it.
   readonly coverage?: { readonly devicesIncluded: readonly string[]; readonly complete: boolean };
   readonly notices: readonly Notice[];  // codes + severity + message key/params
   readonly provenance: Provenance;
@@ -540,6 +569,11 @@ interface Provenance {
   readonly normGeneration?: string;  // normgen-*
   readonly ruleAssertionIds?: readonly string[];
   readonly factIds?: readonly string[];
+  readonly devices?: readonly {
+    readonly deviceId?: string; // absent when attribution is unknown
+    readonly origin: "local" | "imported" | "unknown";
+    readonly sourceDeviceId?: string; // when imported and known
+  }[];
   readonly recordedAtMs?: number;
   readonly acceptedAtMs?: number;
   readonly label?: { readonly date: string; readonly provenance: "official" | "event" | "launch" | "estimate"; readonly precision?: "date" };
@@ -548,7 +582,13 @@ interface Provenance {
 
 Every number is either covered by page-level provenance or carries its own.
 An estimate is never labelled as observed; `retroactive_estimate` and
-`fallback_assumption` keep their names in the UI.
+`fallback_assumption` keep their names in the UI. A view that aggregates
+device-scoped rows sets both `coverage` and `provenance.devices`, one entry
+per known contributing installation; an unattributable contribution is an
+entry with `origin: "unknown"` and no device id. An imported row keeps its
+source device id when the source has one and is marked
+`origin: "imported"`; a missing attribution is explicitly unknown, and
+provenance is never rewritten.
 
 ### 4.4 Never known by accident
 
@@ -572,6 +612,12 @@ An estimate is never labelled as observed; `retroactive_estimate` and
 9. Counterfactuals are assumptions for comparison and never feed quota.
 10. Generation stamps are shown as provenance, never as "migration
     available".
+11. Installation, subscription and owner labels are local declarations
+    from config, never facts read from the sidecar. An owner is never
+    inferred from a device, an API key or a catalog.
+12. Imported data is marked imported and keeps its source device id when
+    present; missing attribution stays explicitly unknown. A restored backup
+    is the same installation, not a second owner.
 
 ### 4.5 Redaction and permissions
 
@@ -627,8 +673,9 @@ Global:
 
 - G1. Every DTO value of money or percent is a string with a unit; a test
   rejects `typeof value === "number"` for those fields.
-- G2. For every `partial` response, `unknown` is non-empty and no field is
-  named `total`; for every `unknown`, no numeric `data` is present.
+- G2. For every `partial` response, `unknown` is non-empty and no incomplete
+  measure carries a field named `total` (a fully known sample count may);
+  for every `unknown`, no numeric `data` is present.
 - G3. Every page-level number has provenance; a test removes the snapshot
   and expects the number to become unknown, not zero.
 - G4. No DTO or rendered page contains prompt text, session title, directory
@@ -649,6 +696,11 @@ Global:
 - G11. All routes are keyboard reachable, have one `h1`, landmark regions,
   visible focus, and pass WCAG 2.2 AA contrast; status is never color-only.
 - G12. Read endpoints are GET only; a test asserts no write route exists.
+- G13. Every view that aggregates device-scoped rows carries `coverage` and
+  `provenance.devices` with one entry per known contributing installation
+  (unknown attribution is explicit); an imported row is marked imported and
+  keeps its source device id when present; a local label never appears as
+  data from the sidecar.
 
 Per form:
 
@@ -657,18 +709,21 @@ Per form:
   (`provisional` when coverage is incomplete). Hard-stale windows show no
   Stretch/Coast/Steady advice.
 - F2: free/paid/unknown is evaluated at the as-of date from the snapshot in
-  effect; missing privacy attributes render `UNK`/denied; an ambiguous alias
-  is shown ambiguous.
+  effect; missing privacy attributes are listed and the classifier's group is
+  rendered with the applied level (`UNK` denied by default); an ambiguous
+  alias is shown ambiguous.
 - F3: an `imported_unverified` rule shows its approval command and cannot be
   approved twice; conflicting equal-authority rules show `unknown`.
 - F4: an unattributed gap stays a gap; a counterfactual share is labelled and
   excluded from quota totals; a missing denominator makes that model's share
   unknown.
 - F5: every observation row shows completeness; payload contents are never
-  rendered; retention expiry is shown as a date.
-- F6: v3 exports preview counts and checksum; v2 imports are accepted; v4 is
-  refused; a checksum mismatch is an error; imported snapshots are shown
-  archived and imported rules unverified.
+  rendered; retention expiry is shown as a date; the identity panel separates
+  this installation from imported devices and shows labels only as local.
+- F6: v3 exports preview device fingerprint, counts and checksum; v2 imports
+  are accepted; v4 is refused; a checksum mismatch is an error; the report
+  names the source device; imported snapshots are shown archived and
+  imported rules unverified.
 
 ---
 
@@ -700,9 +755,10 @@ never inferred from a device, a key or a catalog.
 2. Fix a local-only `identity` config section (v1): installation labels,
    subscription labels and owner labels. It lives in the config file, never in
    the sidecar and never in an export.
-3. Make these DTO fields mandatory: `provenance.deviceIds`, `coverage`,
-   `origin: "local" | "imported"` and, for imported data, `sourceDeviceId`.
-   Identifiers stay opaque strings; only the UI shortens them.
+3. Require these DTO fields on every view that aggregates device-scoped
+   rows: `provenance.devices` (per-device `origin` and, for imported data,
+   `sourceDeviceId` when known) and `coverage`. Identifiers stay opaque
+   strings; only the UI shortens them.
 4. Decide that labels never travel: export carries the opaque device id in its
    envelope and nothing about owners or subscriptions.
 5. Decide that any future exchange reuses the versioned envelope and the
@@ -717,9 +773,12 @@ carries the same `device_id`, so a backup is restored rather than merged; the
 rotate decision is the owner's.
 
 Why this avoids a later format change: the sidecar already has the hooks
-(`device_id` on every exchange-relevant row, `account_scope TEXT`,
-`plan_version_id` on facts), the config is versioned and additive, the export
-envelope is versioned, and DTO v1 ignores unknown optional fields. If a
+(`device_id` on device-scoped rows such as revisions, sessions, user
+messages, outcomes and launches; facts carry it through their revision;
+nullable columns may be unattributed, `account_scope TEXT`,
+`plan_version_id` on facts), the config is
+versioned and additive, the export envelope is versioned, and DTO v1 ignores
+unknown optional fields. If a
 genuinely new table is ever required, the project rule applies instead: one
 current layout, no migrations, rebuild from source or a one-time conversion.
 
