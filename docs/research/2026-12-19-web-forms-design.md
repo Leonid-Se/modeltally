@@ -87,6 +87,9 @@ merges with gate state and keeps `source: "host-limits"` and
 percent`), not an exact remainder. Thresholds (`warnRemainingPercent`,
 `blockRemainingPercent`) are small configuration numbers on the wire; a DTO
 projection renders them as `Percent` strings like every other percentage.
+This contract describes the existing pill. The standalone v1 forms consume
+neither `QuotaIndicatorState` nor `host-limits`; a future forms adapter may
+project them only from a passive, same-server input.
 
 ### 1.3 Recommendations
 
@@ -127,19 +130,27 @@ internal; keep date-only precision rather than fabricating midnight.
   Observer bookkeeping keeps up to 256 committed attempt markers;
   this cap is not pricing-attempt or observation history retention.
 - `src/core/export.ts` writes envelope v3: `schemaVersion`, `deviceId`,
-  `cursor`, `exportedAtMs`, `payloadChecksum` and `payload`. The checksum
-  covers header and payload; it is not proof of sender or trust. v2
-  (full-only facts) is still readable; other versions are refused. This is
-  exchange-file compatibility, independent of the sidecar layout.
+  `cursor`, `exportedAtMs`, `payloadChecksum` and `payload`. Both v2
+  (full-only facts) and v3 require the same `payloadChecksum` field and
+  verification of the serialized header and payload. The CLI uses SHA-256;
+  verification is not proof of sender or trust. Other versions are refused.
+  Exchange-file compatibility is independent of the sidecar layout.
 - `exportTables` omits revision raw data, titles, directories, payload
   bytes, user-message features and most `meta` keys; it projects selected
   JSON and reasons. It still carries structured references, plan/version
   terms and residual scopes. The export projection is not a GUI allowlist.
-- `importTables` deduplicates/remaps by id or natural key and rejects
-  conflicts instead of replacing existing facts. The CLI reports
-  `imported` counts (including applicable `_dropped_existing_snapshot`
-  counts), `sourceDeviceId` and `cursor`; no general dedup count or saved
-  import report is produced. Newly inserted snapshots are archived until
+- `importTables` uses insert-or-ignore plus table-specific checks, without
+  overwriting existing facts. It remaps snapshot, plan and revision
+  references to matched local ids. Identical checked rows are no-ops;
+  checked conflicts (e.g. differing `msg_cost` under the same key) abort
+  the import. Rows outside those checks may be skipped by insert-or-ignore.
+  Snapshot children targeting an existing snapshot are dropped rather than
+  merged, even if identical; owned aliases still get conflict checks before
+  the drop filter, and aliases missing the owner field are omitted. The CLI reports
+  `imported` counts (including applicable `<table>_dropped_existing_snapshot`
+  counts), `sourceDeviceId` and `cursor`; there is no general dedup or
+  omission count and no saved report unless the operator captures it.
+  Newly inserted snapshots are archived until
   `catalog trust --snapshot <id>`; an existing trusted match stays trusted.
   Imported active rules become `imported_unverified` unless the same
   assertion is already active locally. Carry the stored record and
@@ -195,13 +206,18 @@ and `readOnly: true`; any source schema check also uses a read-only open.
 GET must not initialize a database, ingest, evict payloads, refresh quotas,
 resolve credentials, call a CLI command or contact another server. Reuse
 pure/read-side helpers, not the CLI's dispatch or plugin status/RPC handler.
+There is no live or passive quota indicator or `host-limits` input in
+standalone v1; F1 reads persisted residual observations only for observed
+usage. A future adapter must not use the recovery-capable RPC.
 
-The v1 deployment assumes a single trusted local user. A loopback socket
+The v1 deployment assumes one trusted local OS user. A loopback socket
 does not authenticate the browser or isolate users on a shared machine.
 Serve page and API from one exact origin, validate the expected `Host` and
 reject foreign origins, enable no CORS, disallow framing, and mark private
 read responses `no-store`. No wildcard bind, reverse proxy, forwarding,
-shared-machine or remote deployment is supported in v1.
+shared-machine or remote deployment is supported in v1. Filesystem paths
+stay in the operator's launch configuration; forms use generic labels or
+placeholders, including in diagnostics, notices and copied commands.
 
 Alternative surfaces, ranked: (1) standalone web app; (2) terminal output
 (`modeltally report` and friends) for machine-readable dumps, run explicitly
@@ -210,12 +226,14 @@ pill menu for compact summaries. The forms are designed for (1).
 
 ### 2.3 Navigation model
 
-One shell with a left navigation and nine hash routes so every view is
-deep-linkable and browser back/forward works. Parameters inside the hash
-carry only allowlisted filters, timestamps and opaque references:
+One shell with left navigation and nine hash routes. The grammar is
+`#` + one route from the list below + optional `?key=value[&key=value…]`.
+The hash query is part of the client route, not the document URL's HTTP
+query. An empty fragment opens `#/quota`; an unrecognized route shows
+the standard not-found view.
 
 ```
-#/quota                     F1 now: windows, reconciliation, staleness
+#/quota                     F1 last observed windows, reconciliation, staleness
 #/spend                     F1 history: by window/model/provider/basis
 #/models                    F2 list
 #/models/:provider/:model   F2 model card
@@ -227,17 +245,37 @@ carry only allowlisted filters, timestamps and opaque references:
 #/transfer                  F6 export/import preview and reports
 ```
 
+Split the path into segments before decoding, so a model id containing
+`/` is encoded as one segment (`%2F`). Encode filter keys and values as UTF-8
+form-query pairs (`URLSearchParams`: spaces as `+`, literal `+` as `%2B`).
+Decode once; pass the validated field names and values to the separately
+built API request, re-encoding each dynamic path segment and query value.
+Use route-specific keys only (e.g. `asOf` as an ISO timestamp with offset
+for dated data; `status`,
+`category`, `provider`, `model` for `#/rules`; `section` and typed `id`
+for `#/status`). The server validates selectors, bounds, identifiers and
+combinations independently (§4.5). Malformed encodings, unknown/repeated
+keys and invalid values get a generic invalid-filter state. Never reflect
+raw hash text into the DOM, links, messages or commands; render filters
+from known controls or validated values only.
+
+Open links directly and use the same route parser on initial load and
+`hashchange`, including Back/Forward. User navigation or an applied filter
+adds a history entry; history traversal restores the route and filters
+without adding one. Discard responses for a previous route. Loading,
+invalid selectors and missing entities are distinct from an empty list.
+
 Show the installation and separate freshness/completeness badges. Offer
 `asOf` only on dated projections (spend through a message time, catalog
 terms at a date, plan episodes and tariff audit); label current-only
-sections such as live limits, host eligibility, recommendations and transfer
-status separately. A retrospective event-time filter uses facts known at
-read time; only a labelled tariff projection with a clock answers "what
-was known then." Show period bounds and clocks on these views. Device
+sections such as the latest saved quota observation, host eligibility,
+recommendations and transfer status separately. A retrospective event-time
+filter uses facts known at read time; only a labelled tariff projection
+with a clock answers "what was known then." Show period bounds and clocks
+on these views. Device
 filters apply to device-scoped contributions only, never provider account
 windows. Section/detail links use parameters inside the same hash, e.g.
-`#/status?section=catalog&id=…`. Detail pages have breadcrumbs; list
-filters survive Back. Loading and not-found are distinct from empty data.
+`#/status?section=catalog&id=…`. Detail pages have breadcrumbs.
 No modal may be the only way to reach data; a modal is always escapable
 with Escape and focus returns to its trigger.
 
@@ -250,29 +288,28 @@ where, navigation, accessibility. The DTO rules in §4 apply to all of them.
 
 ### F1. Quota and spend report
 
-**Purpose.** Explain remaining quota now, and the cost and coverage of
-recorded usage through a chosen date.
+**Purpose.** Show quota at the time it was observed, and explain the cost
+and coverage of recorded usage through a chosen date.
 
 **Data and source.**
 
 - Standalone v1 reads persisted `residual_observation` + `residual_window`
   (scope, used percent, reset, status, observed time): show the latest
-  observation as such and keep historical observations separately. These
-  rows carry no gate decision or host workspace identity. If a passive
-  same-server indicator feed becomes available, project `QuotaIndicatorState`
-  as its own block; do not call today's recovery-capable RPC or poll host
-  limits for the standalone app (§2.2). Without a passive feed, show used
-  percent at the stored observation time; any remaining bound is for that
-  observation, never live state.
+  observation at its stored timestamp and keep history separately. Any
+  remaining bound is for that observation. There is no live quota, gate
+  decision, strategy advice or host-limits fallback. These rows do not
+  establish host workspace identity.
 - Computed share and reconciliation: selected facts and their own Go
   snapshots plus denominators as resolved in F4. Exclude partial and
   `fallback_assumption` facts from share; expose missing contributors instead
   of treating them as zero. Compare like account/window scope only. Core's
   ±2 pp comparison is against the reported percent, not distance to the
-  floor interval; with incomplete coverage show `provisional` without a
-  verdict. If account linkage is unverified, don't compute drift; show
-  separately scoped values and the reason. Without an observation, show
-  only the computed side.
+  floor interval. A verdict requires independent proof of full account
+  coverage and complete share inputs for the same account and window.
+  Standalone v1 is always `provisional` without independent coverage
+  evidence, with no verdict. If account/window linkage is unverified,
+  show the separately scoped values and reason, without calculating drift.
+  Without an observation, show only the computed side.
 - Spend: reuse `listPricedFacts` selection (revision, fork, supersession
   and generation guards); do not sum raw `msg_cost` rows. Break down by
   interval, model, provider and pricing basis (`at_time`,
@@ -285,7 +322,7 @@ recorded usage through a chosen date.
   in the fact detail (one date + provenance label if resolved); give the CLI
   command as text for the operator's audit.
 
-**Sections.** "Now" (last observed windows, reset, age), "Reconcile" (computed
+**Sections.** "Last observation" (windows, reset, age), "Reconcile" (computed
 vs reported percent, with range and verdict only when supported),
 "Spend" (period selector, basis split, full/partial split, unknown lines),
 "Per model" (share contributors), "Coverage" (device fingerprints with
@@ -294,28 +331,23 @@ local/imported origin, complete or not; an incomplete sum is provisional).
 **States.**
 
 - *Empty*: valid sidecar with no facts → "No priced usage yet"; no stored
-  residual → "No provider observation recorded". Show data-producing CLI
-  commands (`ingest`, `price`, `sync`) as text.
-- *Partial*: some facts partial or some windows blind → each affected block
-  shows `partial`; the spend block shows `known subtotal` + unknown list;
-  no strategy advice from incomplete quota inputs. Partial spend by itself
-  does not alter a separately sourced indicator.
-- *Stale*: mark observations by their source's TTL, when known, and show
-  the age and any passed reset. For a passive indicator, apply
-  `indicatorView`'s hard-stale, reset and no-reset TTL rules and the
-  existing advisory precedence (hard stale, partial blind, soft stale, no
-  live window). Timestamped observations may still appear in history.
-  Standalone v1 shows data notices only, without composer strategy advice.
+  residual → "No provider observation recorded". Live quota/host limits
+  have no source. Show data-producing CLI commands (`ingest`, `price`,
+  `sync`) as text.
+- *Partial*: mark any block with usable facts and missing dimensions or
+  windows `partial`; spend shows `known subtotal` and unknown dimensions.
+- *Stale*: show observation age and passed resets; apply a source TTL only
+  when known. History may still show the observed numbers at their time.
 - *Error*: sidecar missing/unreadable or unsupported layout → distinct
   actionable diagnostics. The app does not fetch usage, so provider 401/403
   is only an audit notice if a stored source reports it.
 
 **Permissions.** Read-only.
 
-**Where.** Standalone web app (`/quota`, `/spend`). The pill keeps only the
+**Where.** Standalone web app (`#/quota`, `#/spend`). The pill keeps only the
 compact version.
 
-**Navigation.** From `/quota` window rows to the matching residual
+**Navigation.** From `#/quota` window rows to the matching residual
 observation and to `#/status?section=catalog`; from spend rows to fact
 details (provenance, lines, unknown dimensions); from model rows to the
 model card.
@@ -357,8 +389,8 @@ alongside clearly marked current host status and recommendation evidence.
 - Host-allowed: true / false (`not_in_host_catalog`) / unreported. Show
   it first, independently of price or outcome rows, only from the same
   server's actual host catalog for the applicable context. Standalone v1
-  reports unreported unless a passive matching host catalog is supplied;
-  do not apply today's host data to a historical state.
+  has no host catalog input and reports unreported; a future adapter must
+  not apply today's host data to a historical state.
 - Recommendation: the current core status (`advise`, `shadow`, `denied`),
   success rate, sample counts, manual/automatic split, untagged failures and
   `noPositiveEvidence`. If host eligibility is unreported, show the ranking
@@ -383,8 +415,8 @@ labelled with its date; its age today alone does not make the era unknown.
 
 **Where.** Standalone web app; deep link from F1 and F3.
 
-**Navigation.** `/models/:provider/:model?asOf=…`; links to snapshot detail
-in `/status`, to rules scoped to this model, and to the matching recommend
+**Navigation.** `#/models/:provider/:model?asOf=…`; links to snapshot detail
+in `#/status`, to rules scoped to this model, and to the matching recommend
 group.
 
 **Accessibility.** Rate ladder as a table with kind/unit/tier columns;
@@ -474,8 +506,8 @@ an empty plan or silently substitute an assumed grid.
 
 **Where.** Standalone web app; the pill menu shows the compact windows.
 
-**Navigation.** `/plan`; links to each episode's facts in `/spend`, to
-`/status` for residual observations.
+**Navigation.** `#/plan`; links to each episode's facts in `#/spend`, to
+`#/status` for residual observations.
 
 **Accessibility.** Timeline as an ordered list with dates in text; tables
 with captions; "estimated" always a word, not a color.
@@ -546,12 +578,15 @@ export, and read an import report, while keeping the actual operation in the
 CLI.
 
 **Data and source.** Existing export projection and envelope builder;
-optionally an envelope file and a saved CLI success report explicitly
-selected by the operator at launch on the server. These read-only inputs
-are new forms plumbing. The browser never supplies a filesystem path,
-uploads a file or receives envelope bytes or raw stdout/stderr. Link to
-current archive/verification status in F5/F3; the CLI counts are not a
-per-item trust report.
+optionally an envelope and saved CLI success report. Only the operator
+selects these artifacts at server launch, from a configured allowlist or
+within a configured directory. Resolve the selection on the server and
+reject files outside the allowed set, including links that resolve outside
+it. These read-only inputs are new forms plumbing. The browser cannot
+browse the directory, select a file, send a path or upload bytes; it sees
+generic or explicitly allowlisted display labels and projected metadata,
+never raw filenames, envelope bytes or stdout/stderr. Link to archive and
+verification status in F5/F3; the CLI counts are not a per-item trust report.
 
 **Sections.** Export preview: build a candidate v3 envelope in memory from
 one read snapshot. Show its device fingerprint, per-entity counts, cursor,
@@ -560,10 +595,15 @@ later CLI export can differ in time or data. The command template is
 `modeltally export --out <file>` with the server's `--sidecar`/`--db`
 placeholders. No download or file write.
 
-Import preview: show the supplied envelope's allowlisted header and counts,
-and verify supported version, shape and checksum without importing. This
-does not validate conflicts against the sidecar or predict the result. Show
-the `modeltally import --file <file>` template (there is no CLI dry-run).
+Import preview: parse the outer shape and integer `schemaVersion`, refuse
+unsupported versions first, then validate the supported header and
+payload shape. Both v2 and v3 require `payloadChecksum` (64 lowercase
+hex digits from the CLI). A missing or malformed checksum is invalid
+metadata; a correctly shaped checksum that does not verify is a checksum
+mismatch. Use `verifyExportEnvelope` after these checks, then show the allowlisted
+header and counts. This check does not import, validate conflicts against
+the sidecar or predict the result. Show the CLI template
+`modeltally import --file <file>` (there is no CLI dry-run).
 For a supplied CLI success report, show source device, cursor, inserted
 counts and any `_dropped_existing_snapshot` counts; do not infer missing
 deduplication counts or tie the report to a preview solely by cursor or
@@ -578,9 +618,10 @@ Without an initialized device id, counts can still be known but no
 export candidate or checksum is available.
 *Stale*: artifacts are point-in-time; label their time or show it unknown
 and re-read to refresh the candidate, never imply that it matches a later
-export. *Error*: unreadable or malformed artifact, bad checksum, unsupported
-version or unsafe header timestamp are distinct. FK, timestamp and content
-conflict failures from the actual import belong to the CLI; the preview
+export. *Error*: unreadable or malformed artifact, missing/malformed checksum,
+checksum mismatch, unsupported version and unsafe header timestamp are
+distinguishable. FK, row timestamp and content conflict failures from
+the actual import belong to the CLI; the preview
 does not claim those checks passed.
 
 **Permissions.** The GUI performs no file write and no import. Export and
@@ -589,7 +630,7 @@ above.
 
 **Where.** Standalone web app.
 
-**Navigation.** `/transfer`; links from `/status` and `/rules`.
+**Navigation.** `#/transfer`; links from `#/status` and `#/rules`.
 
 **Accessibility.** Counts use a captioned table and a summary; checksum or
 validation states have text, IDs wrap, and copy controls state what they copy.
@@ -607,6 +648,7 @@ The contract is versioned and dependency-free, in the spirit of
 ```ts
 type Completeness = "known" | "partial" | "unknown";
 type Freshness = "fresh" | "may_be_stale" | "stale" | "unknown" | "not_applicable";
+type MessageParams = Readonly<Record<string, string>>; // closed shape per code
 
 interface ViewEnvelope<T> {
   readonly v: 1;
@@ -630,31 +672,56 @@ interface ViewEnvelope<T> {
   readonly provenance: Provenance;
   readonly data?: T;                    // required for known/partial; forbidden for unknown
   readonly unknown?: readonly UnknownDimension[]; // nonempty for partial/unknown
+  // Required only for a failed request, read or validation at this scope.
   readonly error?: { readonly code: ErrorCode; readonly messageKey: string };
+}
+
+interface UnknownDimension {
+  readonly code: DimensionCode;
+  readonly reason: UnknownReasonCode;
+  readonly messageKey: string;
+  readonly params?: MessageParams;
 }
 
 interface Notice {
   readonly code: NoticeCode;
   readonly severity: "info" | "warning" | "danger";
   readonly messageKey: string;
-  readonly params?: Readonly<Record<string, string>>;
+  readonly params?: MessageParams;
 }
 ```
 
 Rules:
 
 - Compose independent sections with the same envelope so an unknown price
-  cannot hide a known host restriction. A `known` empty list is valid only
-  after a successful scoped read. A `partial` result carries the usable
-  projected fields plus nonempty missing dimensions (e.g. `rate`,
-  `denominator`, `coverage`, `host_catalog`, `provider_window`); an `unknown`
-  result omits `data` entirely. Missing fields are omitted, not encoded as
-  zero, `false` or empty strings.
-- Use closed error/notice/dimension codes and localized message keys. A
-  failed whole read is `unknown` with a safe error (e.g. `sidecar_missing`,
-  `unsupported_layout`, `busy`); an isolated failure belongs on its section
-  and makes a containing result partial if other sections are usable.
-  Staleness, absent inputs and source mismatch are distinct from I/O errors.
+  cannot hide a known host restriction. `known` carries `data` and omits
+  `unknown` and `error`; a `known` empty list requires a successful scoped
+  read. `partial` carries usable `data` and nonempty `unknown`; `unknown`
+  carries nonempty `unknown` and omits `data`. Each `unknown` entry gives
+  the affected dimension and a reason. Missing values are omitted, never
+  encoded as zero, `false` or empty strings.
+- Use `error` only when the request, read or validation fails for the
+  envelope's scope: return `unknown`, with `unknown[]` naming the affected
+  dimension and reason `request_failed`, plus the specific `error.code`.
+  An isolated failure has its own section envelope; if other sections are
+  usable, the containing result is `partial` without a top-level `error`.
+  Missing evidence, absent inputs (e.g. no live quota source), or
+  incomparable observations use `unknown[]` without `error`. Staleness
+  changes `freshness`; it does not erase a historical observation. If a
+  future live projection loses a usable input to expiry, its live measure
+  is unknown without an I/O error.
+- `DimensionCode`, `UnknownReasonCode`, `NoticeCode` and `ErrorCode` are
+  closed v1 sets declared per resource in the DTO contract. Examples:
+  dimensions `view`, `rate`, `denominator`, `coverage`, `host_catalog`,
+  `provider_window`; reasons `not_recorded`, `no_source`,
+  `insufficient_evidence`, `incomparable_scope`, `request_failed`;
+  notices `coverage_provisional`, `snapshot_archived`; errors
+  `invalid_selector`, `not_found`, `sidecar_missing`, `unsupported_layout`,
+  `busy`, `artifact_checksum_invalid`, `artifact_checksum_mismatch`,
+  `artifact_version_unsupported`. Each code maps to a fixed localized
+  message key and allowlisted parameter names and value types (§4.5).
+  Server emits only registered combinations; clients handle unknown codes
+  with a generic local message, without reflecting inputs or server text.
 - Timestamps are safe integer UTC milliseconds. `asOfMs` is the view's
   reference time; `generatedAtMs` is when it was read. Label separate
   event/observed and record/accept times where applicable. Compute freshness
@@ -665,7 +732,9 @@ Rules:
 - `coverage.complete` is relative to the named measurement scope.
   Account coverage is not proven by a device list, a plan episode, a
   matching `account_scope` string or the absence of an ingest error.
-  Without independent coverage evidence v1 reconciliation is provisional.
+  Without independent full-coverage evidence for the account/window
+  comparison, standalone v1 sets account coverage incomplete, marks the
+  comparison `provisional` and omits the verdict.
 
 ### 4.2 Values
 
@@ -675,7 +744,12 @@ type SignedScaledInt = string; // ScaledInt or /^-[1-9][0-9]*$/
 
 type Amount =
   | { readonly unit: "subscription_USD_micros_per_month" | "balance_USD_micros" |
-      "allowance_units" | "go_denominator_USD_micros"; readonly value: ScaledInt }
+      "go_denominator_USD_micros"; readonly value: ScaledInt }
+  | { readonly unit: "allowance_units"; readonly value: ScaledInt;
+      readonly planVersionId: string; readonly quantityUnit: TokenUnit;
+      readonly kind: TokenKind }
+  | { readonly unit: "allowance_units"; readonly value: ScaledInt;
+      readonly planVersionId: string; readonly quantityUnit: "plan_points" }
   | { readonly unit: "list_USD_micros_per_million"; readonly perUnit: TokenUnit;
       readonly value: ScaledInt }
   | { readonly unit: "exact_scaled_usd"; readonly value: ScaledInt };
@@ -699,10 +773,15 @@ Rules:
   USD-micros equivalent for quota share, never spend or balance.
   `exact_scaled_usd` divides by 10^10 to give USD micros; display that
   conversion with the core's half-even rounding and keep the exact string
-  copyable. List rates carry the exact `TokenUnit` from `domain/tokens.ts`.
-  Allowance amounts belong to a specified plan; no implicit conversion or
-  summing across plans. Derived quota share and list-USD equivalents keep
-  their basis, never becoming stored spend.
+  copyable. List rates and any usage-denominated allowances carry the
+  exact `TokenUnit` from `src/domain/tokens.ts` (e.g. `tokens`, `seconds`,
+  `items`, `character`); allowances also distinguish `TokenKind` for
+  usage dimensions. `plan_points` means points explicitly defined by that
+  plan version. Require the same quantity unit, kind where applicable and
+  plan version before adding allowances; never conflate `second` with
+  `seconds` or infer points from Go's percent caps or USD denominators.
+  If the unit is not known, omit the amount. Derived quota share and
+  list-USD equivalents keep their basis, never becoming stored spend.
 - The server converts source percentage numbers (thresholds, caps,
   observations) to scaled strings using the respective core/source
   convention. Scope and meaning stay with the measure: used, remaining
@@ -774,8 +853,10 @@ origins for that device; otherwise do not infer a transport history.
    interval. A stored scaled integer alone may not establish floor
    semantics. The indicator remaining value is an **upper bound**; the UI
    says "upper bound", not "exactly".
-4. `host-limits` data is labelled as a display-only approximation and never
-   presented as a gate decision.
+4. A future passive `host-limits` projection preserves `source` and
+   `reason`, labels the values as a display-only approximation, and treats
+   the adapter's answer time as distinct from provider observation time.
+   The v1 app emits neither a `host-limits` block nor a gate decision.
 5. A model outside the host catalog is shown as host-restricted before any
    ModelTally privacy or ranking information.
 6. A snapshot that is untrusted/archived, or a rule that is
@@ -808,19 +889,21 @@ origins for that device; otherwise do not infer a transport history.
 - Never send prompt or response text, source session identifiers or
   titles, filesystem paths, raw JSON or payload bodies, reasons/reactions
   written as free text, credentials, cookies, HMAC data, auth headers or
-  source URL query strings. Apply this also to command copy, links and
-  diagnostics. Render labels as plain text; command strings come from fixed
-  templates with validated ids and placeholders for private paths. Do not
-  expose arbitrary filenames from imported metadata or server launch
-  arguments.
+  source URL query strings. This applies to DTOs, rendered pages, copied
+  commands, links, diagnostics and notice params. Render labels as plain
+  text; command strings come from fixed templates with validated ids and
+  generic placeholders. Path details are available to the operator in
+  launch configuration only. F6 artifact labels follow §3 F6.
 - The v1 read API uses the `/api/v1` prefix with GET resources `quota`,
   `spend`, `models`, `models/:provider/:model`, `plan`, `rules`,
   `rules/:id`, `status`, and `transfer`. Lists can be queried by supported
   filter and bounded page; status and spend details use typed section/id
-  selectors. Reject unknown or malformed selectors without echoing them.
-  Missing entities are not-found, distinct from an empty collection;
-  mismatched DTO major versions fail closed. No endpoint accepts a path,
-  SQL, command/flags, or arbitrary export/import bytes.
+  selectors. Validate names, presence, bounds, syntax and allowed values
+  on the server even for directly constructed requests; reject unknown or
+  malformed selectors without echoing them. Missing entities are not-found,
+  distinct from an empty collection; mismatched DTO major versions fail
+  closed. No endpoint accepts a filesystem path, SQL, command/flags or
+  arbitrary export/import bytes.
 - The API cannot run writes. Command templates direct the local operator
   to the CLI on the owning server, with explicit `--sidecar` and `--db`
   placeholders and existing command-specific checks.
@@ -833,12 +916,13 @@ Deliver a read-only forms application with the DTO contract above:
 
 1. Serve the nine routes in §2.3 for one sidecar, using read-only database
    access and the loopback transport in §2.2.
-2. Reuse core contracts and helpers (`QuotaIndicatorState` for a passive
-   feed when available, `computeHostRecommendations`, `buildTariffReport`,
-   `reconcileWindows`, `windowPace`, `comparePlanEras`, the priced-facts,
-   snapshot and export readers). Project them on the server without using
-   a side-effecting RPC or command. No forms request fetches provider data,
-   resolves keys, re-evaluates the gate or reprices stored facts.
+2. Reuse `computeHostRecommendations`, `buildTariffReport`,
+   `reconcileWindows`, `windowPace`, `comparePlanEras`, the priced-facts
+   and snapshot readers, and the export/verification helpers. Project them
+   on the server without a side-effecting RPC or command. No forms request
+   fetches provider data, resolves keys, re-evaluates the gate or reprices
+   stored facts. F1 uses persisted quota observations; passive
+   `QuotaIndicatorState` projections are for a future adapter only.
 3. Render every value through the §4 rules: strings for money/percent,
    explicit provenance, partial/unknown never known, no raw text/secrets.
 4. Keep writes in the CLI: `tariff approve`, `catalog trust`, `plan set`,
@@ -861,11 +945,13 @@ history. F4 only projects the existing labelled window pace estimate.
 Global:
 
 - G1. Every DTO value of money or percent is a string with a unit; a test
-  rejects `typeof value === "number"` for those fields.
-- G2. Every partial response has nonempty `unknown` and no incomplete
-  measure is named `total` (a fully known sample count may be).
-  Every unknown response has a reason and no `data`; a successful empty
-  list is distinguishable from either.
+  rejects numeric values and allowance amounts missing their quantity unit,
+  plan version or applicable kind.
+- G2. Every partial response has usable `data` and nonempty `unknown`; no
+  incomplete measure is named `total`. Every unknown response has nonempty
+  `unknown[]` with a reason for each dimension and omits `data`. Only
+  failed requests, reads and validations have `error`, alongside reason
+  `request_failed`. A successful empty list is `known`.
 - G3. Each measure has explicit or applicable inherited provenance.
   Removing a required pricing snapshot makes a rate/share unknown, not
   zero; a stored exact cost can remain known with unavailable snapshot
@@ -873,26 +959,38 @@ Global:
 - G4. DTOs, rendered pages and copied commands obey §4.5. A hostile
   fixture covers raw text, paths, credentials, source URL queries, nested
   JSON and unexpected identifiers/notice params, including error paths.
-- G5. `host-limits` keeps its source and reason end to end; a renderer test
-  asserts the approximation label.
-- G6. When the relevant host catalog is supplied, a model outside it
+- G5. Standalone v1 reports "No source" for host limits and does not
+  synthesize `host-limits`. With a future passive input or a DTO fixture,
+  the projection preserves `source: "host-limits"` and
+  `reason: "host_limits_unjudged"`, and the renderer labels it as an
+  approximation.
+- G6. Standalone v1 shows host eligibility as unreported. When a future
+  adapter or fixture supplies the relevant host catalog, a model outside it
   appears host-restricted even on an empty model card; ModelTally privacy
-  never upgrades it. An unavailable catalog yields unreported.
+  never upgrades it.
 - G7. Untrusted snapshots and unverified rules are never styled as active;
   an archived snapshot card says "archived".
-- G8. Hard-stale or reset-expired windows never show a live remaining
-  number. A passive indicator, if rendered, obeys the precedence in
-  `pill-advisory-hint.md` and does not invent composer context.
+- G8. Standalone v1 never shows live remaining quota or strategy advice;
+  it shows only timestamped quota observations, with passed resets and
+  staleness indicated. For a future passive indicator projection or
+  fixture, `indicatorView` governs hard-stale, reset and no-reset TTL
+  handling; advice, if rendered, follows
+  [pill-advisory-hint.md](pill-advisory-hint.md) without inventing composer
+  context.
 - G9. The app binds to loopback only, rejects foreign Host/Origin and
   cannot trigger an outbound call, including through a recovery handler.
-  A server switch in any host adapter cannot show late data from the old
+  A server switch in a future host adapter cannot show late data from the old
   sidecar.
 - G10. Unsupported database layout produces a clear error and no migration
   UI.
 - G11. All routes are keyboard reachable, have one `h1`, landmark regions,
   visible focus, and pass WCAG 2.2 AA contrast; status is never color-only.
+  Deep links and Back/Forward restore valid selectors; invalid ones are
+  rejected without rendering their raw values.
 - G12. Read endpoints are GET only. Assert no write route exists and that
   reads cannot create/update a database, invoke commands or write files.
+  Direct API requests with malformed selectors fail safely even without
+  browser validation.
 - G13. Every view that aggregates device-scoped rows carries `coverage` and
   `provenance.devices` with one entry per known contributing installation
   (unknown attribution is explicit); an attributable imported row keeps its
@@ -903,9 +1001,12 @@ Per form:
 
 - F1: a partial fact shows `knownSubtotal` plus unknown dimensions and
   contributes no quota share. The reconciliation row shows a range only
-  with floor evidence, and a ±2 pp verdict only for a comparable window
-  with complete scope and share inputs; otherwise show a provisional or
-  unavailable comparison. No live remainder after reset or hard staleness.
+  with floor evidence. A ±2 pp verdict requires independently proven full
+  coverage, comparable account/window scope and complete share inputs.
+  Without independent proof, a v1 comparison is always `provisional`
+  and contains no verdict, even if the device list looks complete; without
+  comparable scope it shows separate values and no drift. Stored residuals
+  are always labelled with their observation time.
 - F2: free/paid/unknown is evaluated at the as-of date from the snapshot in
   effect; missing privacy attributes are listed and the classifier's group is
   rendered with the applied level (`UNK` denied by default); an ambiguous
@@ -922,8 +1023,11 @@ Per form:
   panel separates this installation from imported devices and marks local
   labels.
 - F6: v3 preview shows fingerprint, counts, capture time and candidate
-  checksum. The read-only verifier accepts a valid v2 or v3 artifact,
-  refuses v4 and reports bad checksums without implying import success.
+  checksum. Only operator-selected launch artifacts from the allowed set
+  can be read; DTOs and pages expose neither paths nor unapproved names.
+  The verifier accepts valid v2 and v3 with checksums, refuses v4 separately
+  from a missing/malformed checksum or a checksum mismatch, and does not
+  imply import success.
   A supplied report names the source device and reported counts; invoked
   separately, CLI import leaves new snapshots archived and newly imported
   active rules unverified.
