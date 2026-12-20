@@ -187,8 +187,8 @@ function isBatchOnly(node: unknown): boolean {
   let required = false;
   for (const [key, value] of Object.entries(node)) {
     if (key === "batch") {
-      if (value === true) required = true;
-      else if (value !== false) return false;
+      if (value === true || (isRecord(value) && value["equals"] === true)) required = true;
+      else if (value !== false && !(isRecord(value) && value["equals"] === false)) return false;
     } else if (key === "all") {
       if (isBatchOnly(value)) required = true;
     } else if (key === "any") {
