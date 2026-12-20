@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { asDeviceId, asUlid, createUlid } from "../../src/domain/identity.js";
 import { OpencodeDbReader } from "../../src/adapters/opencode-db/reader.js";
@@ -27,7 +27,7 @@ const WED_NOON = Date.UTC(2026, 0, 7, 12);
 const DEVICE = asDeviceId(createUlid(FETCHED_AT, new Uint8Array(10).fill(7)));
 
 function tmpRoot(): string {
-  return mkdtempSync(join(tmpdir(), "modeltally-partial-"));
+  return makeTempDir("modeltally-partial-");
 }
 
 function loadSnapshot(opts?: {

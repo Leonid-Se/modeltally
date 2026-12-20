@@ -1,16 +1,15 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { resolveGoUsageApiKey } from "../../src/adapters/usage/key.js";
 import { DEFAULT_GO_USAGE_URL } from "../../src/adapters/usage/go-usage.js";
 import { cacheIdentityEquals } from "../../src/core/quota-gate.js";
 
 function dbWithCredential(label: string, token: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "modeltally-key-"));
+  const dir = makeTempDir("modeltally-key-");
   const path = join(dir, "opencode.db");
   const db = new DatabaseSync(path);
   db.exec(

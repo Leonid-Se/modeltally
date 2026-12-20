@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import {
   nextObserverPollMs,
@@ -288,7 +287,7 @@ describe("observer core contract", () => {
 
 describe("observer lease in the sidecar", () => {
   test("fence is monotonic, contention respected and stale publish rejected", () => {
-    const root = mkdtempSync(join(tmpdir(), "modeltally-observer-"));
+    const root = makeTempDir("modeltally-observer-");
     const opened = openSidecar(join(root, "sidecar.db"), { create: true });
     try {
       const now = Date.now();

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { makeTempDir } from "../helpers/temp.js";
 
 import { asDeviceId, createUlid } from "../../src/domain/identity.js";
 import { OpencodeDbReader } from "../../src/adapters/opencode-db/reader.js";
@@ -55,7 +55,7 @@ function fullLinesJson(exact: bigint, count: bigint = exact, rate: bigint = 1n):
 }
 
 function tmpRoot(): string {
-  return mkdtempSync(join(tmpdir(), "modeltally test-"));
+  return makeTempDir("modeltally test-");
 }
 
 function seedMessages(db: DatabaseSync): void {
