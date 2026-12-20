@@ -170,7 +170,9 @@ function buildIdentitySection(
     const isLocal = d.deviceId !== undefined && d.deviceId === inputs.deviceId;
     devices.push({
       ...(d.deviceId !== undefined ? { deviceId: d.deviceId } : {}),
-      origin: isLocal ? "local" : "imported",
+      // The unattributed aggregate row (no device id) keeps its real
+      // counts from the facade; zero counts are never fabricated here.
+      origin: d.deviceId === undefined ? "unknown" : isLocal ? "local" : "imported",
       ...(d.deviceId !== undefined && !isLocal ? { sourceDeviceId: d.deviceId } : {}),
       ...(d.deviceId !== undefined && labels[d.deviceId] !== undefined
         ? { localLabel: labels[d.deviceId] } : {}),
@@ -180,12 +182,6 @@ function buildIdentitySection(
       launches: countOf(d.launches),
       ...(safeMs(d.firstActivityMs) ? { firstActivityMs: d.firstActivityMs } : {}),
       ...(safeMs(d.lastActivityMs) ? { lastActivityMs: d.lastActivityMs } : {}),
-    });
-  }
-  if (inputs.unattributedActivity) {
-    devices.push({
-      origin: "unknown",
-      revisions: countOf(0), facts: countOf(0), outcomes: countOf(0), launches: countOf(0),
     });
   }
   devices.sort((a, b) =>
@@ -227,8 +223,6 @@ function buildIdentitySection(
   }));
 }
 
-const INGEST_FLAG_KEYS = ["changed", "deleted", "inserted", "updated", "resynced", "full_resync"] as const;
-
 function buildIngestSection(
   nowMs: number,
   inputs: StatusReadInputs,
@@ -236,28 +230,16 @@ function buildIngestSection(
   if (inputs.ingest === undefined) {
     return unknownSection([makeUnknown("ingest", "not_recorded")], opts(nowMs));
   }
+  // Change flags are not stored (change_json is a source fingerprint
+  // and stays server-side): never projected, never faked.
   const ing = inputs.ingest;
-  let flags: string[] | undefined;
-  let invalid = false;
-  if (ing.changeJson !== undefined) {
-    try {
-      const parsed = JSON.parse(ing.changeJson) as Record<string, unknown>;
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
-      flags = INGEST_FLAG_KEYS.filter((k) => parsed[k] === true);
-    } catch {
-      invalid = true;
-    }
-  }
   const data: IngestStatusData = {
     ...(ing.cursorRowid !== undefined ? { cursorRowid: countOf(ing.cursorRowid) } : {}),
     ...(ing.watermarkMs !== undefined ? { watermark: String(ing.watermarkMs) } : {}),
     ...(safeMs(ing.updatedAtMs) ? { lastStateUpdateMs: ing.updatedAtMs } : {}),
     ...(safeMs(ing.lastFullResyncMs) ? { lastFullResyncMs: ing.lastFullResyncMs } : {}),
-    ...(flags !== undefined && flags.length > 0 ? { changeFlags: flags } : {}),
   };
-  return invalid
-    ? partialSection(data, [makeUnknown("ingest", "invalid_data")], opts(nowMs))
-    : knownSection(data, opts(nowMs));
+  return knownSection(data, opts(nowMs));
 }
 
 const OBS_STATUSES = ["success", "failed", "partial", "unavailable"] as const;
@@ -347,8 +329,16 @@ function buildObservationsSection(
       ? [makeNotice("payload_evicted", "warning", { count: String(evictedCount) })]
       : [],
   });
-  return skipped > 0
-    ? partialSection(data, [makeUnknown("observations", "invalid_data")], sectionOpts)
+  const unknowns = [
+    ...(skipped > 0 ? [makeUnknown("observations", "invalid_data")] : []),
+    // Bounded lists: an over-limit population is disclosed as
+    // partial, never presented as a complete known list.
+    ...(inputs.truncated.catalogObservations || inputs.truncated.interpretations ||
+        inputs.truncated.residualObservations
+      ? [makeUnknown("observations", "insufficient_evidence")] : []),
+  ];
+  return unknowns.length > 0
+    ? partialSection(data, unknowns, sectionOpts)
     : knownSection(data, sectionOpts);
 }
 
@@ -384,9 +374,15 @@ function buildRetentionSection(
       : [],
   });
   // Missing settings stay omitted (never zero) and are named unknown.
-  return hasSettings
-    ? knownSection(data, sectionOpts)
-    : partialSection(data, [makeUnknown("retention", "not_recorded")], sectionOpts);
+  // A truncated payload-expiry list is likewise partial, named here.
+  const unknowns = [
+    ...(hasSettings ? [] : [makeUnknown("retention", "not_recorded")]),
+    ...(inputs.truncated.payloadBlobs
+      ? [makeUnknown("retention", "insufficient_evidence")] : []),
+  ];
+  return unknowns.length > 0
+    ? partialSection(data, unknowns, sectionOpts)
+    : knownSection(data, sectionOpts);
 }
 
 function buildLaunchesSection(
@@ -405,11 +401,19 @@ function buildLaunchesSection(
       ...(safeMs(l.heartbeatAtMs) ? { heartbeatAtMs: l.heartbeatAtMs } : {}),
       ...(safeMs(l.closedAtMs) ? { closedAtMs: l.closedAtMs } : {}),
       ...(safeCode(l.refreshStatus) !== undefined ? { refreshStatus: safeCode(l.refreshStatus) } : {}),
+      // covered is a derived launch-authority judgment: only a
+      // client-part setup/launcher covers (null stays possible in
+      // the DTO for shapes that cannot decide, unused by v1 rows).
       covered: l.source === "client",
     }];
   });
-  return skipped > 0
-    ? partialSection({ launches }, [makeUnknown("launches", "invalid_data")], opts(nowMs))
+  const unknowns = [
+    ...(skipped > 0 ? [makeUnknown("launches", "invalid_data")] : []),
+    ...(inputs.truncated.launches
+      ? [makeUnknown("launches", "insufficient_evidence")] : []),
+  ];
+  return unknowns.length > 0
+    ? partialSection({ launches }, unknowns, opts(nowMs))
     : knownSection({ launches }, opts(nowMs));
 }
 
@@ -480,7 +484,34 @@ function buildCountsSection(
       { code: "pricing_attempts", count: countOf(inputs.pricingAttempts) },
     ],
   };
-  return knownSection(data, opts(nowMs));
+  // Counts aggregate device-scoped facts: carry coverage + device
+  // provenance here as well as on the identity section (G13).
+  const factDevices = new Set<string>();
+  let unattributed = false;
+  for (const f of inputs.facts) {
+    if (f.deviceId === undefined || String(f.deviceId) === "") unattributed = true;
+    else if (isOpaqueId(String(f.deviceId))) factDevices.add(String(f.deviceId));
+  }
+  const devicesIncluded = [...factDevices].sort();
+  return knownSection(data, opts(nowMs, {
+    coverage: {
+      scope: "selection",
+      devicesIncluded,
+      unattributed,
+      complete: !unattributed,
+    },
+    provenance: {
+      sourceKinds: ["sidecar"],
+      devices: [
+        ...devicesIncluded.map((id) => ({
+          deviceId: id,
+          origin: (id === inputs.deviceId ? "local" : "imported") as "local" | "imported",
+          ...(id !== inputs.deviceId ? { sourceDeviceId: id } : {}),
+        })),
+        ...(unattributed ? [{ origin: "unknown" as const }] : []),
+      ],
+    },
+  }));
 }
 
 /** All ten F5 sections; source/sidecar are owned by the facade. */

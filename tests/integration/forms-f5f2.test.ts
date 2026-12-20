@@ -67,6 +67,9 @@ describe("F5 data status", () => {
       assert.equal(obs.residualObservations.length, 1);
       const launches = summary.env.data.launches.data.launches;
       assert.equal(launches[0].covered, true);
+      // Non-client launches are explicitly uncovered (covered is a
+      // derived boolean in v1; null remains reserved in the DTO).
+      assert.ok(launches.some((l: any) => l.runId === "run-2" && l.covered === false));
       assert.equal(summary.env.data.sidecar.data.integrityCheck, "not_checked");
       assert.equal(summary.env.data.retention.data.payloadMaxBytes, "4096");
       assert.equal(summary.env.data.retention.data.payloadTtlMs, String(7 * 86_400_000));
@@ -156,7 +159,7 @@ describe("F2 model list and card", () => {
       assert.equal(list.status, 200);
       assertNoSecrets(list.body);
       const items = list.env.data.items.data;
-      assert.equal(items.length, 2);
+      assert.equal(items.length, 3);
       const byModel = new Map<string, any>(items.map((i: any) => [i.model, i]));
       assert.equal(byModel.get("model-a").era, "paid");
       assert.equal(byModel.get("model-b").era, "free");
@@ -244,6 +247,172 @@ describe("F2 model list and card", () => {
       asOfMs: NOW, generatedAtMs: NOW, provenance: { sourceKinds: ["sidecar"] },
     });
     assert.equal(validateViewEnvelope(env), true);
+  });
+});
+
+describe("F5/F2 acceptance fixes (round 3)", () => {
+  test("privacy demotionReasons come from the core reason; most_numerous is unknown source; no_snapshot is visible", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const plain = await startForms(sidecarPath);
+    try {
+      const card = await getJson(plain.started.origin, "/api/v1/models/opencode-go/model-a");
+      assert.deepEqual(card.env.data.privacy.data.demotionReasons,
+        ["untagged_requires_explicit_default"]);
+
+      const beforeAll = await getJson(plain.started.origin,
+        `/api/v1/models/opencode-go/model-a?asOf=${new Date(T0 - DAY).toISOString()}`);
+      assert.equal(beforeAll.env.data.privacy.data.group, "UNK");
+      assert.equal(beforeAll.env.data.privacy.data.classificationReason, "no_snapshot");
+    } finally {
+      await plain.started.close();
+      plain.readPort.close();
+    }
+
+    const layered = await startForms(sidecarPath, {
+      privacy: { groups: { "ZDR+": "deny" } },
+    });
+    try {
+      const cardC = await getJson(layered.started.origin, "/api/v1/models/opencode-go/model-c");
+      assert.equal(cardC.status, 200);
+      // ZDR- has no explicit layer; the most-numerous inference from
+      // the explicit ZDR+ deny tightens it, but that is not an owner
+      // declaration for this model: policySource stays unknown.
+      assert.equal(cardC.env.data.privacy.data.policySource, "unknown");
+      assert.equal(cardC.env.data.privacy.data.appliedLevel, "deny");
+    } finally {
+      await layered.started.close();
+      layered.readPort.close();
+    }
+  });
+
+  test("identity unattributed rows carry real counts, never fabricated zeros", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.recordOutcome(tx, {
+          id: "out-unattr" as never, recordedAtMs: NOW - 1000,
+          providerId: "opencode-go", modelId: "model-a", verdict: "failure",
+          source: "automatic", signal: "auto_steps",
+        });
+        opened.store.insertLaunch(tx, {
+          id: "launch-unattr", runId: "run-unattr", anchor: "setup",
+          source: "observer", launchedAtMs: NOW - 2000,
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/status?section=identity");
+      const devices = r.env.data.result.data.devices;
+      const unattributed = devices.find((d: any) => d.origin === "unknown");
+      assert.ok(unattributed !== undefined, "unattributed device row must exist");
+      assert.equal("deviceId" in unattributed, false);
+      assert.equal(unattributed.outcomes, "1");
+      assert.equal(unattributed.launches, "1");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("status lists over their bound are partial, never complete-known", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        for (let i = 0; i < 55; i++) {
+          opened.store.saveResidualObservation(tx, {
+            id: `resobs-${String(i).padStart(4, "0")}` as never,
+            accountScope: "opencode-go", kind: "observed",
+            observedAtMs: T0 + i * 1000,
+            payloadJson: JSON.stringify({
+              windows: [{ key: "monthly", percent: 1, status: "ok" }],
+            }),
+          });
+        }
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/status?section=observations");
+      assert.equal(r.status, 200);
+      assert.equal(r.env.data.result.completeness, "partial");
+      assert.ok(r.env.data.result.unknown.some((u: any) =>
+        u.code === "observations" && u.reason === "insufficient_evidence"));
+      assert.equal(r.env.data.result.data.residualObservations.length, 50);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("corrupt residual percent does not fail status sections with a 500", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        tx.execute(
+          "INSERT INTO residual_observation(id, account_scope, kind, observed_at, payload_json) VALUES ('res-garbage-1', 'opencode-go', 'observed', ?, '{}')",
+          [T0],
+        );
+        tx.execute(
+          "INSERT INTO residual_window(observation_id, window_key, percent_scaled, resets_at, status) VALUES ('res-garbage-1', 'monthly', 'garbage', NULL, 'ok')",
+          [],
+        );
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/status");
+      assert.equal(r.status, 200);
+      const observations = r.env.data.observations;
+      assert.ok(observations.data !== undefined);
+      const wins = observations.data.residualObservations[0].windows;
+      assert.equal(wins.length, 1);
+      assert.equal("usedPercent" in wins[0], false);
+      assert.equal(r.env.data.counts.completeness, "known");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("outer coverage and provenance.devices on status summary and model card (G13)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const summary = await getJson(started.origin, "/api/v1/status");
+      assert.ok(summary.env.coverage.devicesIncluded.includes(DEVICE));
+      assert.ok(summary.env.provenance.devices.some((d: any) =>
+        d.deviceId === DEVICE && d.origin === "local"));
+      const counts = await getJson(started.origin, "/api/v1/status?section=counts");
+      assert.ok(counts.env.data.result.coverage.devicesIncluded.includes(DEVICE));
+
+      const card = await getJson(started.origin, "/api/v1/models/opencode-go/model-a");
+      assert.ok(card.env.coverage.devicesIncluded.includes(DEVICE));
+      assert.ok(card.env.coverage.devicesIncluded.includes(DEVICE2));
+      assert.ok(card.env.provenance.devices.length >= 2);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
   });
 });
 

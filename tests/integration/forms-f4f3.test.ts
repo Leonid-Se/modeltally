@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { T0, DAY, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { T0, DAY, DEVICE, PLAN_ID, PV1, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 
 describe("F4 plan, windows and limits", () => {
   test("episodes, gaps, plan windows with pace, denominators, eras", async () => {
@@ -191,6 +191,17 @@ describe("F3 rules and approval", () => {
           ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
           evidenceJson: "[]", status: "imported_unverified",
         });
+        // A non-active superseder changes the derived state but must
+        // not block approval eligibility (only an active one does).
+        opened.store.insertRuleAssertion(tx, {
+          id: "rule-imported-0002", category: "multiplier",
+          scopeJson: JSON.stringify({ providerId: "opencode-go", modelId: "model-a" }),
+          valueJson: JSON.stringify({ factorScaled: 6000 }),
+          effectiveFromMs: T0, recordedAtMs: T0, acceptedAtMs: T0 + 6,
+          supersedes: RULE_IMPORTED,
+          ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+          evidenceJson: "[]", status: "imported_unverified",
+        });
       });
     } finally {
       opened.database.close();
@@ -202,10 +213,174 @@ describe("F3 rules and approval", () => {
       assert.equal(r.env.data.value.data.factorScaled, "5000");
       assert.equal(r.env.data.value.data.when.op, "eq");
       assert.equal(r.env.data.value.data.rateOverrides[0].usdMicrosPerMillionTokens, "123");
+      assert.equal(r.env.data.derived.superseded, true);
       assert.ok(r.env.data.approvalCommand.includes(`--rule ${RULE_IMPORTED}`));
       assert.ok(r.env.data.approvalDryRunCommand.includes("--dry-run"));
       assert.ok(r.env.data.approvalCommand.includes("<sidecar>"));
       assert.equal(r.body.includes(root), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+});
+
+describe("F4/F3 acceptance fixes (round 3)", () => {
+  function seedPlanVersion(path: string, windowsJson: string, price: string): void {
+    const opened = openSidecar(path, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        tx.execute("INSERT INTO plan(id, provider_id, tier_key) VALUES (?, 'opencode-go', 'go')", [PLAN_ID]);
+        tx.execute(
+          `INSERT INTO plan_version(plan_id, id, version, monthly_price_usd_micros,
+             effective_from, tier_key, windows_json, kind, effective_to, denominators_json)
+           VALUES (?, ?, 1, ?, ?, 'go', ?, 'subscription', NULL, NULL)`,
+          [PLAN_ID, PV1, price, T0, windowsJson],
+        );
+      });
+    } finally {
+      opened.database.close();
+    }
+  }
+
+  test("structurally broken window spec (valid JSON) invalidates the block; no derived grid appears", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedPlanVersion(sidecarPath, '[{"key":123}]', "1000000");
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const plan = await getJson(started.origin, "/api/v1/plan");
+      assert.equal(plan.status, 200);
+      assert.equal(plan.env.data.windows.completeness, "unknown");
+      assert.equal(plan.env.data.windows.data, undefined);
+      assert.ok(plan.env.data.windows.unknown.some((u: any) =>
+        u.code === "plan" && u.reason === "invalid_data"));
+      assert.equal(plan.body.includes("derived_from_provider_resetsAt"), false);
+      assert.equal(plan.env.data.episodes.data.length, 1);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("broken monthly price is omitted (never a free 0); valid windows stay plan basis", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedPlanVersion(
+      sidecarPath,
+      JSON.stringify([{
+        key: "rolling", kind: "fixed", lengthMs: 18_000_000, anchorMs: T0, capPercent: 20,
+      }]),
+      "not-a-price",
+    );
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const plan = await getJson(started.origin, "/api/v1/plan");
+      assert.equal(plan.status, 200);
+      const episode = plan.env.data.episodes.data[0];
+      assert.equal("price" in episode, false);
+      assert.equal(plan.env.data.episodes.completeness, "partial");
+      assert.equal(plan.env.data.windows.data[0].basis, "plan");
+      assert.equal(plan.body.includes("derived_from_provider_resetsAt"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("rules page cursor walks all rows; garbage cursor is invalid_selector without echo", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        for (let i = 0; i < 55; i++) {
+          opened.store.insertRuleAssertion(tx, {
+            id: `rule-page-${String(i).padStart(4, "0")}`,
+            category: "multiplier",
+            scopeJson: "{}", valueJson: "{}",
+            recordedAtMs: T0, acceptedAtMs: T0,
+            ruleFormat: "vendor.unknown.v9", interpreterStamp: "test-v9",
+            evidenceJson: "[]", status: "active",
+          });
+        }
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const page1 = await getJson(started.origin, "/api/v1/rules");
+      assert.equal(page1.status, 200);
+      assert.equal(page1.env.data.items.data.length, 50);
+      assert.ok(typeof page1.env.data.nextPage === "string" && page1.env.data.nextPage.length > 0);
+      const page2 = await getJson(started.origin,
+        `/api/v1/rules?page=${encodeURIComponent(page1.env.data.nextPage)}`);
+      assert.equal(page2.status, 200);
+      assert.equal(page2.env.data.items.data.length, 5);
+      assert.equal(page2.env.data.nextPage, undefined);
+      const ids = new Set([
+        ...page1.env.data.items.data.map((i: any) => i.id),
+        ...page2.env.data.items.data.map((i: any) => i.id),
+      ]);
+      assert.equal(ids.size, 55);
+
+      const garbage = await getJson(started.origin, "/api/v1/rules?page=garbage123");
+      assert.equal(garbage.status, 400);
+      assert.equal(garbage.env.error.code, "invalid_selector");
+      assert.equal(garbage.env.error.params.field, "page");
+      assert.equal(garbage.body.includes("garbage123"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("tri-state filters are exact: conflict unknown (null) is excluded by both true and false", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.insertRuleAssertion(tx, {
+          id: "rule-pair-valid1", category: "multiplier",
+          scopeJson: JSON.stringify({ providerId: "opencode-go", modelId: "model-x" }),
+          valueJson: JSON.stringify({ factorScaled: 10_000 }),
+          recordedAtMs: T0, acceptedAtMs: T0,
+          ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+          evidenceJson: "[]", status: "active",
+        });
+        opened.store.insertRuleAssertion(tx, {
+          id: "rule-pair-invalid", category: "multiplier",
+          scopeJson: JSON.stringify({ providerId: "opencode-go", modelId: "model-x" }),
+          valueJson: JSON.stringify({ factorScaled: -5 }),
+          recordedAtMs: T0, acceptedAtMs: T0,
+          ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+          evidenceJson: "[]", status: "active",
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const all = await getJson(started.origin, "/api/v1/rules");
+      const pair = all.env.data.items.data.filter((i: any) => i.id.startsWith("rule-pair-"));
+      assert.equal(pair.length, 2);
+      assert.ok(pair.every((i: any) => i.derived.conflict === null));
+      assert.ok(pair.every((i: any) => i.derived.inEffect === true));
+
+      const conflictTrue = await getJson(started.origin, "/api/v1/rules?conflict=true");
+      assert.equal(conflictTrue.env.data.items.data.length, 0);
+      const conflictFalse = await getJson(started.origin, "/api/v1/rules?conflict=false");
+      assert.equal(conflictFalse.env.data.items.data.length, 0);
+      const inEffectTrue = await getJson(started.origin, "/api/v1/rules?inEffect=true");
+      assert.equal(inEffectTrue.env.data.items.data.length, 2);
+      const supersededFalse = await getJson(started.origin, "/api/v1/rules?superseded=false");
+      assert.equal(supersededFalse.env.data.items.data.length, 2);
     } finally {
       await started.close();
       readPort.close();

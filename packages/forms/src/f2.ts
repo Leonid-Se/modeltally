@@ -25,7 +25,7 @@ import {
   computeHostRecommendations, privacyAttributesConsensus, resolvePrivacyPolicy,
   type PrivacyClassification,
 } from "../../../src/core/privacy.js";
-import { planVersionAt } from "../../../src/domain/plans.js";
+import { latestPlanVersionAt } from "../../../src/domain/plans.js";
 import { buildSpendList } from "./f1.js";
 import type { ModelReadInputs } from "./read-facade.js";
 import { encodePageCursor, PAGE_SIZE, type ModelCardSelectors, type ModelListSelectors } from "./selectors.js";
@@ -334,6 +334,7 @@ function buildPrivacy(
   provider: string,
   model: string,
   selected: readonly CatalogSnapshot[],
+  demotionReasons: readonly string[],
 ): Section<ModelPrivacyView> {
   const classification: PrivacyClassification =
     privacyAttributesConsensus(selected, provider, model);
@@ -353,10 +354,11 @@ function buildPrivacy(
   }
   const policy = resolvePrivacyPolicy(inputs.privacyLayers, population);
   const applied = policy.levelFor(classification.group, classification.label);
+  // most_numerous inference is not an owner declaration for this
+  // model: it surfaces as unknown rather than owner (design §4.6).
   const source: ModelPrivacyView["policySource"] =
     applied.source === "builtin" ? "builtin"
-    : applied.source === "explicit" || applied.source === "default" ||
-      applied.source === "most_numerous" ? "owner" : "unknown";
+    : applied.source === "explicit" || applied.source === "default" ? "owner" : "unknown";
   const provenance: Provenance = classification.snapshot !== undefined
     ? {
         sourceKinds: ["sidecar", classification.snapshot.sourceKind],
@@ -365,12 +367,14 @@ function buildPrivacy(
     : { sourceKinds: ["sidecar"] };
   const data: ModelPrivacyView = {
     group: classification.group,
+    ...(classification.classificationReason !== undefined
+      ? { classificationReason: classification.classificationReason } : {}),
     missingAttributes: [...classification.missingAttributes],
     ...(classification.limitedRegions !== undefined
       ? { limitedRegions: classification.limitedRegions } : {}),
     appliedLevel: applied.level,
     policySource: source,
-    demotionReasons: [],
+    demotionReasons: [...demotionReasons],
     provenance,
   };
   return knownSection(data, opts(nowMs, asOfMs, {
@@ -379,21 +383,39 @@ function buildPrivacy(
   }));
 }
 
-function buildRecommendation(
+type EligibleGroup = ReturnType<typeof computeHostRecommendations>["groups"][number] |
+  ReturnType<typeof computeHostRecommendations>["deniedGroups"][number];
+
+interface RecommendationLookup {
+  readonly group: EligibleGroup;
+  readonly untaggedFailures: number;
+  readonly filtered: readonly StoredOutcome[];
+  /** Closed safe demotion codes derived from core PrivacyInfo.reason. */
+  readonly demotionReasons: readonly string[];
+}
+
+const DEMOTION_REASON_ALLOWLIST = new Set([
+  "policy_shadow",
+  "untagged_requires_explicit_default",
+]);
+
+type RecommendationResult =
+  | ({ readonly kind: "found" } & RecommendationLookup)
+  | { readonly kind: "missing"; readonly hadOutcomes: boolean };
+
+function lookupRecommendation(
   nowMs: number,
   inputs: ModelReadInputs,
   provider: string,
   model: string,
   sel: Extract<ModelCardSelectors, { kind: "ok" }>,
-): Section<ModelRecommendationView> {
+): RecommendationResult {
   const catalogProviderId = policyForProvider(provider).catalogProviderId;
   const filtered = inputs.outcomes.filter((o) =>
     outcomeMatches(o, provider, model, catalogProviderId, inputs.latestSnapshots) &&
     (sel.variant === undefined || o.variant === sel.variant) &&
     (sel.device === undefined || o.deviceId === sel.device));
-  if (filtered.length === 0) {
-    return unknownSection([makeUnknown("outcomes", "not_recorded")], opts(nowMs, nowMs));
-  }
+  if (filtered.length === 0) return { kind: "missing", hadOutcomes: false };
   const result = computeHostRecommendations(filtered, nowMs, {
     snapshots: inputs.latestSnapshots,
     privacyLayers: inputs.privacyLayers,
@@ -403,17 +425,37 @@ function buildRecommendation(
   const candidates = all.filter((g) =>
     (sel.variant === undefined || g.variant === sel.variant) &&
     (sel.taskClass === undefined || g.taskClass === sel.taskClass));
-  if (candidates.length === 0) {
-    return unknownSection([makeUnknown("outcomes", "insufficient_evidence")], opts(nowMs, nowMs));
-  }
+  if (candidates.length === 0) return { kind: "missing", hadOutcomes: true };
   candidates.sort((a, b) =>
     b.total - a.total ||
     (a.variant ?? "").localeCompare(b.variant ?? "") ||
     (a.taskClass ?? "").localeCompare(b.taskClass ?? ""));
-  const group = candidates[0] as (typeof candidates)[number];
+  const group = candidates[0] as EligibleGroup;
   const untagged = result.untaggedFailures.find((u) =>
     u.providerId === provider && u.modelId === model &&
     (sel.variant === undefined || u.variant === sel.variant));
+  const reason = group.privacy?.reason;
+  return {
+    kind: "found",
+    group,
+    untaggedFailures: group.untaggedFailures?.failures ?? untagged?.failures ?? 0,
+    filtered,
+    demotionReasons: reason !== undefined && DEMOTION_REASON_ALLOWLIST.has(reason)
+      ? [reason] : [],
+  };
+}
+
+function buildRecommendation(
+  nowMs: number,
+  lookup: RecommendationResult,
+): Section<ModelRecommendationView> {
+  if (lookup.kind === "missing") {
+    return unknownSection(
+      [makeUnknown("outcomes", lookup.hadOutcomes ? "insufficient_evidence" : "not_recorded")],
+      opts(nowMs, nowMs),
+    );
+  }
+  const { group, filtered } = lookup;
   const data: ModelRecommendationView = {
     status: group.status,
     ...(group.total > 0 ? { successRate: percent(group.successRatePercentScaled) } : {}),
@@ -421,7 +463,7 @@ function buildRecommendation(
     outcomesSeen: countOf(group.outcomesSeen),
     manual: countOf(group.sources.manual),
     automatic: countOf(group.sources.automatic),
-    untaggedFailures: countOf(group.untaggedFailures?.failures ?? untagged?.failures ?? 0),
+    untaggedFailures: countOf(lookup.untaggedFailures),
     ...(group.noPositiveEvidence === true ? { noPositiveEvidence: true } : {}),
   };
   return knownSection(data, opts(nowMs, nowMs, {
@@ -499,22 +541,19 @@ function buildPlanCoverage(
   provider: string,
   model: string,
 ): Section<PlanCoverageView> {
-  let episodeId: string | undefined;
-  let tier: string | undefined;
-  let override: bigint | undefined;
-  for (const plan of inputs.plans) {
-    if (plan.providerId !== provider) continue;
-    const version = planVersionAt(plan, asOfMs);
-    if (version === undefined) continue;
-    if (episodeId === undefined || version.effectiveFromMs > 0) {
-      episodeId = version.id;
-      tier = version.tierKey;
-      override = version.denominatorsByModelUsdMicros?.[model];
-    }
-  }
-  if (episodeId === undefined) {
+  // Deterministic episode choice: the latest version covering
+  // asOf for this provider (latestPlanVersionAt tie-breaks by
+  // effectiveFrom, version, tier, plan id), never input order.
+  const covering = latestPlanVersionAt(
+    inputs.plans.filter((p) => p.providerId === provider),
+    asOfMs,
+  )?.version;
+  if (covering === undefined) {
     return unknownSection([makeUnknown("plan", "not_recorded")], opts(nowMs, asOfMs));
   }
+  const episodeId = covering.id;
+  const tier = covering.tierKey;
+  const override = covering.denominatorsByModelUsdMicros?.[model];
   let denominator: QuotaDenominator | undefined;
   if (override !== undefined && override > 0n) {
     denominator = { unit: "go_denominator_USD_micros", value: override.toString() };
@@ -556,14 +595,18 @@ export function buildModelCard(
     ...(aliases.length > 0 ? { aliases } : {}),
   }, opts(nowMs, asOfMs));
   const terms = buildTerms(nowMs, asOfMs, inputs, provider, model);
-  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected);
-  // Host-allowed demotion reasons surface from the eligible ranking
-  // when privacy demoted the group; the card's privacy section is
-  // the classifier+reread-policy projection above.
+  // One eligible-ranking lookup feeds both the recommendation
+  // section and the privacy section's demotion reasons (closed
+  // mapping of the core PrivacyInfo.reason codes).
+  const lookup = lookupRecommendation(nowMs, inputs, provider, model, sel);
+  const privacy = buildPrivacy(
+    nowMs, asOfMs, inputs, provider, model, selected,
+    lookup.kind === "found" ? lookup.demotionReasons : [],
+  );
   const hostAllowed = knownSection({ status: "unreported" as const }, opts(nowMs, nowMs, {
     provenance: { sourceKinds: ["sidecar"] },
   }));
-  const recommendation = buildRecommendation(nowMs, inputs, provider, model, sel);
+  const recommendation = buildRecommendation(nowMs, lookup);
   const perDeviceOutcomes = buildPerDeviceOutcomes(nowMs, inputs, provider, model, sel);
   const spendEnv = buildSpendList(nowMs, {
     facts: inputs.facts,
@@ -594,9 +637,45 @@ export function buildModelCard(
     spend,
     planCoverage,
   };
+  // Outer coverage/devices (G13): the card aggregates device-scoped
+  // outcomes and facts, so the outer envelope names them too —
+  // merged from the per-device outcomes and the spend provenance.
+  const deviceEntries = new Map<string, NonNullable<Provenance["devices"]>[number]>();
+  let outerUnattributed = false;
+  for (const row of perDeviceOutcomes.data ?? []) {
+    if (row.deviceId === undefined) {
+      outerUnattributed = true;
+      continue;
+    }
+    deviceEntries.set(row.deviceId, {
+      deviceId: row.deviceId,
+      origin: row.origin,
+      ...(row.sourceDeviceId !== undefined ? { sourceDeviceId: row.sourceDeviceId } : {}),
+    });
+  }
+  for (const entry of spend.provenance.devices ?? []) {
+    if (entry.deviceId === undefined) {
+      outerUnattributed = true;
+      continue;
+    }
+    if (!deviceEntries.has(entry.deviceId)) deviceEntries.set(entry.deviceId, entry);
+  }
+  const devicesIncluded = [...deviceEntries.keys()].sort();
   return aggregateEnvelope(data, sections, {
     asOfMs,
     generatedAtMs: nowMs,
-    provenance: { sourceKinds: ["sidecar"] },
+    provenance: {
+      sourceKinds: ["sidecar"],
+      devices: [
+        ...devicesIncluded.map((id) => deviceEntries.get(id) as NonNullable<Provenance["devices"]>[number]),
+        ...(outerUnattributed ? [{ origin: "unknown" as const }] : []),
+      ],
+    },
+    coverage: {
+      scope: "selection",
+      devicesIncluded,
+      unattributed: outerUnattributed,
+      complete: !outerUnattributed,
+    },
   });
 }

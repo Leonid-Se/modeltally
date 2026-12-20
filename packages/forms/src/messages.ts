@@ -21,7 +21,7 @@ export function isSelectorField(value: unknown): value is SelectorField {
 
 export const RESOURCE_CODES = [
   "view", "route", "status", "catalog_snapshot", "quota", "spend",
-  "spend_fact", "revision", "model_list", "model", "plan", "rules", "rule",
+  "spend_fact", "revision", "model", "plan", "rules", "rule",
   "transfer_artifact", "report_artifact",
 ] as const;
 export type ResourceCode = (typeof RESOURCE_CODES)[number];

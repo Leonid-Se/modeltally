@@ -5,7 +5,7 @@
 // Run via `npm run verify:forms` (part of `npm run verify`).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -99,6 +99,9 @@ try {
     child.once("exit", resolvePromise);
     setTimeout(resolvePromise, 5_000);
   });
+  // No forms-* temp directories may survive a verify run (PR #42
+  // cleanup convention; the child above owned the DB files).
+  rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 console.log("verify:forms ok (packaged CLI serve smoke)");

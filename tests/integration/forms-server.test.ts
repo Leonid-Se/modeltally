@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,13 +12,14 @@ import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import { openFormsReadPort, classifySidecarOpenError } from "../../packages/forms/src/read-facade.js";
 import { startFormsServer, type StartedFormsServer } from "../../packages/forms/src/server.js";
 import { createSourceDb, insertSession } from "../helpers/sourceDb.js";
+import { makeTempDir } from "../helpers/temp.js";
 
 const NOW = Date.UTC(2026, 0, 15, 12);
 
 function tmpRoot(): string {
-  const base = join(tmpdir(), "opencode");
-  mkdirSync(base, { recursive: true });
-  return mkdtempSync(join(base, "forms-"));
+  // Temp/opencode root with shared makeTempDir cleanup (PR #42).
+  mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
+  return makeTempDir("opencode/forms-");
 }
 
 function makeSidecar(path: string): void {
@@ -335,9 +336,33 @@ describe("forms no-write guarantee", () => {
     const beforeSource = fileDigest(sourcePath);
     const { started, readPort } = await startWith(sidecarPath, sourcePath, true);
     try {
+      // Every route/resource/selector family (Part 3-4 included),
+      // valid and invalid combinations, must stay read-only.
       for (const path of [
-        "/", "/api/v1/status", "/api/v1/status?section=source",
+        "/", "/api/v1/status",
+        "/api/v1/status?section=source", "/api/v1/status?section=sidecar",
+        "/api/v1/status?section=identity", "/api/v1/status?section=catalog",
+        "/api/v1/status?section=ingest", "/api/v1/status?section=observations",
+        "/api/v1/status?section=retention", "/api/v1/status?section=launches",
+        "/api/v1/status?section=generations", "/api/v1/status?section=counts",
+        "/api/v1/status?section=catalog&id=missing-snap-0001",
         "/api/v1/status?section=bogus", "/api/v1/status?section=source&section=source",
+        "/api/v1/quota", "/api/v1/spend",
+        "/api/v1/models", "/api/v1/models?provider=opencode-go",
+        "/api/v1/models?page=garbage123",
+        "/api/v1/models/opencode-go/model-a",
+        "/api/v1/models/opencode-go/model-a?asOf=2026-01-01T00%3A00%3A00Z&variant=high&taskClass=code&device=missingdevice1",
+        "/api/v1/models/opencode-go/model-a?asOf=garbage999",
+        "/api/v1/models/opencode-go/model-a?device=bad%20device",
+        "/api/v1/plan",
+        "/api/v1/plan?asOf=2026-01-01T00%3A00%3A00Z&provider=opencode-go&tier=go",
+        "/api/v1/plan?asOf=garbage999", "/api/v1/plan?bogus=1",
+        "/api/v1/rules",
+        "/api/v1/rules?stored=active&inEffect=true&superseded=false&conflict=false&category=multiplier&provider=opencode-go&model=model-a",
+        "/api/v1/rules?stored=bogus999", "/api/v1/rules?inEffect=maybe999",
+        "/api/v1/rules?page=garbage123",
+        "/api/v1/rules/missing0000000000000001", "/api/v1/rules/bad%20id999",
+        "/api/v1/transfer",
         "/api/v1/nope", "/missing-static.txt",
       ]) {
         await (await fetch(`${started.origin}${path}`)).text();
@@ -455,12 +480,28 @@ describe("forms transport details", () => {
       fetchUrls.push(first instanceof Request ? first.url : String(first));
       return originalFetch(...args);
     }) as typeof fetch;
+    const outboundPaths = [
+      "/", "/api/v1/status",
+      ...["source", "sidecar", "identity", "catalog", "ingest", "observations",
+        "retention", "launches", "generations", "counts"]
+        .map((s) => `/api/v1/status?section=${s}`),
+      "/api/v1/status?section=catalog&id=missing-snap-0001",
+      "/api/v1/quota", "/api/v1/spend",
+      "/api/v1/spend?section=fact&id=missingfact1",
+      "/api/v1/models", "/api/v1/models?provider=opencode-go",
+      "/api/v1/models?page=garbage123",
+      "/api/v1/models/opencode-go/model-a?asOf=2026-01-01T00%3A00%3A00Z&variant=high&taskClass=code&device=missingdevice1",
+      "/api/v1/models/opencode-go/model-a?asOf=garbage999",
+      "/api/v1/plan?asOf=2026-01-01T00%3A00%3A00Z&provider=opencode-go&tier=go",
+      "/api/v1/plan?asOf=garbage999",
+      "/api/v1/rules?stored=active&inEffect=true&page=garbage123",
+      "/api/v1/rules?superseded=maybe999",
+      "/api/v1/rules/missing0000000000000001",
+      "/api/v1/transfer",
+      "/api/v1/status?section=nope", "/api/v1/nope", "/missing.txt",
+    ];
     try {
-      for (const path of [
-        "/", "/api/v1/status", "/api/v1/quota", "/api/v1/spend",
-        "/api/v1/spend?section=fact&id=missingfact1",
-        "/api/v1/status?section=nope", "/api/v1/nope", "/missing.txt",
-      ]) {
+      for (const path of outboundPaths) {
         await (await fetch(`${started.origin}${path}`)).text();
       }
       await rawRequest(started.port, { method: "POST", path: "/api/v1/status" });
@@ -469,9 +510,15 @@ describe("forms transport details", () => {
       globalThis.fetch = originalFetch;
     }
     try {
-      // Instrumentation must actually have fired for the test client.
+      // Instrumentation must actually have fired for the test client,
+      // once per issued request above (no silent short-circuit).
       assert.ok(connects.length > 0, "socket instrumentation did not fire");
-      assert.ok(fetchUrls.length > 0, "fetch instrumentation did not fire");
+      assert.equal(fetchUrls.length, outboundPaths.length,
+        "fetch instrumentation must observe every issued request");
+      for (const path of outboundPaths) {
+        assert.ok(fetchUrls.some((u) => u === `${started.origin}${path}`),
+          `request not observed by instrumentation: ${path}`);
+      }
       for (const url of fetchUrls) {
         assert.ok(url.startsWith(started.origin), `fetch escaped the test origin: ${url.slice(0, 60)}`);
       }

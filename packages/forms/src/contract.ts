@@ -281,11 +281,6 @@ export interface SidecarStatusData {
   readonly integrityCheck: "pass" | "fail" | "not_checked";
   readonly foreignKeyCheck: "pass" | "fail" | "not_checked";
 }
-export interface StatusShellData {
-  readonly source: Section<SourceStatusData>;
-  readonly sidecar: Section<SidecarStatusData>;
-}
-
 // --- F5 status sections (design §4.6): every section is its own
 // typed envelope; all ten names are the closed v1 set. ---
 export interface DeviceSeenView {
@@ -333,7 +328,8 @@ export interface IngestStatusData {
   readonly watermark?: string;
   readonly lastStateUpdateMs?: number;
   readonly lastFullResyncMs?: number;
-  readonly changeFlags?: readonly string[];
+  // Change flags are not stored in the sidecar (change_json is a
+  // source fingerprint) and are never projected: omitted, not faked.
 }
 export interface CatalogObservationView {
   readonly id: OpaqueId;
@@ -479,8 +475,12 @@ export interface ModelTermsView {
   readonly multipliers: readonly PeakMultiplierView[];
   readonly provenance: Provenance;
 }
+export type PrivacyClassificationReason =
+  | "no_snapshot" | "model_absent" | "alias_ambiguous" | "host_allowed_unavailable";
 export interface ModelPrivacyView {
   readonly group: "ZDR+" | "ZDR<n>" | "ZDR-" | "TRN" | "UNK";
+  /** Why the classifier landed on UNK, when that is resolution-driven. */
+  readonly classificationReason?: PrivacyClassificationReason;
   readonly missingAttributes: readonly string[];
   readonly limitedRegions?: boolean;
   readonly appliedLevel: "advise" | "shadow" | "deny";

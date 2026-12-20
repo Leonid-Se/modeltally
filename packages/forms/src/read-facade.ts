@@ -146,8 +146,16 @@ export interface StatusReadInputs {
     readonly watermarkMs?: number;
     readonly lastFullResyncMs?: number;
     readonly updatedAtMs?: number;
-    readonly changeJson?: string;
   } | undefined;
+  /** Bounded-list overflow flags (LIMIT + count): a truncated list
+   * must never masquerade as a complete known list. */
+  readonly truncated: {
+    readonly catalogObservations: boolean;
+    readonly interpretations: boolean;
+    readonly residualObservations: boolean;
+    readonly payloadBlobs: boolean;
+    readonly launches: boolean;
+  };
   readonly catalogObservations: readonly CatalogObservationRow[];
   readonly interpretations: readonly InterpretationRow[];
   readonly residualObservations: readonly ResidualObservationRow[];
@@ -187,6 +195,8 @@ export interface PlanReadInputs {
   readonly snapshots: readonly CatalogSnapshot[];
   readonly plans: readonly Plan[];
   readonly invalidPlanVersionIds: readonly string[];
+  /** Versions whose stored monthly price is not a valid non-negative integer string. */
+  readonly invalidPriceVersionIds: readonly string[];
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
 }
@@ -257,10 +267,47 @@ function queryAll(
  * returned for the invalid-block state) instead of failing the
  * whole report, and never substitutes an assumed grid.
  */
+/**
+ * Structural validation of one stored window spec. JSON validity
+ * alone is not enough: a structurally broken element (wrong types,
+ * fixed without a positive length, cap outside (0, 100], unknown
+ * keys/kind) marks the whole version's window block invalid.
+ */
+function isValidWindowSpec(value: unknown): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const spec = value as Record<string, unknown>;
+  const keys = Object.keys(spec);
+  const allowed = new Set(["key", "kind", "lengthMs", "anchorMs", "capPercent"]);
+  if (keys.some((k) => !allowed.has(k))) return false;
+  if (typeof spec["key"] !== "string" || spec["key"].length === 0 ||
+      spec["key"].length > 128 || spec["key"] !== spec["key"].trim()) return false;
+  for (const ch of spec["key"]) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f || ch === "\\") return false;
+  }
+  if (typeof spec["anchorMs"] !== "number" || !Number.isSafeInteger(spec["anchorMs"]) ||
+      (spec["anchorMs"] as number) < 0) return false;
+  if (typeof spec["capPercent"] !== "number" || !Number.isFinite(spec["capPercent"]) ||
+      (spec["capPercent"] as number) <= 0 || (spec["capPercent"] as number) > 100) return false;
+  if (spec["kind"] === "fixed") {
+    return typeof spec["lengthMs"] === "number" && Number.isSafeInteger(spec["lengthMs"]) &&
+      (spec["lengthMs"] as number) > 0;
+  }
+  if (spec["kind"] === "calendarMonthly") {
+    return spec["lengthMs"] === undefined;
+  }
+  return false;
+}
+
 function lenientPlans(
   tx: StorageTransaction,
-): { readonly plans: Plan[]; readonly invalidPlanVersionIds: string[] } {
+): {
+  readonly plans: Plan[];
+  readonly invalidPlanVersionIds: string[];
+  readonly invalidPriceVersionIds: string[];
+} {
   const invalid = new Set<string>();
+  const invalidPrice = new Set<string>();
   const plans: Plan[] = [];
   for (const p of queryAll(tx, "SELECT id, provider_id, tier_key FROM plan ORDER BY id")) {
     const planId = String(p["id"]);
@@ -279,6 +326,7 @@ function lenientPlans(
       try {
         const parsed: unknown = JSON.parse(String(v["windows_json"] ?? "[]"));
         if (!Array.isArray(parsed)) throw new Error("windows must be an array");
+        if (!parsed.every(isValidWindowSpec)) throw new Error("window spec structurally invalid");
         windows = parsed as PlanVersion["windows"];
       } catch {
         invalid.add(versionId);
@@ -302,6 +350,9 @@ function lenientPlans(
       }
       const kindRaw = v["kind"] == null ? "subscription" : String(v["kind"]);
       const priceRaw = String(v["monthly_price_usd_micros"] ?? "");
+      // A broken price is omitted downstream (never coerced to a
+      // free 0); the placeholder below is flagged per version.
+      if (!/^\d+$/.test(priceRaw)) invalidPrice.add(versionId);
       versions.push({
         id: versionId as PlanVersion["id"],
         version: Number(v["version"]),
@@ -321,7 +372,11 @@ function lenientPlans(
       versions,
     });
   }
-  return { plans, invalidPlanVersionIds: [...invalid] };
+  return {
+    plans,
+    invalidPlanVersionIds: [...invalid],
+    invalidPriceVersionIds: [...invalidPrice],
+  };
 }
 
 export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort {
@@ -438,7 +493,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         const { plans, invalidPlanVersionIds } = lenientPlans(tx);
         const ingestRow = deviceId !== undefined
           ? tx.queryOne(
-              `SELECT cursor_rowid, updated_watermark_ms, change_json, last_full_resync_at, updated_at
+              `SELECT cursor_rowid, updated_watermark_ms, last_full_resync_at, updated_at
                FROM ingest_state WHERE device_id = ?`,
               [deviceId],
               (row) => ({ ...row }) as AnyRow,
@@ -454,6 +509,16 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         for (const w of windowRows) {
           const obsId = String(w["observation_id"]);
           const list = windowsByObs.get(obsId) ?? [];
+          // A corrupt percent_scaled must never fail every status
+          // section: omit the percent (the row stays, percent unknown).
+          let percentScaled: bigint | undefined;
+          if (w["percent_scaled"] !== null && w["percent_scaled"] !== undefined) {
+            try {
+              percentScaled = BigInt(String(w["percent_scaled"]));
+            } catch {
+              percentScaled = undefined;
+            }
+          }
           list.push({
             accountScope: "",
             windowKey: String(w["window_key"]),
@@ -461,8 +526,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             observedAtMs: 0,
             kind: "observed",
             status: String(w["status"] ?? ""),
-            ...(w["percent_scaled"] !== null && w["percent_scaled"] !== undefined
-              ? { percentScaled: BigInt(String(w["percent_scaled"])) } : {}),
+            ...(percentScaled !== undefined ? { percentScaled } : {}),
             ...(safeMs(w["resets_at"]) !== undefined ? { resetsAtMs: safeMs(w["resets_at"]) } : {}),
           } as LatestResidualWindowRow);
           windowsByObs.set(obsId, list);
@@ -492,7 +556,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         });
         // Per-device activity aggregates (counts + first/last only).
         const deviceMap = new Map<string, {
-          deviceId: string; revisions: number; facts: number; outcomes: number; launches: number;
+          deviceId?: string; revisions: number; facts: number; outcomes: number; launches: number;
           firstActivityMs?: number; lastActivityMs?: number;
         }>();
         let unattributedActivity = false;
@@ -502,15 +566,19 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         ) => {
           const id = device === null || device === undefined || String(device) === ""
             ? undefined : String(device);
-          if (id === undefined) { unattributedActivity = true; return; }
-          const cur = deviceMap.get(id) ?? {
-            deviceId: id, revisions: 0, facts: 0, outcomes: 0, launches: 0,
+          // Unattributed rows accumulate into their own entry (no id)
+          // with their real counts instead of being dropped to zeros.
+          if (id === undefined) unattributedActivity = true;
+          const key = id ?? "";
+          const cur = deviceMap.get(key) ?? {
+            ...(id !== undefined ? { deviceId: id } : {}),
+            revisions: 0, facts: 0, outcomes: 0, launches: 0,
           };
           cur[field] += count;
           const f = safeMs(first), l = safeMs(last);
           if (f !== undefined) cur.firstActivityMs = cur.firstActivityMs === undefined ? f : Math.min(cur.firstActivityMs, f);
           if (l !== undefined) cur.lastActivityMs = cur.lastActivityMs === undefined ? l : Math.max(cur.lastActivityMs, l);
-          deviceMap.set(id, cur);
+          deviceMap.set(key, cur);
         };
         for (const r of queryAll(tx,
           "SELECT device_id, COUNT(*) AS c, MIN(created_at) AS f, MAX(created_at) AS l FROM src_message_revision GROUP BY device_id")) {
@@ -533,6 +601,17 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         for (const u of current.store.countUnpricedByProvider(tx)) {
           unpricedAgg.set(u.providerId, (unpricedAgg.get(u.providerId) ?? 0) + u.count);
         }
+        // Bounded lists below are LIMITed; compare full table counts
+        // so an overflow is disclosed as partial, never as complete.
+        const tableCount = (table: string): number =>
+          safeCount(queryAll(tx, `SELECT COUNT(*) AS c FROM ${table}`)[0]?.["c"]);
+        const truncated = {
+          catalogObservations: tableCount("observation") > 200,
+          interpretations: tableCount("interpretation") > 200,
+          residualObservations: tableCount("residual_observation") > 50,
+          payloadBlobs: tableCount("payload_blob") > 200,
+          launches: tableCount("launch") > 200,
+        };
         return {
           deviceId: deviceId ?? undefined,
           plans,
@@ -548,7 +627,6 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
               ? { lastFullResyncMs: safeMs(ingestRow["last_full_resync_at"]) } : {}),
             ...(safeMs(ingestRow["updated_at"]) !== undefined
               ? { updatedAtMs: safeMs(ingestRow["updated_at"]) } : {}),
-            changeJson: String(ingestRow["change_json"] ?? "{}"),
           },
           catalogObservations: queryAll(tx,
             `SELECT id, kind, source_kind, status, completeness, http_status,
@@ -620,6 +698,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           devices: [...deviceMap.values()]
             .sort((a, b) => String(a.deviceId).localeCompare(String(b.deviceId))),
           unattributedActivity,
+          truncated,
           identityRaw: options.identityRaw,
           retentionSettings,
         };
@@ -648,12 +727,13 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
       const current = opened;
       return current.database.transaction((tx): PlanReadInputs => {
-        const { plans, invalidPlanVersionIds } = lenientPlans(tx);
+        const { plans, invalidPlanVersionIds, invalidPriceVersionIds } = lenientPlans(tx);
         return {
           facts: current.store.listPricedFacts(tx),
           snapshots: current.store.listSnapshots(tx),
           plans,
           invalidPlanVersionIds,
+          invalidPriceVersionIds,
           residuals: current.store.listLatestResidualWindows(tx),
           deviceId: current.store.deviceId(tx) ?? undefined,
         };

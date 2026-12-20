@@ -290,8 +290,7 @@ function StatusSectionBody(props: { readonly name: string; readonly data: AnyRec
           <dt>Watermark</dt><dd>{d()["watermark"] ?? "unknown"}</dd>
           <dt>Last state update</dt><dd><TimeOrUnknown ms={d()["lastStateUpdateMs"]} /></dd>
           <dt>Last full resync</dt><dd><TimeOrUnknown ms={d()["lastFullResyncMs"]} /></dd>
-          <dt>Change flags</dt>
-          <dd>{(d()["changeFlags"] ?? []).length > 0 ? (d()["changeFlags"] as string[]).join(", ") : "unknown"}</dd>
+          <dt>Change flags</dt><dd>not recorded (not stored in the sidecar)</dd>
         </dl>
       );
     case "observations":
@@ -657,6 +656,11 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
           <dt>Provider</dt><dd>{data()?.identity.data?.provider ?? provider()}</dd>
           <dt>Model</dt><dd><code>{data()?.identity.data?.model ?? model()}</code></dd>
         </dl>
+        <p>
+          <a href={buildHash(["rules"], { provider: provider(), model: model() })}>
+            Rules scoped to this model
+          </a>
+        </p>
         <Show when={(data()?.identity.data?.aliases ?? []).length > 0}>
           <table>
             <caption>Aliases</caption>
@@ -683,6 +687,13 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
             <TimeText ms={terms()?.data?.asOfMs ?? 0} />
             {" — provenance: "}
             <ProvenanceSummary provenance={terms()?.provenance} />
+            <Show when={(terms()?.provenance.snapshots ?? []).length > 0}>
+              {" "}
+              <a href={buildHash(["status"], {
+                section: "catalog",
+                id: terms()?.provenance.snapshots?.[0]?.id ?? "",
+              })}>Snapshot detail</a>
+            </Show>
           </p>
           <Show when={(terms()?.data?.rates ?? []).length > 0}>
             <table>
@@ -731,6 +742,10 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
           <dl>
             <dt>Group</dt>
             <dd>{`${privacy()?.data?.group}`}{privacy()?.data?.group === "UNK" ? " (unknown)" : ""}</dd>
+            <Show when={privacy()?.data?.classificationReason !== undefined}>
+              <dt>Classification reason</dt>
+              <dd>{privacy()?.data?.classificationReason}</dd>
+            </Show>
             <dt>Missing attributes</dt>
             <dd>{(privacy()?.data?.missingAttributes ?? []).join(", ") || "none"}</dd>
             <dt>Limited regions</dt>
@@ -866,6 +881,11 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
                 {e.toMs !== undefined ? <>{" to "}<TimeText ms={e.toMs} /></> : " (open-ended)"}
                 {e.price !== undefined ? ` — ${e.price.value} subscription_USD_micros_per_month` : ""}
                 {" — plan version "}<code>{e.planVersionId}</code>
+                {" "}
+                <a href={buildHash(["spend"], {
+                  from: new Date(e.fromMs).toISOString(),
+                  ...(e.toMs !== undefined ? { to: new Date(e.toMs).toISOString() } : {}),
+                })}>Facts in spend</a>
               </li>
             ))}
           </ol>
@@ -901,7 +921,10 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
                     <td>
                       {w.basis}
                       {w.basis === "derived_from_provider_resetsAt"
-                        ? <>{" — observation "}<code>{w.observationId}</code>
+                        ? <>{" — observation "}
+                            <a href={buildHash(["status"], { section: "observations" })}>
+                              <code>{w.observationId}</code>
+                            </a>
                             {" observed "}<TimeText ms={w.observedAtMs} />
                             {`, assumed: ${w.assumedFields.join(", ")}`}</>
                         : <>{" — plan version "}<code>{(w as { planVersionId: string }).planVersionId}</code></>}

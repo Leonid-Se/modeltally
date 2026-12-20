@@ -65,6 +65,35 @@ describe("hash route parser", () => {
       }
     }
   });
+  test("model-card and plan links use validated fixed params", () => {
+    // Snapshot detail from the model card terms provenance.
+    const snap = buildHash(["status"], { section: "catalog", id: "snap-1" });
+    assert.equal(snap, "#/status?section=catalog&id=snap-1");
+    const snapParsed = parseHash(snap);
+    assert.equal(snapParsed.kind === "route" && snapParsed.route.query["id"], "snap-1");
+    // Scoped rules from the model card identity.
+    const rules = buildHash(["rules"], { provider: "opencode-go", model: "a/b c" });
+    assert.equal(rules, "#/rules?provider=opencode-go&model=a%2Fb+c");
+    const rulesParsed = parseHash(rules);
+    assert.equal(rulesParsed.kind === "route" && rulesParsed.route.query["model"], "a/b c");
+    // Episode facts in spend (message-time bounds as ISO timestamps).
+    const spend = buildHash(["spend"], {
+      from: "2026-01-05T12:00:00.000Z",
+      to: "2026-01-15T12:00:00.000Z",
+    });
+    const spendParsed = parseHash(spend);
+    assert.equal(spendParsed.kind, "route");
+    if (spendParsed.kind === "route") {
+      assert.equal(spendParsed.route.name, "spend");
+      assert.equal(spendParsed.route.query["from"], "2026-01-05T12:00:00.000Z");
+      assert.equal(spendParsed.route.query["to"], "2026-01-15T12:00:00.000Z");
+    }
+    // Derived-window residual observation link.
+    assert.equal(
+      buildHash(["status"], { section: "observations" }),
+      "#/status?section=observations",
+    );
+  });
   test("buildHash re-encodes segments and query values", () => {
     assert.equal(buildHash(["models", "prov", "a/b c"]), "#/models/prov/a%2Fb%20c");
     assert.equal(buildHash(["spend"], { provider: "a+b c" }), "#/spend?provider=a%2Bb+c");

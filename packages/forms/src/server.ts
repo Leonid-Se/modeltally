@@ -214,15 +214,45 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
     }
     return buildStatusSections(nowMs, readPort.statusInputs(), source, sidecar);
   };
+  // G13: the summary aggregates device-scoped rows, so the outer
+  // envelope carries coverage + provenance.devices from the
+  // identity section (the per-device aggregate of this sidecar).
+  const withDeviceCoverage = (
+    base: typeof opts,
+    coverage: Section<unknown>["coverage"],
+    devices: NonNullable<import("./contract.js").Provenance["devices"]> | undefined,
+  ) => ({
+    ...base,
+    provenance: {
+      ...base.provenance,
+      ...(devices !== undefined ? { devices } : {}),
+    },
+    ...(coverage !== undefined ? { coverage } : {}),
+  });
   if (selectors.kind === "summary") {
     const data = allSections();
     const sections = STATUS_SECTION_NAMES.map((n) => data[n]) as Section<unknown>[];
-    return { status: 200, env: aggregateEnvelope(data, sections, opts) };
+    const identityDevices = data.identity.data?.devices.map((d) => ({
+      ...(d.deviceId !== undefined ? { deviceId: d.deviceId } : {}),
+      origin: d.origin,
+      ...(d.sourceDeviceId !== undefined ? { sourceDeviceId: d.sourceDeviceId } : {}),
+    }));
+    return {
+      status: 200,
+      env: aggregateEnvelope(data, sections, withDeviceCoverage(
+        opts, data.identity.coverage, identityDevices,
+      )),
+    };
   }
   if (selectors.kind === "section") {
     const result = allSections()[selectors.section];
     const data = { section: selectors.section, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+    return {
+      status: 200,
+      env: aggregateEnvelope(data, [result], withDeviceCoverage(
+        opts, result.coverage, result.provenance.devices,
+      )),
+    };
   }
   if (readPort.sidecarError !== undefined) {
     return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };

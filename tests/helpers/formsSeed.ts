@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- shared forms-F5/F2/F4/F3 seed helpers */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { asDeviceId, asUlid, createUlid } from "../../src/domain/identity.js";
@@ -11,6 +11,7 @@ import type { CatalogSnapshot } from "../../src/core/catalog.js";
 import { PRICE_GENERATION, serializeCostLines, type PricedLine } from "../../src/core/pricing.js";
 import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
 import { startFormsServer, type StartedFormsServer } from "../../packages/forms/src/server.js";
+import { makeTempDir } from "./temp.js";
 
 export const T0 = Date.UTC(2026, 0, 5, 12); // Monday
 export const DAY = 86_400_000;
@@ -31,9 +32,10 @@ export const RULE_CONFLICT_B = "rule-conflict-b01";
 export const OBS_ID = createUlid(NOW - 3_600_000, new Uint8Array(10).fill(4));
 
 export function tmpRoot(): string {
-  const base = join(tmpdir(), "opencode");
-  mkdirSync(base, { recursive: true });
-  return mkdtempSync(join(base, "forms-f2345-"));
+  // Temp/opencode root (design §6.1) with cleanup via the shared
+  // makeTempDir after-hook (PR #42): no forms-* dirs survive a run.
+  mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
+  return makeTempDir("opencode/forms-f2345-");
 }
 
 export function rate(kind: string, micros: bigint): any {
@@ -70,6 +72,16 @@ export function snapshot(id: string, fetchedAtMs: number, hash: string): Catalog
         goMonthlyUsageUsdMicros: {},
         timeMultipliers: [{ factorScaled: 0, utcDays: [1], utcWindows: [{ start: "00:00", end: "06:00" }] }],
         // privacy attributes missing entirely
+      },
+      {
+        providerId: "opencode-go",
+        modelId: "model-c",
+        aliases: [],
+        rates: [rate("input", 0n)],
+        goMonthlyUsageUsdMicros: {},
+        timeMultipliers: [],
+        // ZDR- (no retention): used by the most_numerous policy test.
+        privacy: { training: false, zdr: false },
       },
     ],
   };
@@ -202,6 +214,10 @@ export function seedMain(path: string): void {
         source: "client", launchedAtMs: T0, refreshStatus: "started",
         heartbeatAtMs: T0 + 1000,
       });
+      opened.store.insertLaunch(tx, {
+        id: "launch-2", deviceId: DEVICE2, runId: "run-2", anchor: "setup",
+        source: "observer", launchedAtMs: T0 - 5000, refreshStatus: "started",
+      });
       // F3 rules
       opened.store.insertRuleAssertion(tx, {
         id: RULE_IMPORTED, category: "multiplier",
@@ -310,12 +326,13 @@ export function seedInvalidWindows(path: string): void {
 
 export async function startForms(
   sidecarPath: string,
-  extra: { identityRaw?: unknown; retention?: any } = {},
+  extra: { identityRaw?: unknown; retention?: any; privacy?: any } = {},
 ): Promise<{ started: StartedFormsServer; readPort: ReturnType<typeof openFormsReadPort> }> {
   const readPort = openFormsReadPort({
     sidecarPath, sourceConfigured: false,
     ...(extra.identityRaw !== undefined ? { identityRaw: extra.identityRaw } : {}),
     ...(extra.retention !== undefined ? { retention: extra.retention } : {}),
+    ...(extra.privacy !== undefined ? { privacy: extra.privacy } : {}),
   });
   const started = await startFormsServer({ readPort, port: 0, now: () => NOW });
   return { started, readPort };

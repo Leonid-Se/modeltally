@@ -145,15 +145,20 @@ export function buildPlan(
     ...extra,
   });
 
-  // Episodes
+  const invalidPriceVersions = new Set(inputs.invalidPriceVersionIds);
+
+  // Episodes. A broken stored price is omitted (never shown as a
+  // free 0) and marks the episodes section partial below.
   const episodeViews: PlanEpisodeView[] = [];
+  let episodeInvalidPrice = false;
   for (const { plan, version } of episodes) {
     if (!isOpaqueId(version.id) || !isOpaqueId(plan.id)) continue;
     const providerTok = safeToken(plan.providerId);
     const tierTok = safeToken(version.tierKey);
     if (providerTok === undefined || tierTok === undefined || !safeMs(version.effectiveFromMs)) continue;
+    if (invalidPriceVersions.has(version.id)) episodeInvalidPrice = true;
     const price: SubscriptionMonthlyPrice | undefined =
-      version.monthlyPriceUsdMicros >= 0n
+      !invalidPriceVersions.has(version.id) && version.monthlyPriceUsdMicros >= 0n
         ? { unit: "subscription_USD_micros_per_month", value: version.monthlyPriceUsdMicros.toString() }
         : undefined;
     episodeViews.push({
@@ -168,7 +173,7 @@ export function buildPlan(
     });
   }
   const episodesSection: Section<readonly PlanEpisodeView[]> =
-    episodes.length - episodeViews.length > 0
+    episodes.length - episodeViews.length > 0 || episodeInvalidPrice
       ? partialSection(episodeViews, [makeUnknown("plan", "invalid_data")], sectionOpts())
       : knownSection(episodeViews, sectionOpts());
 
@@ -224,9 +229,11 @@ export function buildPlan(
   let unattributed = false;
   const deviceSet = new Set<string>();
   for (const f of inputs.facts) {
+    // Coverage counts only the selected provider's facts: rows of
+    // other providers never claim (or break) this view's coverage.
+    if (sel.provider !== undefined && f.providerId !== sel.provider) continue;
     if (f.deviceId === undefined) unattributed = true;
     else if (isOpaqueId(String(f.deviceId))) deviceSet.add(String(f.deviceId));
-    if (sel.provider !== undefined && f.providerId !== sel.provider) continue;
     const share = factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans);
     if (share === undefined) continue;
     usagePoints.push({ timestampMs: f.timestampMs, sharePercentScaled: share });
@@ -404,7 +411,8 @@ export function buildPlan(
       const modelTok = safeToken(row.modelId) ?? "unknown";
       if (row.counterfactual?.sharePercentScaled !== undefined) hasCounterfactual = true;
       const eraPrice: SubscriptionMonthlyPrice | undefined =
-        row.monthlyPriceUsdMicros !== undefined && row.monthlyPriceUsdMicros >= 0n
+        row.monthlyPriceUsdMicros !== undefined && row.monthlyPriceUsdMicros >= 0n &&
+        !(row.planVersionId !== undefined && invalidPriceVersions.has(row.planVersionId))
           ? { unit: "subscription_USD_micros_per_month", value: row.monthlyPriceUsdMicros.toString() }
           : undefined;
       eraViews.push({

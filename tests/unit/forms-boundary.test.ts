@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
+import { makeTempDir } from "../helpers/temp.js";
 
 /**
  * Reachable import graph from the forms package entry points,
@@ -66,9 +67,9 @@ describe("forms read-only boundary", () => {
   });
 
   test("facade runtime surface is read-only methods only", () => {
-    const base = join(tmpdir(), "opencode");
-    mkdirSync(base, { recursive: true });
-    const root = mkdtempSync(join(base, "forms-boundary-"));
+    // Temp/opencode root with shared makeTempDir cleanup (PR #42).
+    mkdirSync(join(tmpdir(), "opencode"), { recursive: true });
+    const root = makeTempDir("opencode/forms-boundary-");
     const sidecarPath = join(root, "sidecar.db");
     const opened = openSidecar(sidecarPath, { create: true });
     opened.database.close();

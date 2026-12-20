@@ -659,8 +659,10 @@ with captions; "estimated" always a word, not a color.
   associate observations to subscriptions merely by `account_scope`.
 - Catalog: snapshots with source kind, fetched/last seen, stored counts,
   trusted/archived (trust marker from `meta`, not exported), stale flags.
-- Ingest: last state update, last full resync, cursor, watermark, and
-  allowlisted change flags. There is no complete run history.
+- Ingest: last state update, last full resync, cursor, watermark.
+  Change flags are not stored (`change_json` is a source fingerprint,
+  not a flag set) and are never projected: the field is omitted,
+  not faked. There is no complete run history.
 - Observations/interpretations: timeline with kind, status, completeness,
   HTTP status, inventory/prices/attributes completeness; payload availability
   and retention expiry, never contents.
@@ -668,7 +670,8 @@ with captions; "estimated" always a word, not a color.
   committed observer marker cap. Distinguish missing, evicted and never
   retained bytes only where the stored state can support the distinction.
 - Launches: run id, anchor/source, refresh status, heartbeat, closed or not,
-  covered/uncovered.
+  covered/uncovered. `covered` is decided only for client-part launches;
+  the DTO type keeps `null` reserved for shapes that cannot decide.
 - Generations: `normgen-*` and `pricegen-*` stamps with row counts. They are
   provenance, not "updates".
 - Counts: revisions, selected priced/partial/unpriced records by provider,
@@ -939,7 +942,7 @@ Rules:
 
   The closed `resource` codes are `view`, `route`, `status`,
   `catalog_snapshot`, `quota`, `spend`, `spend_fact`, `revision`,
-  `model_list`, `model`, `plan`, `rules`, `rule`, `transfer_artifact`
+  `model`, `plan`, `rules`, `rule`, `transfer_artifact`
   and `report_artifact` (`RESOURCE_CODES` in
   `packages/forms/src/messages.ts`). No other `resource` values exist;
   the contract tests pin this set.
@@ -1391,6 +1394,8 @@ interface ModelTermsView {
 }
 interface ModelPrivacyView {
   readonly group: "ZDR+" | "ZDR<n>" | "ZDR-" | "TRN" | "UNK";
+  readonly classificationReason?: "no_snapshot" | "model_absent" |
+    "alias_ambiguous" | "host_allowed_unavailable";
   readonly missingAttributes: readonly string[];
   readonly limitedRegions?: boolean;
   readonly appliedLevel: "advise" | "shadow" | "deny";
@@ -1623,7 +1628,7 @@ interface IngestStatusData {
   readonly watermark?: string;
   readonly lastStateUpdateMs?: number;
   readonly lastFullResyncMs?: number;
-  readonly changeFlags?: readonly string[]; // allowlisted flag codes only
+  // No changeFlags: change flags are not stored and not projected.
 }
 interface CatalogObservationView {
   readonly id: OpaqueId;
@@ -1994,8 +1999,10 @@ Per form:
 ### 6.1 Test plan and fixtures
 
 Tests use `node:test` and temporary files only under `Temp/opencode/`
-(never a live sidecar or source DB). Required fixtures and assertions
-beyond the G-list:
+(never a live sidecar or source DB); every created temporary directory
+is removed after its test file finishes (`makeTempDir` after-hook in
+`tests/helpers/temp.ts`), so a verify run leaves no `forms-*`
+directories behind. Required fixtures and assertions beyond the G-list:
 
 - Fixture sidecars: fresh empty current-layout; populated multi-device with
   local and imported rows; partial facts with unknown dimensions; stale

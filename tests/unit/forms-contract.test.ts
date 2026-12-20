@@ -148,7 +148,7 @@ describe("forms message table", () => {
       "variant",
     ]);
     assert.deepEqual([...RESOURCE_CODES].sort(), [
-      "catalog_snapshot", "model", "model_list", "plan", "quota", "report_artifact",
+      "catalog_snapshot", "model", "plan", "quota", "report_artifact",
       "revision", "route", "rule", "rules", "spend", "spend_fact", "status",
       "transfer_artifact", "view",
     ]);
