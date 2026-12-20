@@ -1,10 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "node:test";
 
 import { asDeviceId, asUlid, createUlid } from "../../src/domain/identity.js";
@@ -24,6 +23,7 @@ const DEVICE2 = asDeviceId(createUlid(T0, new Uint8Array(10).fill(8)));
 const SNAPSHOT_ID = asUlid(createUlid(T0, new Uint8Array(10).fill(3)));
 const OBS_ID = createUlid(NOW - 3_600_000, new Uint8Array(10).fill(4));
 const HOSTILE_OBS_ID = createUlid(NOW - 3_600_000, new Uint8Array(10).fill(5));
+const OTHER_OBS_ID = createUlid(NOW - 1_800_000, new Uint8Array(10).fill(6));
 
 const FULL_EXACT = 1_000_000n * 1_000_000n * 10_000n;
 const PARTIAL_KNOWN = 1_000_000n * 500_000n * 10_000n;
@@ -132,6 +132,18 @@ function seedSidecar(path: string): void {
           windows: [{ key: "monthly", percent: 1, status: "ok-secret-path" }],
         }),
       });
+      // A second account scope with the same monthly windowKey and
+      // an earlier (day-10) reset: derived Go anchors must come
+      // only from the opencode-go scope, never from this one.
+      opened.store.saveResidualObservation(tx, {
+        id: OTHER_OBS_ID, accountScope: "aaa-other", kind: "observed",
+        observedAtMs: NOW - 1_800_000,
+        payloadJson: JSON.stringify({
+          windows: [{
+            key: "monthly", percent: 99, resetsAtMs: Date.UTC(2026, 0, 10), status: "ok",
+          }],
+        }),
+      });
       opened.store.insertBoundaryEvidence(tx, {
         id: "ev-secret", category: "price", method: "official",
         scopeJson: JSON.stringify({ provider: "opencode-go", model: "model-a" }),
@@ -143,9 +155,8 @@ function seedSidecar(path: string): void {
   } finally {
     opened.database.close();
   }
-  const raw = new DatabaseSync(path);
-  raw.exec("PRAGMA journal_mode = DELETE");
-  raw.close();
+  // Fixtures stay in production WAL mode; no-write tests assert the
+  // honest recovery-file behavior instead of hiding it.
 }
 
 async function startForms(sidecarPath: string): Promise<{
@@ -209,6 +220,8 @@ describe("forms F1 quota", () => {
       const hostileRow = recon.data.find((r: any) => r.accountScope === "unknown-scope");
       assert.equal(hostileRow.status, "incomparable");
       assert.equal("delta" in hostileRow, false);
+      const otherRow = recon.data.find((r: any) => r.accountScope === "aaa-other");
+      assert.equal(otherRow.status, "incomparable");
       assert.equal(recon.completeness, "partial");
       assert.equal(env.coverage.complete, false);
       assert.ok(env.provenance.devices.length >= 2);
@@ -442,6 +455,60 @@ describe("forms F1 spend", () => {
       readPort.close();
     }
     assert.deepEqual(digest(sidecarPath), before);
-    assert.deepEqual(readdirSync(root).sort(), beforeEntries);
+    const afterEntries = readdirSync(root).sort();
+    for (const entry of afterEntries) {
+      if (!beforeEntries.includes(entry)) {
+        assert.ok(
+          entry === "sidecar.db-shm" || entry === "sidecar.db-wal",
+          `unexpected new file: ${entry}`,
+        );
+      }
+      assert.equal(entry.endsWith(".journal"), false);
+    }
+    const walPath = join(root, "sidecar.db-wal");
+    if (existsSync(walPath)) assert.equal(statSync(walPath).size, 0);
+  });
+
+  test("fact without acceptance stamp omits acceptedAtMs in provenance", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.saveSnapshot(tx, snapshot());
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, provider_id, model_id,
+             variant, raw_data, raw_hash, created_at)
+           VALUES ('rev-acc0', ?, 'msg-acc0', 1, 'sess', 'assistant', 1, ?, ?, 'opencode-go',
+             'model-a', NULL, '{}', 'h', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-acc0" as never,
+          normVersion: "normgen-test1", algoVersion: PRICE_GENERATION,
+          snapshotId: SNAPSHOT_ID, exactScaledUsd: FULL_EXACT,
+          linesJson: serializeCostLines({
+            completeness: "full", lines: [pricedLine(1_000_000n, FULL_EXACT)], unknownLines: [],
+          }),
+          pricingBasis: "at_time", factId: "factacc00001",
+          recordedAtMs: T0 + 5000, acceptedAtMs: 0,
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const detail = await getJson(started.origin, "/api/v1/spend?section=fact&id=factacc00001");
+      assert.equal(detail.status, 200);
+      const provenance = detail.env.data.detail.provenance;
+      assert.equal(provenance.recordedAtMs, T0 + 5000);
+      assert.equal("acceptedAtMs" in provenance, false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
   });
 });

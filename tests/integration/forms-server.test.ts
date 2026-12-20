@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -313,15 +314,11 @@ describe("forms no-write guarantee", () => {
     makeSource(sourcePath);
     // Remove transient WAL side files left by fixture creation paths
     // other than the two databases under test.
-    // Rollback-journal fixtures: a WAL read-only open legitimately
-    // recreates -shm/-wal recovery files at the SQLite layer; the
-    // no-write assertion targets database content and new entries
-    // beyond that mechanism.
-    for (const p of [sidecarPath, sourcePath]) {
-      const raw = new DatabaseSync(p);
-      raw.exec("PRAGMA journal_mode = DELETE");
-      raw.close();
-    }
+    // Real WAL fixtures (production journal_mode = WAL), never
+    // switched to DELETE: a read-only WAL open may create or leave
+    // -shm/-wal recovery files at the SQLite layer. That is not a
+    // data write — the .db bytes/mtime must not change, -wal must
+    // carry no written frames, and no other new files may appear.
     const beforeEntries = readdirSync(root).sort();
     const beforeSidecar = fileDigest(sidecarPath);
     const beforeSource = fileDigest(sourcePath);
@@ -340,7 +337,19 @@ describe("forms no-write guarantee", () => {
     }
     assert.deepEqual(fileDigest(sidecarPath), beforeSidecar);
     assert.deepEqual(fileDigest(sourcePath), beforeSource);
-    assert.deepEqual(readdirSync(root).sort(), beforeEntries);
+    const afterEntries = readdirSync(root).sort();
+    const allowedNew = new Set([
+      "sidecar.db-shm", "sidecar.db-wal", "opencode.db-shm", "opencode.db-wal",
+    ]);
+    for (const entry of afterEntries) {
+      if (!beforeEntries.includes(entry)) {
+        assert.ok(allowedNew.has(entry), `unexpected new file: ${entry}`);
+      }
+      assert.equal(entry.endsWith(".journal"), false, `journal file created: ${entry}`);
+    }
+    for (const wal of [join(root, "sidecar.db-wal"), join(root, "opencode.db-wal")]) {
+      if (existsSync(wal)) assert.equal(statSync(wal).size, 0, `${wal} carries written frames`);
+    }
   });
 
   test("missing sidecar parent directory is never created by reads", async () => {
@@ -356,5 +365,118 @@ describe("forms no-write guarantee", () => {
       await stop(started, readPort);
     }
     assert.equal(existsSync(dir), false);
+  });
+});
+
+describe("forms transport details", () => {
+  test("bracketed IPv6 Host is parsed; unbracketed multi-colon Host is rejected", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    makeSidecar(sidecarPath);
+    const { started, readPort } = await startWith(sidecarPath, undefined, false);
+    try {
+      const bracketed = await rawRequest(started.port, {
+        path: "/api/v1/status",
+        headers: { host: `[::1]:${started.port}` },
+      });
+      assert.equal(bracketed.status, 200);
+      const unbracketed = await rawRequest(started.port, {
+        path: "/api/v1/status",
+        headers: { host: `::1:${started.port}` },
+      });
+      assert.equal(unbracketed.status, 403);
+    } finally {
+      await stop(started, readPort);
+    }
+  });
+
+  test("busy sidecar under an exclusive lock is diagnosed sidecar_busy (no retry after release)", { timeout: 60_000 }, async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    makeSidecar(sidecarPath);
+    const locker = new DatabaseSync(sidecarPath);
+    locker.exec("PRAGMA locking_mode = EXCLUSIVE");
+    locker.exec("BEGIN EXCLUSIVE");
+    locker.exec("UPDATE meta SET value = value WHERE key = 'layout'");
+    let started: StartedFormsServer | undefined;
+    let readPort: ReturnType<typeof openFormsReadPort> | undefined;
+    try {
+      const opened = await startWith(sidecarPath, undefined, false);
+      started = opened.started;
+      readPort = opened.readPort;
+      const res = await fetch(`${started.origin}/api/v1/status?section=sidecar`);
+      const env = await res.json() as { error?: { code?: string } };
+      assert.equal(env.error?.code, "sidecar_busy");
+      // Releasing the lock does not heal the running process: there
+      // is no automatic retry loop; the operator restarts (§2.2).
+      locker.exec("ROLLBACK");
+      locker.close();
+      const after = await fetch(`${started.origin}/api/v1/status?section=sidecar`);
+      const afterEnv = await after.json() as { error?: { code?: string } };
+      assert.equal(afterEnv.error?.code, "sidecar_busy");
+    } finally {
+      try { locker.exec("ROLLBACK"); } catch { /* already rolled back */ }
+      try { locker.close(); } catch { /* already closed */ }
+      if (started !== undefined && readPort !== undefined) await stop(started, readPort);
+    }
+  });
+
+  test("no outbound connect/fetch beyond the loopback test client itself", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    makeSidecar(sidecarPath);
+    const { started, readPort } = await startWith(sidecarPath, undefined, false);
+    const connects: string[] = [];
+    const fetchUrls: string[] = [];
+    const socketProto = Socket.prototype as unknown as Record<string, unknown>;
+    const originalConnect = socketProto["connect"];
+    const originalFetch = globalThis.fetch;
+    socketProto["connect"] = function (this: Socket, ...args: unknown[]) {
+      // undici passes an options object with non-enumerable fields;
+      // the established socket's remote address is the observable.
+      this.once("connect", () => {
+        connects.push(`${this.remoteAddress}:${this.remotePort}`);
+      });
+      return (originalConnect as (...a: unknown[]) => unknown).apply(this, args);
+    };
+    globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+      const first = args[0] as unknown;
+      fetchUrls.push(first instanceof Request ? first.url : String(first));
+      return originalFetch(...args);
+    }) as typeof fetch;
+    try {
+      for (const path of [
+        "/", "/api/v1/status", "/api/v1/quota", "/api/v1/spend",
+        "/api/v1/spend?section=fact&id=missingfact1",
+        "/api/v1/status?section=nope", "/api/v1/nope", "/missing.txt",
+      ]) {
+        await (await fetch(`${started.origin}${path}`)).text();
+      }
+      await rawRequest(started.port, { method: "POST", path: "/api/v1/status" });
+    } finally {
+      socketProto["connect"] = originalConnect;
+      globalThis.fetch = originalFetch;
+    }
+    try {
+      // Instrumentation must actually have fired for the test client.
+      assert.ok(connects.length > 0, "socket instrumentation did not fire");
+      assert.ok(fetchUrls.length > 0, "fetch instrumentation did not fire");
+      for (const url of fetchUrls) {
+        assert.ok(url.startsWith(started.origin), `fetch escaped the test origin: ${url.slice(0, 60)}`);
+      }
+      for (const entry of connects) {
+        // Every observed outbound TCP target must be this loopback server.
+        assert.equal(entry, `127.0.0.1:${started.port}`,
+          `unexpected outbound connect target: ${entry.slice(0, 120)}`);
+      }
+    } finally {
+      await stop(started, readPort);
+      // The test's own fetch client pooled keep-alive sockets to
+      // the (now closed) server; close its dispatcher so the test
+      // process can exit. This tears down the client pool only.
+      const dispatcher = (globalThis as unknown as Record<symbol, unknown>)[
+        Symbol.for("undici.globalDispatcher.1")] as { close(): Promise<void> } | undefined;
+      if (dispatcher !== undefined) await dispatcher.close().catch(() => undefined);
+    }
   });
 });

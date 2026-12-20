@@ -8,7 +8,9 @@ import {
   aggregateEnvelope, knownSection, makeError, makeNotice, makeUnknown,
   partialSection, unknownSection, validateViewEnvelope,
 } from "../../packages/forms/src/envelope.js";
-import { validateMessageParams } from "../../packages/forms/src/messages.js";
+import {
+  RESOURCE_CODES, SELECTOR_FIELDS, validateMessageParams,
+} from "../../packages/forms/src/messages.js";
 
 const OPTS = {
   asOfMs: 1000, generatedAtMs: 1000,
@@ -93,6 +95,65 @@ describe("forms message table", () => {
     assert.equal(validateMessageParams("error", "bogus", "error.bogus", undefined), false);
     assert.equal(validateMessageParams("error", "sidecar_missing", "notice.sidecar_missing", undefined), false);
   });
+  test("partial never carries error; notices require a closed severity", () => {
+    const partial = partialSection({ a: 1 }, [makeUnknown("facts", "insufficient_evidence")], OPTS);
+    assert.equal("error" in partial, false);
+    const withError = { ...partial, error: makeError("internal_error") } as unknown;
+    assert.equal(validateViewEnvelope(withError), false);
+    const badSeverity = {
+      ...knownSection({ a: 1 }, OPTS),
+      notices: [{ code: "coverage_provisional", severity: "bogus", messageKey: "notice.coverage_provisional" }],
+    } as unknown;
+    assert.equal(validateViewEnvelope(badSeverity), false);
+    const goodSeverity = {
+      ...knownSection({ a: 1 }, OPTS),
+      notices: [makeNotice("coverage_provisional", "warning")],
+    } as unknown;
+    assert.equal(validateViewEnvelope(goodSeverity), true);
+  });
+
+  test("amount validation rejects numeric values, missing allowance metadata and extra fields", () => {
+    const valid = (data: unknown) => validateViewEnvelope(knownSection(data, OPTS));
+    assert.equal(valid({ amount: { unit: "exact_scaled_usd", value: "42" } }), true);
+    assert.equal(valid({ amount: { unit: "percent_scaled", value: 42 } }), false);
+    assert.equal(valid({ amount: { unit: "exact_scaled_usd", value: "42", perUnit: "tokens" } }), false);
+    assert.equal(valid({ amount: { unit: "list_USD_micros_per_million", value: "42" } }), false);
+    assert.equal(valid({ amount: { unit: "list_USD_micros_per_million", perUnit: "bogus", value: "42" } }), false);
+    assert.equal(valid({ amount: { unit: "list_USD_micros_per_million", perUnit: "tokens", value: "42" } }), true);
+    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "tokens" } }), false);
+    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", quantityUnit: "tokens", kind: "input" } }), false);
+    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", kind: "input" } }), false);
+    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "tokens", kind: "input" } }), true);
+    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "plan_points", kind: "input" } }), false);
+    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "plan_points" } }), true);
+    assert.equal(valid({ amount: { unit: "percent_scaled", value: "-1" } }), false);
+  });
+
+  test("aggregate freshness is consistent: uniform passes through, stale dominates, mixed is unknown", () => {
+    const sec = (freshness: "fresh" | "stale" | "may_be_stale" | "unknown" | "not_applicable") =>
+      knownSection({ a: 1 }, { ...OPTS, freshness });
+    assert.equal(aggregateEnvelope({}, [sec("fresh"), sec("fresh")], OPTS).freshness, "fresh");
+    assert.equal(aggregateEnvelope({}, [sec("not_applicable"), sec("not_applicable")], OPTS).freshness, "not_applicable");
+    assert.equal(aggregateEnvelope({}, [sec("stale"), sec("fresh")], OPTS).freshness, "stale");
+    assert.equal(aggregateEnvelope({}, [sec("may_be_stale"), sec("fresh")], OPTS).freshness, "may_be_stale");
+    assert.equal(aggregateEnvelope({}, [sec("fresh"), sec("not_applicable")], OPTS).freshness, "unknown");
+    assert.equal(aggregateEnvelope({}, [sec("fresh"), sec("unknown")], OPTS).freshness, "unknown");
+  });
+
+  test("closed field/resource code sets match the registered design table", () => {
+    assert.deepEqual([...SELECTOR_FIELDS].sort(), [
+      "asOf", "basis", "category", "clock", "conflict", "device", "from", "host",
+      "id", "inEffect", "method", "model", "origin", "page", "provider",
+      "section", "selector", "stored", "superseded", "taskClass", "tier", "to",
+      "variant",
+    ]);
+    assert.deepEqual([...RESOURCE_CODES].sort(), [
+      "catalog_snapshot", "model", "model_list", "plan", "quota", "report_artifact",
+      "revision", "route", "rule", "rules", "spend", "spend_fact", "status",
+      "transfer_artifact", "view",
+    ]);
+  });
+
   test("builders refuse unregistered code/param combinations", () => {
     assert.throws(() => makeError("sidecar_missing", { field: "section" }));
     assert.throws(() => makeNotice("coverage_provisional", "warning", { count: "1" }));

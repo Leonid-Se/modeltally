@@ -3,6 +3,7 @@ export * from "./messages.js";
 export * from "./envelope.js";
 export * from "./routes.js";
 export * from "./selectors.js";
+export * from "./datetime.js";
 export { openFormsReadPort, classifySidecarOpenError } from "./read-facade.js";
 export type { FormsReadPort, OpenFormsReadOptions, ReportInputs, SidecarDiagnosticCode } from "./read-facade.js";
 export {

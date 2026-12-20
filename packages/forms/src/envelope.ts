@@ -100,14 +100,17 @@ export function knownSection<T>(data: T, opts: EnvelopeOptions): Section<T> {
 export function partialSection<T>(
   data: T,
   unknown: readonly UnknownDimension[],
-  opts: EnvelopeOptions & { readonly error?: ErrorInfo },
+  opts: EnvelopeOptions,
 ): Section<T> {
+  // A partial section has usable data; a failed read is unknown.
+  // `error` therefore never belongs on a partial envelope (§4.1):
+  // section failures that leave usable data are expressed in
+  // unknown[] only, and the validator rejects partial+error.
   if (unknown.length === 0) throw new RangeError("envelope: partial needs unknown[]");
   return {
     ...base<T>("partial", opts),
     data,
     unknown,
-    ...(opts.error !== undefined ? { error: opts.error } : {}),
   };
 }
 
@@ -123,18 +126,14 @@ export function unknownSection<T>(
   };
 }
 
-const FRESHNESS_RANK: Record<Freshness, number> = {
-  stale: 0, may_be_stale: 1, unknown: 2, fresh: 3, not_applicable: 4,
-};
-
 function aggregateFreshness(sections: readonly Section<unknown>[]): Freshness {
-  let worst: Freshness = "not_applicable";
-  for (const s of sections) {
-    if (FRESHNESS_RANK[s.freshness] < FRESHNESS_RANK[worst]) worst = s.freshness;
-  }
-  // fresh only when every section is fresh.
-  if (worst === "fresh" && sections.some((s) => s.freshness !== "fresh")) return "unknown";
-  return worst;
+  const values = sections.map((s) => s.freshness);
+  if (values.every((f) => f === values[0])) return values[0] ?? "unknown";
+  if (values.includes("stale")) return "stale";
+  if (values.includes("may_be_stale")) return "may_be_stale";
+  // Mixed fresh/not_applicable/unknown has no single freshness
+  // claim; the honest aggregate is unknown.
+  return "unknown";
 }
 
 function dedupeUnknown(
@@ -231,9 +230,12 @@ function validUnknown(u: unknown): boolean {
     validateMessageParams("unknown", u["reason"], String(u["messageKey"] ?? ""),
       u["params"] as MessageParams | undefined);
 }
+const SEVERITIES = new Set(["info", "warning", "danger"]);
+
 function validNotice(n: unknown): boolean {
   if (!isRecord(n)) return false;
   return typeof n["code"] === "string" && NOTICE_SET.has(n["code"]) &&
+    typeof n["severity"] === "string" && SEVERITIES.has(n["severity"]) &&
     validateMessageParams("notice", n["code"], String(n["messageKey"] ?? ""),
       n["params"] as MessageParams | undefined);
 }
@@ -244,24 +246,41 @@ function validError(e: unknown): boolean {
       e["params"] as MessageParams | undefined);
 }
 
+function hasExactKeys(v: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(v).sort();
+  const expected = [...keys].sort();
+  return actual.length === expected.length && actual.every((k, i) => k === expected[i]);
+}
+
 function validAmount(v: unknown): boolean {
   if (!isRecord(v) || typeof v["value"] !== "string") return false;
   const unit = v["unit"];
-  if (unit === "exact_scaled_usd" || unit === "percent_scaled" ||
-      unit === "subscription_USD_micros_per_month" || unit === "balance_USD_micros" ||
-      unit === "go_denominator_USD_micros" || unit === "allowance_units") {
-    if (!SCALED_INT_RE.test(v["value"])) return false;
-    if (unit === "allowance_units") {
-      if (typeof v["planVersionId"] !== "string" || v["planVersionId"] === "") return false;
-      if (v["quantityUnit"] === "plan_points") return true;
-      return isTokenUnit(v["quantityUnit"]) && isTokenKind(v["kind"]);
-    }
-    return true;
+  const plainUnits = [
+    "exact_scaled_usd", "percent_scaled", "subscription_USD_micros_per_month",
+    "balance_USD_micros", "go_denominator_USD_micros",
+  ];
+  if (typeof unit === "string" && plainUnits.includes(unit)) {
+    // ExactCost and friends carry no perUnit/kind extras.
+    return hasExactKeys(v, ["unit", "value"]) && SCALED_INT_RE.test(v["value"]);
   }
   if (unit === "list_USD_micros_per_million") {
-    return SCALED_INT_RE.test(v["value"]) && isTokenUnit(v["perUnit"]);
+    return hasExactKeys(v, ["unit", "perUnit", "value"]) &&
+      SCALED_INT_RE.test(v["value"]) && isTokenUnit(v["perUnit"]);
   }
-  if (unit === "percentage_points_scaled") return isSignedScaledInt(v["value"]);
+  if (unit === "percentage_points_scaled") {
+    return hasExactKeys(v, ["unit", "value"]) && isSignedScaledInt(v["value"]);
+  }
+  if (unit === "allowance_units") {
+    if (typeof v["planVersionId"] !== "string" || v["planVersionId"] === "") return false;
+    if (v["quantityUnit"] === "plan_points") {
+      // plan_points allowances carry no token kind/unit dimension.
+      return hasExactKeys(v, ["unit", "value", "planVersionId", "quantityUnit"]) &&
+        SCALED_INT_RE.test(v["value"]);
+    }
+    return hasExactKeys(v, ["unit", "value", "planVersionId", "quantityUnit", "kind"]) &&
+      SCALED_INT_RE.test(v["value"]) &&
+      isTokenUnit(v["quantityUnit"]) && isTokenKind(v["kind"]);
+  }
   return false;
 }
 
@@ -291,7 +310,8 @@ export function validateViewEnvelope(env: unknown): boolean {
   } else if (completeness === "partial") {
     if (!hasData || !hasUnknown) return false;
     if (!(unknown as unknown[]).every(validUnknown)) return false;
-    if ("error" in env && !validError(env["error"])) return false;
+    // error belongs to failed (unknown) scopes only.
+    if ("error" in env) return false;
   } else {
     if (hasData || !hasUnknown) return false;
     if (!(unknown as unknown[]).every(validUnknown)) return false;

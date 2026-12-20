@@ -107,6 +107,9 @@ function hostAllowed(req: IncomingMessage, actualPort: number): boolean {
     hostname = host.slice(1, end);
     portPart = host[end + 1] === ":" ? host.slice(end + 2) : undefined;
   } else {
+    // IPv6 literals must be bracketed in Host; an unbracketed
+    // multi-colon value is malformed, never a host:port split.
+    if ((host.match(/:/g) ?? []).length > 1) return false;
     const colon = host.lastIndexOf(":");
     if (colon >= 0) {
       hostname = host.slice(0, colon);
@@ -468,6 +471,10 @@ export async function startFormsServer(options: FormsServerOptions): Promise<Sta
     origin: `http://127.0.0.1:${actualPort}`,
     close: () => new Promise<void>((resolvePromise) => {
       server.close(() => resolvePromise());
+      // Idle keep-alive sockets (e.g. a fetch client's pool) must
+      // not hold shutdown open; active requests still finish
+      // because only idle connections are closed here.
+      server.closeIdleConnections();
     }),
   };
 }

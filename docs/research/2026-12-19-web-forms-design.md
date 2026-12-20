@@ -209,6 +209,11 @@ a source schema check also uses a read-only open.
 GET must not initialize a database, ingest, evict payloads, refresh quotas,
 resolve credentials, call a CLI command or contact another server. Reuse
 pure/read-side helpers, not the CLI's dispatch or plugin status/RPC handler.
+Database files themselves are read-only (bytes and mtime unchanged, no
+`.journal` and no new database file). One SQLite layer fact is accepted
+honestly: a read-only open of an existing WAL database may create or leave
+`-shm`/`-wal` recovery files; that is not a data write and is the only
+directory change a read may cause.
 Standalone v1 scope (confirmed in issue #39): there is no live or passive
 quota indicator or `host-limits` input in standalone v1; F1 reads persisted
 residual observations only for observed usage. A future adapter must not use
@@ -922,6 +927,15 @@ Rules:
   | Code group | Codes with params | Params (string values) | Emitted when |
   |---|---|---|---|
   | `error` | `invalid_selector` | `field` = closed selector-name code | Request selector is malformed/unknown/repeated/out-of-range (never the raw value) |
+
+  The closed `field` codes are the selector names `section`, `id`, `from`,
+  `to`, `asOf`, `clock`, `basis`, `provider`, `model`, `device`, `page`,
+  `variant`, `taskClass`, `stored`, `inEffect`, `superseded`, `conflict`,
+  `category`, `tier`, plus the registered transport codes `host`, `origin`
+  and `method` (request-level rejections that are not selectors) and the
+  generic `selector` code for unknown, repeated or malformed selector keys
+  whose own name must not be echoed. No other `field` values exist; the
+  contract tests pin this set.
   | `error` | `not_found` | `resource` = closed resource-name code | Syntactically valid selector/ID names no entity or allowed artifact |
   | `error` | `artifact_missing`, `artifact_unreadable`, `artifact_invalid`, `artifact_checksum_missing`, `artifact_checksum_malformed`, `artifact_checksum_mismatch`, `artifact_version_unsupported`, `artifact_unsafe_timestamp` | `artifactId` = validated launch ID | The corresponding F6 check failed |
   | `error` | all other `ErrorCode` values | none | Request/read/validation failure or diagnostic-mode cause |
@@ -2000,9 +2014,14 @@ beyond the G-list:
   and copied commands contain none of those forbidden values/source-only
   keys, and that unknown codes/params collapse to generic messages.
 - No-write: open a writable copy of a fixture sidecar and source in
-  read-only mode; after every route and selector (valid and invalid)
-  assert the files' bytes/mtime and the directory entries are unchanged
-  (no new SQLite side files) and SQLite reports no changes; assert only GET
+  read-only mode, on real WAL fixtures (`journal_mode = WAL`, the
+  production mode — fixtures are never switched to DELETE to hide
+  recovery files); after every route and selector (valid and invalid)
+  assert the database files' bytes/mtime are unchanged, no `.journal`
+  or new database appears, and SQLite reports no changes. The only
+  permitted new directory entries are SQLite `-shm`/`-wal` recovery
+  files for WAL databases (§2.2), with `-wal` carrying no written
+  frames (size 0 when present); assert only GET
   routes exist (all other methods including HEAD return 405), no outbound
   HTTP/socket call occurs (stub `http`, `https`, `net`, `fetch`), and a
   reachable-dependency/static check proves the forms package exposes only

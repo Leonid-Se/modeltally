@@ -3,6 +3,13 @@
 // no writes, no paths in diagnostics. The facade wraps the concrete
 // sidecar store but exposes read methods only; the HTTP layer never
 // sees write-capable helpers or CLI dispatch.
+//
+// SQLite honesty note: opening an existing WAL database read-only
+// may create or leave `-shm`/`-wal` recovery files at the SQLite
+// layer. That is not a data write — the `.db` file bytes/mtime are
+// unchanged and no journal or new database is created — but the
+// directory may gain those recovery files. Tests assert exactly
+// that on real WAL fixtures instead of hiding it.
 
 import { existsSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";

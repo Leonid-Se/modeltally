@@ -1,0 +1,56 @@
+// Datetime conversion for the spend period filters. The browser
+// `datetime-local` input carries a wall time with no offset; the
+// API requires an explicit offset (§4.6). Conversions therefore
+// always attach the numeric UTC offset for the stated wall time,
+// and converting an ISO instant back yields the same wall time —
+// a deep link re-submitted from the form keeps its instant.
+
+/** Format an east-of-UTC offset in minutes as `±HH:MM` (or `Z`). */
+export function formatUtcOffset(offsetEastMinutes: number): string {
+  if (!Number.isSafeInteger(offsetEastMinutes) || Math.abs(offsetEastMinutes) > 14 * 60) {
+    throw new RangeError("datetime: offset out of range");
+  }
+  if (offsetEastMinutes === 0) return "Z";
+  const sign = offsetEastMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(offsetEastMinutes);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
+const WALL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+
+/**
+ * Attach an explicit offset to a `datetime-local` wall time.
+ * The offset must be the offset in effect at that wall time in
+ * the zone the user picked it in (the client derives it from
+ * `Date` parsing of the same wall string).
+ */
+export function wallTimeToIso(wall: string, offsetEastMinutes: number): string {
+  const m = WALL_RE.exec(wall);
+  if (m === null) throw new RangeError("datetime: invalid wall time");
+  const seconds = m[6] ?? "00";
+  return `${wall.slice(0, 16)}:${seconds}${formatUtcOffset(offsetEastMinutes)}`;
+}
+
+/**
+ * Render an ISO instant as a `datetime-local` wall time at the
+ * given offset (default: the runtime local offset at that
+ * instant). Seconds are kept when nonzero so a round trip
+ * through the form preserves the instant exactly.
+ */
+export function isoToWallInput(iso: string, offsetEastMinutes?: number): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const offset = offsetEastMinutes ?? -new Date(ms).getTimezoneOffset();
+  const shifted = new Date(ms + offset * 60_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const base = `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
+  const seconds = shifted.getUTCSeconds();
+  return seconds === 0 ? base : `${base}:${pad(seconds)}`;
+}
+
+/** Runtime-local offset (east of UTC, minutes) for a wall time. */
+export function localOffsetEastMinutes(wall: string): number {
+  const parsed = new Date(wall.length === 16 ? `${wall}:00` : wall);
+  return -parsed.getTimezoneOffset();
+}

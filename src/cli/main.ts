@@ -595,7 +595,7 @@ Commands:
   recommend [--task-class C] [--manual-only] [--host-models provider/model,...]
   signals compute [--dry-run]  (automatic outcome signals; dry-run previews without writing)
   export --out F | import --file F
-  forms serve --sidecar PATH --db PATH [--port N]  (read-only local web forms; port 0 = OS-assigned)
+  forms serve --sidecar PATH --db PATH [--port N]  (read-only local web forms; port 0 = OS-assigned; stop with Ctrl+C)
   backup --out F.db
   delete-all --confirm
   version

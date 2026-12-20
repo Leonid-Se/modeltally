@@ -5,9 +5,13 @@ import {
   type ParsedRoute, type RouteName,
 } from "../../src/routes.js";
 import type {
-  ExactCost, Percent, PercentDelta, QuotaData, Section, SpendDetailData,
-  SpendListData, SpendResponseData, TariffReportView, ViewEnvelope,
+  ExactCost, Percent, PercentDelta, Provenance, QuotaData, Section,
+  SpendDetailData, SpendListData, SpendResponseData, TariffReportView,
+  ViewEnvelope,
 } from "../../src/contract.js";
+import {
+  isoToWallInput, localOffsetEastMinutes, wallTimeToIso,
+} from "../../src/datetime.js";
 import "./styles.css";
 
 const NAV: readonly { readonly name: RouteName; readonly label: string; readonly href: string }[] = [
@@ -201,6 +205,72 @@ function PercentText(props: { readonly value?: Percent }) {
   return <span>{props.value !== undefined ? formatScaledPercent(props.value.value) : "unknown"}</span>;
 }
 
+function Breadcrumbs(props: {
+  readonly trail: readonly { readonly label: string; readonly href?: string }[];
+}) {
+  return (
+    <nav aria-label="Breadcrumb">
+      <ol>
+        {props.trail.map((item, i) => (
+          <li>
+            {item.href !== undefined && i < props.trail.length - 1
+              ? <a href={item.href}>{item.label}</a>
+              : <span aria-current="page">{item.label}</span>}
+          </li>
+        ))}
+      </ol>
+    </nav>
+  );
+}
+
+function ProvenanceSummary(props: { readonly provenance?: Provenance }) {
+  const p = props.provenance;
+  if (p === undefined) return <span>unknown</span>;
+  const hasAny = (p.snapshots ?? []).length > 0 || (p.devices ?? []).length > 0 ||
+    (p.priceGenerations ?? []).length > 0 || (p.pricingBases ?? []).length > 0;
+  if (!hasAny) return <span>sidecar</span>;
+  return (
+    <span>
+      {(p.snapshots ?? []).map((s) => (
+        <span>
+          {"snapshot "}
+          <code>{s.id}</code>
+          {` (${s.sourceKind}, fetched `}
+          <TimeText ms={s.fetchedAtMs} />
+          {") "}
+        </span>
+      ))}
+      {(p.pricingBases ?? []).length > 0 ? <span>{`basis: ${(p.pricingBases ?? []).join(", ")} `}</span> : null}
+      {(p.priceGenerations ?? []).length > 0
+        ? <span>{`price generations: ${(p.priceGenerations ?? []).join(", ")} `}</span> : null}
+      {(p.devices ?? []).map((d) => (
+        <span>
+          {`device (${d.origin})`}
+          {d.deviceId !== undefined ? <>: <code>{d.deviceId}</code></> : ": unattributed"}
+          {" "}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function FactLinks(props: { readonly factIds?: readonly string[] }) {
+  const ids = props.factIds ?? [];
+  if (ids.length === 0) return null;
+  const link = (id: string) => (
+    <a href={buildHash(["spend"], { section: "fact", id })}>{id}</a>
+  );
+  if (ids.length === 1) {
+    return <span> <a href={buildHash(["spend"], { section: "fact", id: ids[0] as string })}>Open fact detail</a></span>;
+  }
+  return (
+    <details>
+      <summary>{`${ids.length} fact details`}</summary>
+      <ul>{ids.map((id) => <li>{link(id)}</li>)}</ul>
+    </details>
+  );
+}
+
 function CliCommandsHint() {
   return (
     <p>
@@ -346,6 +416,10 @@ function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) 
       <Show when={data() !== undefined}>
         <Show when={data()?.section === "fact"} fallback={
           <section aria-label="Unpriced revision">
+            <Breadcrumbs trail={[
+              { label: "Spend", href: buildHash(["spend"]) },
+              { label: "Unpriced revision" },
+            ]} />
             <h2>Unpriced revision</h2>
             <dl>
               <dt>Revision</dt><dd><code>{data()?.revisionId}</code></dd>
@@ -360,6 +434,10 @@ function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) 
           </section>
         }>
           <section aria-label="Fact detail">
+            <Breadcrumbs trail={[
+              { label: "Spend", href: buildHash(["spend"]) },
+              { label: "Fact detail" },
+            ]} />
             <h2>Fact detail</h2>
             <dl>
               <dt>Fact</dt><dd><code>{fact()?.factId}</code></dd>
@@ -373,6 +451,8 @@ function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) 
               <dt>Variant</dt><dd>{data()?.variant ?? "unknown"}</dd>
               <dt>Pricing basis</dt><dd>{fact()?.pricingBasis}</dd>
               <dt>Completeness</dt><dd>{fact()?.completeness}</dd>
+              <dt>Provenance</dt>
+              <dd><ProvenanceSummary provenance={props.section.provenance} /></dd>
             </dl>
             <Show when={fact()?.knownSubtotal !== undefined}>
               <p>Known subtotal: <ExactAmount amount={fact()?.knownSubtotal} /> exact scaled USD (partial fact; not a total)</p>
@@ -423,16 +503,11 @@ function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) 
 }
 
 function isoToLocalInput(value: string | undefined): string {
-  if (value === undefined) return "";
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) return "";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return value === undefined ? "" : isoToWallInput(value);
 }
 
 function localInputToIso(value: string): string {
-  return value.length === 16 ? `${value}:00Z` : `${value}Z`;
+  return wallTimeToIso(value, localOffsetEastMinutes(value));
 }
 
 function SpendFilters(props: { readonly route: ParsedRoute }) {
@@ -458,10 +533,10 @@ function SpendFilters(props: { readonly route: ParsedRoute }) {
         window.location.hash = buildHash(["spend"], params);
       }}
     >
-      <label for="spend-from">From (message time)
+      <label for="spend-from">From (message time, local)
         <input id="spend-from" type="datetime-local" value={from()} onInput={(ev) => setFrom((ev.target as HTMLInputElement).value)} />
       </label>
-      <label for="spend-to">To (message time)
+      <label for="spend-to">To (message time, local)
         <input id="spend-to" type="datetime-local" value={to()} onInput={(ev) => setTo((ev.target as HTMLInputElement).value)} />
       </label>
       <label for="spend-provider">Provider
@@ -518,6 +593,8 @@ function SpendView(props: {
               <p>
                 Known subtotal: <ExactAmount amount={list()?.data?.knownSubtotal} /> exact scaled USD
                 {list()?.completeness === "partial" ? " (partial facts included as known lines only; not a total)" : ""}
+                {" — provenance: "}
+                <ProvenanceSummary provenance={list()?.provenance} />
               </p>
             </Show>
             <Show when={(list()?.data?.groups ?? []).length > 0} fallback={
@@ -532,6 +609,7 @@ function SpendView(props: {
                     <th scope="col">Amount (exact scaled USD)</th>
                     <th scope="col">Facts</th>
                     <th scope="col">Completeness</th>
+                    <th scope="col">Provenance</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -542,6 +620,10 @@ function SpendView(props: {
                       <td><ExactAmount amount={g.amount} /></td>
                       <td>{g.facts}</td>
                       <td>{g.completeness}</td>
+                      <td>
+                        <ProvenanceSummary provenance={g.provenance} />
+                        <FactLinks factIds={g.provenance.factIds} />
+                      </td>
                     </tr>
                   ))}
                 </tbody>

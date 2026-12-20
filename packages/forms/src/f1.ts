@@ -16,7 +16,7 @@ import {
   type SpendUnpricedDetailData, type TariffReportView, type ViewEnvelope,
 } from "./contract.js";
 import {
-  aggregateEnvelope, knownSection, makeNotice, makeUnknown, partialSection,
+  aggregateEnvelope, knownSection, makeError, makeNotice, makeUnknown, partialSection,
   unknownSection, type EnvelopeOptions,
 } from "./envelope.js";
 import {
@@ -126,7 +126,9 @@ function provenanceForFacts(
   const planIds = new Set<string>();
   const priceGens = new Set<string>();
   const normGens = new Set<string>();
+  const factIds = new Set<string>();
   for (const f of facts) {
+    if (f.factId !== undefined && isOpaqueId(f.factId)) factIds.add(f.factId);
     if (PRICING_BASES.includes(f.pricingBasis)) bases.add(f.pricingBasis as PricingBasis);
     if (f.planVersionId !== undefined && isOpaqueId(f.planVersionId)) planIds.add(f.planVersionId);
     const pg = validStamp(f.algoVersion, "pricegen");
@@ -142,6 +144,7 @@ function provenanceForFacts(
     pricingBases: [...bases].sort(),
     priceGenerations: [...priceGens].sort(),
     normGenerations: [...normGens].sort(),
+    factIds: [...factIds].sort(),
     devices: devices.entries,
   };
 }
@@ -218,6 +221,10 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
   const tierInfo = resolveReportTier(inputs.plans, undefined, nowMs);
   const resetsByKey: Record<string, number | undefined> = {};
   for (const row of inputs.residuals) {
+    // Derived Go window grids anchor only on the comparable Go
+    // account scope — a same-named windowKey from another scope
+    // must never supply the anchor.
+    if (row.accountScope !== "opencode-go") continue;
     const key = safeProviderToken(row.windowKey);
     if (key !== undefined && row.resetsAtMs !== undefined && resetsByKey[key] === undefined) {
       resetsByKey[key] = row.resetsAtMs;
@@ -313,9 +320,10 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       : knownSection(rows, reconOpts);
   } catch {
     reconciliationSection = unknownSection(
-      [makeUnknown("plan", "invalid_data")],
+      [makeUnknown("reconciliation", "request_failed")],
       {
         ...sectionOpts(nowMs, { coverage: accountCoverage, freshness: "unknown" }),
+        error: makeError("internal_error"),
       },
     );
   }
@@ -584,6 +592,23 @@ export function buildTariffSection(
   );
 }
 
+/**
+ * Map a stored unknown-line reason to the DTO dimension it
+ * obscures. Token-semantics gaps hide token dimensions; a missing
+ * snapshot/model hides the rate itself; a tariff-rule gap hides
+ * the tariff report for the line. (Denominator gaps are a
+ * share-level concern, not a fact-line dimension.)
+ */
+export function unknownLineDimension(reason: string): DimensionCode {
+  switch (reason) {
+    case "unknown_token_semantics": return "tokens";
+    case "before_first_snapshot":
+    case "unknown_model": return "rate";
+    case "unknown_tariff_rule": return "tariff_report";
+    default: return "facts";
+  }
+}
+
 function mergeTariffUnknown(
   tariff: Section<TariffReportView>,
 ): { newcomers: ReturnType<typeof makeUnknown>[] } {
@@ -652,13 +677,18 @@ export function buildFactDetail(
     pricingBasis: row.pricingBasis as PricingBasis,
     completeness: row.completeness,
     ...(row.completeness === "partial" ? { knownSubtotal: exactCost(row.exactScaledUsd) } : {}),
-    unknownDimensions: row.completeness === "partial" ? (["tokens"] as DimensionCode[]) : [],
+    unknownDimensions: row.completeness === "partial"
+      ? [...new Set(row.unknownLines.map((u) => unknownLineDimension(u.reason)))]
+      : [],
     lines,
     tariffReport: tariff,
     auditCommand: `modeltally tariff report --revision ${row.revisionId} --sidecar <sidecar> --db <db>`,
   };
   const unknowns = [
-    ...(row.completeness === "partial" ? [makeUnknown("tokens", "insufficient_evidence")] : []),
+    ...(row.completeness === "partial"
+      ? [...new Set(row.unknownLines.map((u) => unknownLineDimension(u.reason)))]
+          .map((code) => makeUnknown(code, "insufficient_evidence"))
+      : []),
     ...mergeTariffUnknown(tariff).newcomers,
   ];
   const detailOpts: EnvelopeOptions = {

@@ -732,7 +732,8 @@ export interface FactDetailRow {
   readonly algoVersion: string;
   readonly normVersion: string;
   readonly recordedAtMs: number;
-  readonly acceptedAtMs: number;
+  /** Absent when the stored row has no acceptance timestamp (0). */
+  readonly acceptedAtMs: number | undefined;
 }
 
 /** One stored revision identity for unpriced-detail reads (no raw data). */
@@ -2126,7 +2127,9 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       algoVersion: String(row["algo_version"] ?? ""),
       normVersion: String(row["norm_version"] ?? ""),
       recordedAtMs,
-      acceptedAtMs: acceptedRaw === 0 ? recordedAtMs : acceptedRaw,
+      // A missing acceptance stamp (stored 0) is omitted, never
+      // silently replaced by the recorded/priced time.
+      acceptedAtMs: acceptedRaw === 0 ? undefined : acceptedRaw,
     };
   }
 
@@ -2745,6 +2748,8 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
       const r = candidates[0]?.row as CostRow;
       const baseFact = {
         revisionId: String(r["revision_id"]) as EntityId,
+        ...(r["fact_id"] != null && String(r["fact_id"]) !== ""
+          ? { factId: String(r["fact_id"]) } : {}),
         deviceId: asDeviceId(String(r["device_id"])),
         messageId: String(r["message_id"]),
         ...(r["provider_id"] != null ? { providerId: String(r["provider_id"]) } : {}),
