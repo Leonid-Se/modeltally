@@ -73,10 +73,7 @@ import type {
   UserMessageFactInput,
 } from "../core/ports.js";
 import { serveFormsCommand } from "../../packages/forms/src/serve.js";
-import {
-  parseArtifactFlagValue, validateArtifactSelections,
-  type ArtifactSelection,
-} from "../../packages/forms/src/transfer.js";
+import { collectArtifactSelections } from "../../packages/forms/src/transfer.js";
 
 interface Args {
   readonly positionals: string[];
@@ -694,30 +691,12 @@ async function main(): Promise<void> {
       fail("forms serve: --port must be an integer in [0, 65535]");
     }
     const sourcePath = explicitDb ?? resolvedForms.sourceDbPath;
-    // Repeatable --transfer/--report flags: parseArgs keeps only the
-    // last occurrence, so collect every occurrence from raw argv.
-    // Paths stay in launch configuration only (never in DTOs/logs).
-    const artifactSelections: ArtifactSelection[] = [];
+    // Repeatable --transfer/--report flags come from argv only
+    // (parseArgs keeps only the last occurrence); paths stay in
+    // launch configuration only (never in DTOs/logs/commands).
+    let artifactSelections: ReturnType<typeof collectArtifactSelections>;
     try {
-      const argv = process.argv.slice(2);
-      for (let i = 0; i < argv.length; i++) {
-        const token = argv[i] as string;
-        for (const [flagName, kind] of [["transfer", "envelope"], ["report", "report"]] as const) {
-          if (token === `--${flagName}`) {
-            const value = argv[i + 1];
-            if (value === undefined || value.startsWith("--")) {
-              fail(`forms serve: --${flagName} requires <id>=<path>`);
-            }
-            artifactSelections.push(parseArtifactFlagValue(kind, value as string));
-            i++;
-          } else if (token.startsWith(`--${flagName}=`)) {
-            artifactSelections.push(
-              parseArtifactFlagValue(kind, token.slice(flagName.length + 3)),
-            );
-          }
-        }
-      }
-      validateArtifactSelections(artifactSelections);
+      artifactSelections = collectArtifactSelections(process.argv.slice(2));
     } catch (err) {
       fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
     }

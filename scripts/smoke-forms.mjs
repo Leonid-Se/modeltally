@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -105,4 +105,3 @@ try {
 }
 
 console.log("verify:forms ok (packaged CLI serve smoke)");
-void pathToFileURL;

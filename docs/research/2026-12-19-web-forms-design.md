@@ -729,9 +729,12 @@ check/open races. These read-only inputs are new forms plumbing. The
 browser cannot select a file, send a path or upload bytes; it sees only
 validated artifact IDs and fixed generic display labels (e.g. "Transfer
 artifact") plus the parsed summary, never raw filenames, paths, envelope
-bytes or stdout/stderr. An artifact not selected at launch is `unknown`
-with reason `not_recorded` and no error; an unknown requested ID is
-`not_found`. Link to archive and verification status in F5/F3; the CLI
+bytes or stdout/stderr. With no launch artifacts selected, the summary
+is a known empty `artifacts` list (no synthetic `not_recorded`); a
+request naming an unselected ID is `not_found`. `not_recorded` without
+error is used only where an input is genuinely absent (for example an
+export preview on an uninitialized installation). Link to archive and
+verification status in F5/F3; the CLI
 counts are not a per-item trust report.
 
 **Sections.** Export preview: build a candidate v3 envelope in memory from
@@ -783,8 +786,10 @@ built from the current read snapshot on each request. Label artifact times
 or show them unknown, never imply that the candidate matches a later CLI
 export. *Error*: the section `error.code` distinguishes missing, unreadable,
 invalid, missing/malformed checksum, checksum mismatch, unsupported version
-and unsafe header timestamp; no artifact selected is `unknown` with reason
-`not_recorded` and no error. FK, row timestamp and content conflict failures
+and unsafe header timestamp; no artifact selected at launch is a known
+empty `artifacts` list (not a synthetic `not_recorded`); `not_recorded`
+without error marks only genuinely absent inputs. FK, row timestamp and
+content conflict failures
 from the actual import belong to the CLI; the preview does not claim those
 checks passed.
 
@@ -1796,9 +1801,10 @@ Section rules for these shapes:
   section. A selected artifact's validation failure is that section's
   `unknown` with the specific `error.code` from F6; no `data`, `counts` or
   `importCommand` is shown for an invalid/unknown artifact. An unselected
-  artifact request is `not_found`; a missing input (no launch artifacts at
-  all) is a known empty `artifacts` list plus a `not_recorded` unknown on the
-  relevant preview section.
+  artifact request is `not_found`; with no launch artifacts at all the
+  summary is a known empty `artifacts` list with no synthetic
+  `not_recorded` (that reason, without error, marks only genuinely
+  absent inputs such as an export preview without a device id).
 - Transfer artifact IDs (`artifactId`) use the stricter F6 launch-ID
   pattern `^[a-z][a-z0-9_-]{0,31}$` and are unique across `--transfer` and
   `--report`. `label` is a fixed generic display label derived from the
@@ -1994,7 +2000,9 @@ Per form:
   unsupported version and unsafe timestamp; valid v2 and v3 with verified
   checksums are accepted; unsupported version is refused before checksum
   checks; an invalid/unknown preview has no `importCommand`. An unselected
-  artifact is `not_found`; no selected input is `not_recorded` without error.
+  artifact is `not_found`; no selected input at all is a known empty
+  `artifacts` list, with `not_recorded` reserved for genuinely absent
+  inputs (for example an export preview without a device id).
   A supplied report names the source device and reported counts, with no
   inferred preview match; invoked separately, CLI import leaves new
   snapshots archived and newly imported active rules unverified.

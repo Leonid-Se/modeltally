@@ -15,8 +15,8 @@ import {
   type StatusResponseData, type StatusSummaryData, type ViewEnvelope,
 } from "./contract.js";
 import {
-  aggregateEnvelope, knownSection, makeError, makeUnknown, unknownSection,
-  validateViewEnvelope, wholeFailure,
+  aggregateEnvelope, knownSection, makeError, makeUnknown, partialSection,
+  unknownSection, validateViewEnvelope, wholeFailure,
 } from "./envelope.js";
 import type { ResourceCode } from "./messages.js";
 import type { FormsReadPort } from "./read-facade.js";
@@ -540,12 +540,16 @@ function handleTransfer(
     }
     return buildExportPreviewSection(nowMs, readPort.transferCandidateInputs());
   };
+  const artifactOpts = {
+    ...opts,
+    provenance: { sourceKinds: ["transfer_artifact"] as const },
+  };
   if (selectors.kind === "summary") {
     const artifactsSection = knownSection(
       [...artifacts]
         .sort((a, b) => a.id.localeCompare(b.id))
         .map((a) => ({ id: a.id, kind: a.kind, label: a.label })),
-      opts,
+      artifactOpts,
     );
     const preview = exportPreview();
     const data = { artifacts: artifactsSection, exportPreview: preview };
@@ -571,14 +575,23 @@ function handleTransfer(
   }
   if (kind === "envelope") {
     const result = artifact.preview !== undefined
-      ? knownSection(artifact.preview, opts)
+      ? knownSection(artifact.preview, artifactOpts)
       : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
     const data = { section: "import" as const, id: selectors.id, result };
     return { status: 200, env: aggregateEnvelope(data, [result], opts) };
   }
-  const result = artifact.report !== undefined
-    ? knownSection(artifact.report, opts)
-    : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
+  const dropped = artifact.reportDroppedFields ?? 0;
+  const report = artifact.report;
+  const result = report === undefined
+    ? artifactErrorSection(nowMs, selectors.id, "artifact_invalid")
+    : Object.keys(report).length === 0
+      ? unknownSection(
+          [makeUnknown("report", dropped > 0 ? "invalid_data" : "not_recorded")],
+          artifactOpts,
+        )
+      : dropped > 0
+        ? partialSection(report, [makeUnknown("report", "invalid_data")], artifactOpts)
+        : knownSection(report, artifactOpts);
   const data = { section: "report" as const, id: selectors.id, result };
   return { status: 200, env: aggregateEnvelope(data, [result], opts) };
 }

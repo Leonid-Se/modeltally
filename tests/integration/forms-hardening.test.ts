@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
@@ -8,8 +9,13 @@ import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import type { CatalogSnapshot } from "../../src/core/catalog.js";
 import { validateViewEnvelope } from "../../packages/forms/src/envelope.js";
+import { ERROR_CODES } from "../../packages/forms/src/contract.js";
+import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
+import { startFormsServer } from "../../packages/forms/src/server.js";
+import { loadArtifacts } from "../../packages/forms/src/transfer.js";
+import { writeFileSync } from "node:fs";
 import {
-  NOW, getJson, seedMain, startForms, tmpRoot,
+  DEVICE, NOW, T0, getJson, seedMain, startForms, tmpRoot,
 } from "../helpers/formsSeed.js";
 
 const HOSTILE_FORBIDDEN = [
@@ -21,6 +27,9 @@ const HOSTILE_FORBIDDEN = [
   "SECRET_VALUE",
   "SECRET_EVIDENCE_ID",
   "SECRET_ALIAS_TOKEN",
+  "SECRET_ENTITY",
+  "EVIL TABLE",
+  "SECRET_CURSOR",
   "SECRET\\model-path",
   "sess-secret",
   "rawhash-secret",
@@ -121,6 +130,8 @@ const SWEEP_PATHS = [
   "/api/v1/transfer",
   "/api/v1/transfer?section=export",
   "/api/v1/transfer?section=import&id=notpicked1",
+  "/api/v1/transfer?section=import&id=host-env",
+  "/api/v1/transfer?section=report&id=host-rep",
   "/api/v1/models?page=garbage999",
   "/api/v1/rules?stored=bogus999&inEffect=maybe999",
 ];
@@ -131,7 +142,35 @@ describe("hardening: hostile redaction and envelope invariants", () => {
     const sidecarPath = join(root, "sidecar.db");
     seedMain(sidecarPath);
     seedHostileSnapshot(sidecarPath);
-    const { started, readPort } = await startForms(sidecarPath);
+    // Hostile launch artifacts: secret-shaped entity/table/cursor values
+    // must never be echoed into transfer DTOs.
+    const sha256 = (text: string): string =>
+      createHash("sha256").update(text).digest("hex");
+    const hostilePayload = { SECRET_ENTITY: [{ x: 1 }] };
+    const hostileEnv = {
+      schemaVersion: 3, deviceId: DEVICE, cursor: "42", exportedAtMs: T0,
+      payload: hostilePayload,
+      payloadChecksum: sha256(JSON.stringify({
+        schemaVersion: 3, deviceId: DEVICE, cursor: "42",
+        exportedAtMs: T0, payload: hostilePayload,
+      })),
+    };
+    const envPath = join(root, "hostile-env.json");
+    writeFileSync(envPath, JSON.stringify(hostileEnv), "utf8");
+    const repPath = join(root, "hostile-rep.json");
+    writeFileSync(repPath, JSON.stringify({
+      imported: { "EVIL TABLE SECRET": 3, msg_cost: 2 },
+      sourceDeviceId: DEVICE,
+      cursor: "/home/user/SECRET_CURSOR",
+    }), "utf8");
+    const artifacts = loadArtifacts([
+      { id: "host-env", kind: "envelope", path: envPath },
+      { id: "host-rep", kind: "report", path: repPath },
+    ]);
+    const readPort = openFormsReadPort({ sidecarPath, sourceConfigured: false });
+    const started = await startFormsServer({
+      readPort, port: 0, now: () => NOW, artifacts,
+    });
     try {
       for (const path of SWEEP_PATHS) {
         const r = await getJson(started.origin, path);
@@ -231,6 +270,22 @@ describe("hardening: client static accessibility surface", () => {
     assert.ok(clientSource.includes("mainEl?.focus"));
     assert.equal(clientSource.includes('role="dialog"'), false);
     assert.equal(clientSource.includes("innerHTML"), false);
+  });
+
+  test("ERROR_TEXT covers every contract ERROR_CODE; generic fallback remains", () => {
+    const block = /const ERROR_TEXT[^}]*\};/s.exec(clientSource)?.[0] ?? "";
+    assert.ok(block !== "", "ERROR_TEXT block not found");
+    const keys = [...block.matchAll(/^\s{2}([a-z_]+):/gm)].map((m) => m[1]);
+    for (const code of ERROR_CODES) {
+      assert.ok(keys.includes(code), `ERROR_TEXT missing ${code}`);
+    }
+    // Artifact codes must stay distinguishable (mismatch != missing).
+    assert.ok(block.includes("artifact_checksum_mismatch"));
+    assert.notEqual(
+      /artifact_checksum_mismatch: "([^"]+)"/.exec(block)?.[1],
+      /artifact_missing: "([^"]+)"/.exec(block)?.[1],
+    );
+    assert.ok(clientSource.includes('?? "Unavailable."'));
   });
 
   test("status conveyed as text badges; unknown codes fall back to a generic message", () => {

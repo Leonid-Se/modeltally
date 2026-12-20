@@ -50,6 +50,14 @@ const ERROR_TEXT: Record<string, string> = {
   schema_gate_failed: "The source database did not pass its schema check.",
   sidecar_busy: "The sidecar database is busy. Close the other program and restart the server.",
   io_failed: "The data could not be read.",
+  artifact_missing: "The selected transfer artifact file is missing.",
+  artifact_unreadable: "The selected transfer artifact file could not be read.",
+  artifact_invalid: "The selected transfer artifact is not a valid file for this preview.",
+  artifact_checksum_missing: "The selected transfer artifact has no payload checksum.",
+  artifact_checksum_malformed: "The selected transfer artifact checksum is malformed.",
+  artifact_checksum_mismatch: "The selected transfer artifact checksum does not match its contents (file changed or corrupted).",
+  artifact_version_unsupported: "The selected transfer artifact uses an unsupported schema version.",
+  artifact_unsafe_timestamp: "The selected transfer artifact has an unsafe timestamp.",
   internal_error: "Something went wrong while reading the data.",
 };
 const NOTICE_TEXT: Record<string, string> = {
@@ -1790,7 +1798,9 @@ function ExportPreviewBody(props: { readonly section: Section<TransferResponseDa
           <dt>Cursor</dt><dd>{data()?.cursor ?? "unknown"}</dd>
           <dt>Preview at</dt><dd><TimeOrUnknown ms={data()?.previewAtMs} /></dd>
         </dl>
-        <Show when={(data()?.counts ?? []).length > 0}>
+        <Show when={(data()?.counts ?? []).length > 0} fallback={
+          <p>Zero tables in this preview (the export payload is empty).</p>
+        }>
           <table>
             <caption>Export candidate counts (per entity)</caption>
             <thead><tr><th scope="col">Entity</th><th scope="col">Count</th></tr></thead>
@@ -1920,7 +1930,11 @@ function TransferView(props: { readonly route: ParsedRoute; readonly env: ViewEn
         <section aria-label="Import report">
           <h2>Import report</h2>
           <EnvelopeMessages env={result() ?? props.env} />
-          <Show when={resultData() !== undefined} fallback={<p>No import report supplied.</p>}>
+          <Show when={resultData() !== undefined} fallback={
+            <p>{props.env.error?.code !== undefined && props.env.error.code.startsWith("artifact_")
+              ? "This import report was supplied but could not be read (see the error above)."
+              : "No import report supplied."}</p>
+          }>
             <dl>
               <dt>Source device</dt>
               <dd>{resultData()?.["sourceDeviceId"] !== undefined ? <code>{resultData()?.["sourceDeviceId"]}</code> : "unknown"}</dd>

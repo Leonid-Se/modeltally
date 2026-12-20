@@ -18,7 +18,7 @@ import {
   type ImportReportView, type Section,
 } from "./contract.js";
 import {
-  aggregateEnvelope, knownSection, makeError, makeUnknown, partialSection,
+  knownSection, makeError, makeUnknown, partialSection,
   unknownSection, type EnvelopeOptions,
 } from "./envelope.js";
 import {
@@ -49,6 +49,8 @@ export interface LoadedArtifact {
   readonly errorCode?: ErrorCode;
   readonly preview?: ImportPreviewView;
   readonly report?: ImportReportView;
+  /** Report fields present but unusable and dropped (partial honesty). */
+  readonly reportDroppedFields?: number;
 }
 
 /**
@@ -76,6 +78,35 @@ export function validateArtifactSelections(
   return selections;
 }
 
+/**
+ * Collect repeatable `--transfer`/`--report` selections from raw
+ * argv (both `--flag value` and `--flag=value` spellings; paths may
+ * contain "="). Pure and argv-only by construction: no config file
+ * or request body can select an artifact. Errors are generic and
+ * never echo a path or value.
+ */
+export function collectArtifactSelections(
+  argv: readonly string[],
+): readonly ArtifactSelection[] {
+  const selections: ArtifactSelection[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i] as string;
+    for (const [flagName, kind] of [["transfer", "envelope"], ["report", "report"]] as const) {
+      if (token === `--${flagName}`) {
+        const value = argv[i + 1];
+        if (value === undefined || value.startsWith("--")) {
+          throw new Error(`forms serve: --${flagName} requires <id>=<path>`);
+        }
+        selections.push(parseArtifactFlagValue(kind, value));
+        i++;
+      } else if (token.startsWith(`--${flagName}=`)) {
+        selections.push(parseArtifactFlagValue(kind, token.slice(flagName.length + 3)));
+      }
+    }
+  }
+  return validateArtifactSelections(selections);
+}
+
 /** Parse one raw `<id>=<path>` flag value (path may contain "="). */
 export function parseArtifactFlagValue(
   kind: ArtifactKind,
@@ -97,6 +128,26 @@ function sha256Hex(text: string): string {
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
+
+/**
+ * Export payload entity allowlist: exactly the tables
+ * `exportTables` can emit. Arbitrary payload keys are never echoed
+ * into DTO counts (a checksum-valid hostile envelope must not be
+ * able to smuggle path/secret-shaped entity names into a form).
+ */
+export const EXPORT_ENTITIES: ReadonlySet<string> = new Set([
+  "meta", "src_session", "src_message_revision",
+  "price_snapshot", "price_rate", "model_alias", "go_monthly_usage",
+  "peak_multiplier", "model_privacy", "plan", "plan_version",
+  "revision_norm", "token_count", "msg_cost", "pricing_attempt",
+  "residual_observation", "residual_window", "decision_journal",
+  "model_outcome", "payload_blob", "observation", "interpretation",
+  "rule_assertion", "boundary_evidence", "launch",
+]);
+/** Import-report table names (incl. `<table>_dropped_existing_snapshot`). */
+const REPORT_TABLE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+/** Real cursors are rowid strings or opaque ids — never paths. */
+const CURSOR_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 function safeCountValue(v: unknown): string | undefined {
   if (typeof v === "number") {
@@ -140,14 +191,15 @@ export function validateEnvelopeText(text: string): EnvelopeValidation {
     return { ok: false, code: "artifact_unsafe_timestamp" };
   }
   if (typeof deviceId !== "string" || !isOpaqueId(deviceId) ||
-      typeof cursor !== "string" || cursor.length > 128 ||
-      /[\u0000-\u001f\u007f]/.test(cursor) ||
+      typeof cursor !== "string" || !CURSOR_RE.test(cursor) ||
       !isRecord(payload)) {
     return { ok: false, code: "artifact_invalid" };
   }
   const counts: { entity: string; count: string }[] = [];
   for (const [entity, rows] of Object.entries(payload)) {
-    if (!Array.isArray(rows)) return { ok: false, code: "artifact_invalid" };
+    if (!EXPORT_ENTITIES.has(entity) || !Array.isArray(rows)) {
+      return { ok: false, code: "artifact_invalid" };
+    }
     counts.push({ entity, count: String(rows.length) });
   }
   counts.sort((a, b) => a.entity.localeCompare(b.entity));
@@ -180,7 +232,7 @@ export function validateEnvelopeText(text: string): EnvelopeValidation {
 }
 
 type ReportValidation =
-  | { readonly ok: true; readonly view: ImportReportView }
+  | { readonly ok: true; readonly view: ImportReportView; readonly droppedFields: number }
   | { readonly ok: false; readonly code: ErrorCode };
 
 /**
@@ -196,23 +248,36 @@ export function validateReportText(text: string): ReportValidation {
     return { ok: false, code: "artifact_invalid" };
   }
   if (!isRecord(parsed)) return { ok: false, code: "artifact_invalid" };
+  // Fields that are present but unusable are dropped and counted:
+  // the section becomes partial (or unknown when nothing usable
+  // remains) instead of silently presenting a truncated report.
+  let droppedFields = 0;
   const sourceRaw = parsed["sourceDeviceId"];
   const sourceDeviceId = typeof sourceRaw === "string" && isOpaqueId(sourceRaw)
     ? sourceRaw : undefined;
+  if (sourceRaw !== undefined && sourceDeviceId === undefined) droppedFields++;
   const cursorRaw = parsed["cursor"];
-  const cursor = typeof cursorRaw === "string" && cursorRaw.length <= 128 &&
-    !/[\u0000-\u001f\u007f]/.test(cursorRaw) && cursorRaw !== ""
+  const cursor = typeof cursorRaw === "string" && CURSOR_RE.test(cursorRaw)
     ? cursorRaw : undefined;
+  if (cursorRaw !== undefined && cursor === undefined) droppedFields++;
   let imported: ImportReportView["imported"];
   if (parsed["imported"] !== undefined) {
     if (!isRecord(parsed["imported"])) return { ok: false, code: "artifact_invalid" };
-    imported = Object.entries(parsed["imported"]).flatMap(([table, count]) => {
+    const valid: { table: string; count: string }[] = [];
+    for (const [table, count] of Object.entries(parsed["imported"])) {
       const value = safeCountValue(count);
-      return value === undefined ? [] : [{ table, count: value }];
-    }).sort((a, b) => a.table.localeCompare(b.table));
+      if (!REPORT_TABLE_RE.test(table) || value === undefined) {
+        droppedFields++;
+        continue;
+      }
+      valid.push({ table, count: value });
+    }
+    valid.sort((a, b) => a.table.localeCompare(b.table));
+    if (valid.length > 0) imported = valid;
   }
   return {
     ok: true,
+    droppedFields,
     view: {
       ...(sourceDeviceId !== undefined ? { sourceDeviceId } : {}),
       ...(cursor !== undefined ? { cursor } : {}),
@@ -259,7 +324,7 @@ export function loadArtifacts(
     }
     const result = validateReportText(text);
     return result.ok
-      ? { ...base, report: result.view }
+      ? { ...base, report: result.view, reportDroppedFields: result.droppedFields }
       : { ...base, errorCode: result.code };
   });
 }
@@ -291,7 +356,8 @@ export function buildExportPreviewSection(
 ): Section<ExportPreviewView> {
   const counts = Object.entries(inputs.payload)
     .flatMap(([entity, rows]) =>
-      Array.isArray(rows) ? [{ entity, count: countOf(rows.length) }] : [])
+      EXPORT_ENTITIES.has(entity) && Array.isArray(rows)
+        ? [{ entity, count: countOf(rows.length) }] : [])
     .sort((a, b) => a.entity.localeCompare(b.entity));
   if (inputs.deviceId === undefined || !isOpaqueId(inputs.deviceId)) {
     // Counts stay known without an initialized installation, but no
@@ -299,7 +365,9 @@ export function buildExportPreviewSection(
     return partialSection<ExportPreviewView>(
       { counts, previewAtMs: nowMs },
       [makeUnknown("artifact", "not_recorded")],
-      sectionOpts(nowMs),
+      sectionOpts(nowMs, {
+        provenance: { sourceKinds: ["sidecar", "transfer_preview"] },
+      }),
     );
   }
   const envelope = buildExportEnvelope({
@@ -318,7 +386,7 @@ export function buildExportPreviewSection(
     exportCommand: "modeltally export --out <file> --sidecar <sidecar> --db <db>",
   }, sectionOpts(nowMs, {
     provenance: {
-      sourceKinds: ["sidecar"],
+      sourceKinds: ["sidecar", "transfer_preview"],
       devices: [{ deviceId: inputs.deviceId, origin: "local" }],
     },
   }));
@@ -330,15 +398,7 @@ export function artifactErrorSection<T>(
   code: ErrorCode,
 ): Section<T> {
   return unknownSection([makeUnknown("artifact", "request_failed")], {
-    ...sectionOpts(nowMs),
+    ...sectionOpts(nowMs, { provenance: { sourceKinds: ["transfer_artifact"] } }),
     error: makeError(code, { artifactId }),
   });
-}
-
-export function wrapTransferSection<T>(
-  nowMs: number,
-  data: { readonly section: string; readonly result: Section<T> },
-  result: Section<T>,
-): ReturnType<typeof aggregateEnvelope<{ section: string; result: Section<T> }>> {
-  return aggregateEnvelope(data, [result], sectionOpts(nowMs));
 }

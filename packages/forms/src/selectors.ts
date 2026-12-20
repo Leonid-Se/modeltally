@@ -2,7 +2,7 @@
 // validates names, presence, bounds, syntax and combinations
 // independently of the browser; failures never echo raw values.
 
-import { isOpaqueId, type OpaqueId } from "./contract.js";
+import { isArtifactId, isOpaqueId, type OpaqueId } from "./contract.js";
 import { isSelectorField, type SelectorField } from "./messages.js";
 import { STATUS_SECTION_NAMES, type StatusSectionName } from "./contract.js";
 import {
@@ -470,7 +470,7 @@ export function parseTransferSelectors(params: ReadonlyMap<string, string>): Tra
     return { kind: "invalid", field: "section" };
   }
   const id = params.get("id");
-  if (id === undefined || !/^[a-z][a-z0-9_-]{0,31}$/.test(id)) {
+  if (id === undefined || !isArtifactId(id)) {
     return { kind: "invalid", field: "id" };
   }
   return section === "import" ? { kind: "import", id } : { kind: "report", id };

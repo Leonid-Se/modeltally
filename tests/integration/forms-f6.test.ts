@@ -8,7 +8,8 @@ import { describe, test } from "node:test";
 import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
 import { startFormsServer, type StartedFormsServer } from "../../packages/forms/src/server.js";
 import {
-  loadArtifacts, validateArtifactSelections,
+  collectArtifactSelections, loadArtifacts, parseArtifactFlagValue,
+  validateArtifactSelections,
   type LoadedArtifact,
 } from "../../packages/forms/src/transfer.js";
 import { buildExportEnvelope } from "../../src/core/export.js";
@@ -345,6 +346,168 @@ describe("F6 transfer preview and report", () => {
       assert.ok(result.data.counts !== undefined);
       assert.equal("payloadChecksum" in result.data, false);
       assert.equal("deviceId" in result.data, false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("provenance: artifact sections are transfer_artifact, export preview is sidecar+transfer_preview", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const envPath = writeArtifact(root, "prov-env.json", JSON.stringify(envelopeObject()));
+    const repPath = writeArtifact(root, "prov-rep.json", JSON.stringify({
+      imported: { msg_cost: 1 }, sourceDeviceId: DEVICE, cursor: "42",
+    }));
+    const artifacts = loadArtifacts([
+      { id: "prov-env", kind: "envelope", path: envPath },
+      { id: "prov-rep", kind: "report", path: repPath },
+    ]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const imp = await getJson(started.origin, "/api/v1/transfer?section=import&id=prov-env");
+      assert.deepEqual(imp.env.data.result.provenance.sourceKinds, ["transfer_artifact"]);
+      const rep = await getJson(started.origin, "/api/v1/transfer?section=report&id=prov-rep");
+      assert.deepEqual(rep.env.data.result.provenance.sourceKinds, ["transfer_artifact"]);
+      const exp = await getJson(started.origin, "/api/v1/transfer?section=export");
+      assert.deepEqual(exp.env.data.result.provenance.sourceKinds,
+        ["sidecar", "transfer_preview"]);
+      const summary = await getJson(started.origin, "/api/v1/transfer");
+      assert.deepEqual(summary.env.data.artifacts.provenance.sourceKinds,
+        ["transfer_artifact"]);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("hostile entity names, table names and path-like cursors are never echoed", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const hostileEnv = writeArtifact(root, "hostile-env.json", JSON.stringify(
+      envelopeObject({ payload: { SECRET_ENTITY: [{ x: 1 }] } }),
+    ));
+    const hostileCursor = writeArtifact(root, "hostile-cursor.json", JSON.stringify(
+      envelopeObject({ cursor: "C:\\SECRET\\cursor-path" }),
+    ));
+    const hostileRep = writeArtifact(root, "hostile-rep.json", JSON.stringify({
+      imported: { "EVIL TABLE SECRET": 3, msg_cost: 2 },
+      sourceDeviceId: DEVICE,
+      cursor: "/home/user/SECRET_CURSOR",
+    }));
+    const artifacts = loadArtifacts([
+      { id: "host-env", kind: "envelope", path: hostileEnv },
+      { id: "host-cur", kind: "envelope", path: hostileCursor },
+      { id: "host-rep", kind: "report", path: hostileRep },
+    ]);
+    assert.equal(artifacts.find((a) => a.id === "host-env")?.errorCode, "artifact_invalid");
+    assert.equal(artifacts.find((a) => a.id === "host-cur")?.errorCode, "artifact_invalid");
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      for (const [path, id] of [
+        ["/api/v1/transfer?section=import&id=host-env", "host-env"],
+        ["/api/v1/transfer?section=import&id=host-cur", "host-cur"],
+      ] as const) {
+        const r = await getJson(started.origin, path);
+        assert.equal(r.env.error.code, "artifact_invalid", id);
+        assert.equal(r.body.includes("SECRET_ENTITY"), false, id);
+        assert.equal(r.body.includes("SECRET\\cursor-path"), false, id);
+        assert.equal(r.body.includes(root), false, id);
+      }
+      const rep = await getJson(started.origin, "/api/v1/transfer?section=report&id=host-rep");
+      assert.equal(rep.env.data.result.completeness, "partial");
+      assert.deepEqual(rep.env.data.result.data.imported, [{ table: "msg_cost", count: "2" }]);
+      assert.equal("cursor" in rep.env.data.result.data, false);
+      assert.equal(rep.body.includes("SECRET_CURSOR"), false);
+      assert.equal(rep.body.includes("EVIL TABLE"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("report honesty: dropped fields make partial, empty report is unknown without error", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const partialPath = writeArtifact(root, "partial-rep.json", JSON.stringify({
+      imported: { msg_cost: 2, "bad table!": 3 },
+      sourceDeviceId: "not an opaque id!",
+    }));
+    const emptyPath = writeArtifact(root, "empty-rep.json", "{}");
+    const artifacts = loadArtifacts([
+      { id: "rep-part", kind: "report", path: partialPath },
+      { id: "rep-empty", kind: "report", path: emptyPath },
+    ]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const partial = await getJson(started.origin, "/api/v1/transfer?section=report&id=rep-part");
+      assert.equal(partial.env.data.result.completeness, "partial");
+      assert.ok(partial.env.data.result.unknown.some((u: any) =>
+        u.code === "report" && u.reason === "invalid_data"));
+      assert.deepEqual(partial.env.data.result.data.imported, [{ table: "msg_cost", count: "2" }]);
+      assert.equal(partial.body.includes("bad table"), false);
+
+      const empty = await getJson(started.origin, "/api/v1/transfer?section=report&id=rep-empty");
+      assert.equal(empty.env.completeness, "unknown");
+      assert.equal(empty.env.error, undefined);
+      assert.ok(empty.env.unknown.some((u: any) =>
+        u.code === "report" && u.reason === "not_recorded"));
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("collectArtifactSelections parses argv forms without echoing paths", () => {
+    const selections = collectArtifactSelections([
+      "forms", "serve",
+      "--transfer", "env-one=/tmp/SECRET_PATH_A.json",
+      "--report=rep-one=/tmp/with=equals.json",
+      "--transfer", "env-two=/tmp/b.json",
+    ]);
+    assert.deepEqual(selections.map((s) => [s.id, s.kind]), [
+      ["env-one", "envelope"],
+      ["rep-one", "report"],
+      ["env-two", "envelope"],
+    ]);
+    assert.equal(selections[1]?.path, "/tmp/with=equals.json");
+    assert.equal(parseArtifactFlagValue("envelope", "x1=/tmp/a=b.json").path, "/tmp/a=b.json");
+
+    const throwsWithoutEcho = (argv: string[], secret: string) => {
+      try {
+        collectArtifactSelections(argv);
+        assert.fail("expected throw");
+      } catch (err) {
+        assert.equal(err instanceof Error ? err.message.includes(secret) : true, false);
+      }
+    };
+    throwsWithoutEcho(["--transfer", "dup1=/tmp/SECRET_PATH_B.json", "--report", "dup1=/tmp/other.json"], "SECRET_PATH_B");
+    throwsWithoutEcho(["--transfer", "Bad_Id=/tmp/SECRET_PATH_C.json"], "SECRET_PATH_C");
+    throwsWithoutEcho(["--transfer=onlyid"], "onlyid");
+    throwsWithoutEcho(["--transfer", "empty-path="], "empty-path");
+    assert.throws(
+      () => collectArtifactSelections(["--transfer"]),
+      /--transfer requires <id>=<path>/,
+    );
+    // Sections of argv that are not artifact flags are ignored.
+    assert.equal(collectArtifactSelections(["--sidecar", "/tmp/s.db", "--port", "0"]).length, 0);
+  });
+
+  test("summary without launch artifacts: known empty list, no synthetic not_recorded", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, []);
+    try {
+      const summary = await getJson(started.origin, "/api/v1/transfer");
+      assert.equal(summary.status, 200);
+      assert.equal(summary.env.data.artifacts.completeness, "known");
+      assert.deepEqual(summary.env.data.artifacts.data, []);
+      assert.equal(summary.env.error, undefined);
+      assert.equal(summary.env.data.exportPreview.completeness, "known");
     } finally {
       await started.close();
       readPort.close();

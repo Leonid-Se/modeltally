@@ -330,6 +330,9 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       assert.equal("deviceId" in unattributed, false);
       assert.equal(unattributed.outcomes, "1");
       assert.equal(unattributed.launches, "1");
+      // Unattributed aggregate always sorts last (never as "").
+      assert.equal(devices[devices.length - 1]?.deviceId, undefined);
+      assert.equal(devices[devices.length - 1]?.origin, "unknown");
     } finally {
       await started.close();
       readPort.close();
