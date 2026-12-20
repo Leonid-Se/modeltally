@@ -175,11 +175,27 @@ function collectUtcDays(node: unknown): Set<number> | "invalid" {
  * or "invalid" when it cannot be represented exactly (several bounds,
  * malformed date node, unparseable value).
  */
-function mentionsKey(node: unknown, key: string): boolean {
-  if (Array.isArray(node)) return node.some((el) => mentionsKey(el, key));
+/**
+ * True only when the condition PROVES the rule is batch-only: a batch:true
+ * in a conjunction, all of whose disjunction branches are batch-only.
+ * `any: [{batch:true}, {utc_hours}]` is not batch-only (the local branch
+ * can match).
+ */
+function isBatchOnly(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(isBatchOnly); // bare array = all
   if (!isRecord(node)) return false;
-  if (node[key] !== undefined) return true;
-  return Object.values(node).some((value) => mentionsKey(value, key));
+  let required = false;
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "batch") {
+      if (value === true) required = true;
+      else if (value !== false) return false;
+    } else if (key === "all") {
+      if (isBatchOnly(value)) required = true;
+    } else if (key === "any") {
+      if (Array.isArray(value) && value.length > 0 && value.every(isBatchOnly)) required = true;
+    }
+  }
+  return required;
 }
 
 function dateGteOf(node: unknown): string | undefined | "invalid" {
@@ -243,8 +259,8 @@ function parseDateMultipliers(
     const when = entry["when"];
     if (typeof factor !== "number") {
       if (isRecord(factor)) {
-        // A batch-scoped rule never applies to local calls.
-        if (isRecord(when) && mentionsKey(when, "batch")) continue;
+        // A provably batch-only rule never applies to local calls.
+        if (isRecord(when) && isBatchOnly(when)) continue;
         // A record factor is a modality adjustment. A `text` factor
         // applies to the token kinds we price, so it must not be
         // silently dropped; other modalities do not price here.
@@ -387,8 +403,8 @@ function parseTimeMultipliers(
     const when = entry["when"];
     if (typeof factor !== "number") {
       if (isRecord(factor)) {
-        // A batch-scoped rule never applies to local calls.
-        if (isRecord(when) && mentionsKey(when, "batch")) continue;
+        // A provably batch-only rule never applies to local calls.
+        if (isRecord(when) && isBatchOnly(when)) continue;
         // A `text` factor applies to the token kinds we price: unknown.
         if (Object.hasOwn(factor, "text")) return undefined;
         // With a time/date condition the two cannot be separated.

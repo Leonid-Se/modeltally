@@ -1255,6 +1255,12 @@ describe("catalog multiplier normalization (audit #37 A1)", () => {
       [{ factor: 2, when: { utc_days: "mon", utc_hours: hours } }],
       // A text-modality factor applies to the token kinds we price.
       [{ factor: { text: 0.5 } }],
+      // Not batch-only: the local utc branch can match, so dropping the
+      // text factor would misprice; fail closed instead.
+      [{
+        factor: { text: 2 },
+        when: { any: [{ batch: true }, { utc_hours: { gte: "09:00", lt: "17:00" } }] },
+      }],
     ]) {
       assert.equal(normalize(multipliers).rates.length, 0, JSON.stringify(multipliers));
     }
