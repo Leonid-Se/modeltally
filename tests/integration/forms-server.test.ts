@@ -323,8 +323,8 @@ describe("forms no-write guarantee", () => {
     const sourcePath = join(root, "opencode.db");
     makeSidecar(sidecarPath);
     makeSource(sourcePath);
-    // Remove transient WAL side files left by fixture creation paths
-    // other than the two databases under test.
+    // Baseline entries are captured after fixture creation, which
+    // may itself leave WAL side files next to the databases.
     // Real WAL fixtures (production journal_mode = WAL), never
     // switched to DELETE: a read-only WAL open may create or leave
     // -shm/-wal recovery files at the SQLite layer. That is not a

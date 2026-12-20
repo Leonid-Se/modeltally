@@ -4,8 +4,10 @@ import { describe, test } from "node:test";
 import type { FactDetailRow } from "../../src/adapters/sidecar/sidecar.js";
 import type { TariffReportReadInputs } from "../../src/core/tariff-report-read.js";
 import type { Plan } from "../../src/domain/plans.js";
+import type { PricedFact } from "../../src/core/ports.js";
 import {
-  buildFactDetail, buildQuota, buildTariffSection, unknownLineDimension,
+  buildFactDetail, buildQuota, buildSpendList, buildTariffSection,
+  FACT_IDS_PROVENANCE_CAP, unknownLineDimension,
 } from "../../packages/forms/src/f1.js";
 import type { ReportInputs } from "../../packages/forms/src/read-facade.js";
 
@@ -97,5 +99,50 @@ describe("reconciliation failure shape", () => {
     assert.ok(recon?.unknown?.some((u) => u.code === "reconciliation" && u.reason === "request_failed"));
     assert.equal(env.data?.windows.completeness, "known");
     assert.equal(env.completeness, "partial");
+  });
+});
+
+describe("aggregate provenance factIds cap", () => {
+  function syntheticFact(index: number): PricedFact {
+    return {
+      revisionId: `rev-unit-${index}` as never,
+      factId: `fact-${String(index).padStart(4, "0")}`,
+      deviceId: "device-unit-1" as never,
+      messageId: `msg-unit-${index}`,
+      providerId: "opencode-go",
+      modelId: "model-a",
+      timestampMs: T0,
+      pricingBasis: "at_time",
+      completeness: "full",
+      exactScaledUsd: 0n,
+      unknownLines: [],
+    } as PricedFact;
+  }
+
+  test("provenance factIds are capped deterministically; small sets stay whole", () => {
+    const many: PricedFact[] = Array.from(
+      { length: FACT_IDS_PROVENANCE_CAP + 50 },
+      (_, i) => syntheticFact(i),
+    );
+    const env = buildSpendList(NOW, {
+      facts: many, snapshots: [], plans: [], residuals: [], deviceId: undefined,
+    }, { kind: "list", toMs: NOW });
+    const list = env.data !== undefined && "list" in env.data ? env.data.list : undefined;
+    assert.equal(list?.completeness, "known");
+    const basisGroup = list?.data?.groups.find((g) => g.groupBy === "basis");
+    const ids = basisGroup?.provenance.factIds ?? [];
+    assert.equal(ids.length, FACT_IDS_PROVENANCE_CAP);
+    assert.equal(ids[0], "fact-0000");
+    assert.deepEqual(ids, [...ids].sort());
+    assert.equal(new Set(ids).size, FACT_IDS_PROVENANCE_CAP);
+
+    const few = buildSpendList(NOW, {
+      facts: [syntheticFact(0), syntheticFact(1)],
+      snapshots: [], plans: [], residuals: [], deviceId: undefined,
+    }, { kind: "list", toMs: NOW });
+    const fewList = few.data !== undefined && "list" in few.data ? few.data.list : undefined;
+    const fewIds = fewList?.data?.groups
+      .find((g) => g.groupBy === "basis")?.provenance.factIds ?? [];
+    assert.deepEqual(fewIds, ["fact-0000", "fact-0001"]);
   });
 });

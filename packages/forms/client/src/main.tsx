@@ -1357,6 +1357,9 @@ function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
       <EnvelopeMessages env={props.env} />
       <section aria-label="Last observation">
         <h2>Last observation</h2>
+        <p>
+          <a href={buildHash(["status"], { section: "catalog" })}>Catalog status and freshness</a>
+        </p>
         <Show when={windows()?.data !== undefined} fallback={<EnvelopeMessages env={windows() ?? props.env} />}>
           <Show when={(windows()?.data ?? []).length > 0} fallback={
             <div class="state-box"><p>No provider observation recorded.</p><CliCommandsHint /></div>
@@ -1381,7 +1384,13 @@ function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
                     <td>{w.status}{w.resetPassed === true ? " — reset passed" : ""}</td>
                     <td><PercentText value={w.usedPercent} /></td>
                     <td>{w.resetsAtMs !== undefined ? <TimeText ms={w.resetsAtMs} /> : "unknown"}</td>
-                    <td><TimeText ms={w.observedAtMs} /></td>
+                    <td>
+                      <TimeText ms={w.observedAtMs} />
+                      {" "}
+                      <a href={buildHash(["status"], { section: "observations" })}>
+                        residual observation <code>{w.observationId}</code>
+                      </a>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1411,7 +1420,17 @@ function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
               <tbody>
                 {(reconciliation()?.data ?? []).map((r) => (
                   <tr>
-                    <td>{r.accountScope}</td>
+                    <td>
+                      {r.accountScope}
+                      {r.observationId !== undefined
+                        ? <>
+                            {" "}
+                            <a href={buildHash(["status"], { section: "observations" })}>
+                              observation <code>{r.observationId}</code>
+                            </a>
+                          </>
+                        : null}
+                    </td>
                     <td>{r.windowKey}</td>
                     <td>{r.status}</td>
                     <td><PercentText value={r.computed} /></td>

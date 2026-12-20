@@ -40,6 +40,15 @@ import { isBoundedToken, type SpendSelectors } from "./selectors.js";
 import type { ReportInputs } from "./read-facade.js";
 
 const FULL_SCALED = FULL_PERCENT_SCALED_VALUE;
+/**
+ * Cap on fact ids carried in aggregate provenance (design §4.3):
+ * the full set is unbounded on long histories, while snapshots,
+ * bases and generations still identify the inputs. The first ids
+ * in sorted order are kept deterministically, so links built from
+ * a group's provenance keep working for the facts shown; fact
+ * detail itself always carries its own single id.
+ */
+export const FACT_IDS_PROVENANCE_CAP = 100;
 const PRICING_BASES: readonly string[] = [
   "at_time", "retroactive_estimate", "fallback_assumption", "no_usage",
 ];
@@ -144,7 +153,7 @@ function provenanceForFacts(
     pricingBases: [...bases].sort(),
     priceGenerations: [...priceGens].sort(),
     normGenerations: [...normGens].sort(),
-    factIds: [...factIds].sort(),
+    factIds: [...factIds].sort().slice(0, FACT_IDS_PROVENANCE_CAP),
     devices: devices.entries,
   };
 }

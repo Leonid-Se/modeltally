@@ -44,6 +44,27 @@ describe("hash route parser", () => {
     assert.equal(invalid.kind, "invalid");
     assert.equal(JSON.stringify(invalid).includes("<script>"), false);
   });
+  test("quota-to-status links use validated fixed section params", () => {
+    // The quota view links window rows to the residual observations
+    // section and to the catalog status section (design §3 F1
+    // Navigation) exclusively through buildHash with fixed values.
+    assert.equal(
+      buildHash(["status"], { section: "observations" }),
+      "#/status?section=observations",
+    );
+    assert.equal(
+      buildHash(["status"], { section: "catalog" }),
+      "#/status?section=catalog",
+    );
+    for (const section of ["observations", "catalog"]) {
+      const parsed = parseHash(buildHash(["status"], { section }));
+      assert.equal(parsed.kind, "route");
+      if (parsed.kind === "route") {
+        assert.equal(parsed.route.name, "status");
+        assert.equal(parsed.route.query["section"], section);
+      }
+    }
+  });
   test("buildHash re-encodes segments and query values", () => {
     assert.equal(buildHash(["models", "prov", "a/b c"]), "#/models/prov/a%2Fb%20c");
     assert.equal(buildHash(["spend"], { provider: "a+b c" }), "#/spend?provider=a%2Bb+c");

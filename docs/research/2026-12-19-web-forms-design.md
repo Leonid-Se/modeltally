@@ -936,6 +936,13 @@ Rules:
   generic `selector` code for unknown, repeated or malformed selector keys
   whose own name must not be echoed. No other `field` values exist; the
   contract tests pin this set.
+
+  The closed `resource` codes are `view`, `route`, `status`,
+  `catalog_snapshot`, `quota`, `spend`, `spend_fact`, `revision`,
+  `model_list`, `model`, `plan`, `rules`, `rule`, `transfer_artifact`
+  and `report_artifact` (`RESOURCE_CODES` in
+  `packages/forms/src/messages.ts`). No other `resource` values exist;
+  the contract tests pin this set.
   | `error` | `not_found` | `resource` = closed resource-name code | Syntactically valid selector/ID names no entity or allowed artifact |
   | `error` | `artifact_missing`, `artifact_unreadable`, `artifact_invalid`, `artifact_checksum_missing`, `artifact_checksum_malformed`, `artifact_checksum_mismatch`, `artifact_version_unsupported`, `artifact_unsafe_timestamp` | `artifactId` = validated launch ID | The corresponding F6 check failed |
   | `error` | all other `ErrorCode` values | none | Request/read/validation failure or diagnostic-mode cause |
