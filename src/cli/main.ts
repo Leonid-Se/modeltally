@@ -73,6 +73,10 @@ import type {
   UserMessageFactInput,
 } from "../core/ports.js";
 import { serveFormsCommand } from "../../packages/forms/src/serve.js";
+import {
+  parseArtifactFlagValue, validateArtifactSelections,
+  type ArtifactSelection,
+} from "../../packages/forms/src/transfer.js";
 
 interface Args {
   readonly positionals: string[];
@@ -595,7 +599,7 @@ Commands:
   recommend [--task-class C] [--manual-only] [--host-models provider/model,...]
   signals compute [--dry-run]  (automatic outcome signals; dry-run previews without writing)
   export --out F | import --file F
-  forms serve --sidecar PATH --db PATH [--port N]  (read-only local web forms; port 0 = OS-assigned; stop with Ctrl+C)
+  forms serve --sidecar PATH --db PATH [--port N] [--transfer ID=PATH]... [--report ID=PATH]...  (read-only local web forms; --db is the OpenCode source DB; port 0 = OS-assigned; stop with Ctrl+C)
   backup --out F.db
   delete-all --confirm
   version
@@ -690,6 +694,33 @@ async function main(): Promise<void> {
       fail("forms serve: --port must be an integer in [0, 65535]");
     }
     const sourcePath = explicitDb ?? resolvedForms.sourceDbPath;
+    // Repeatable --transfer/--report flags: parseArgs keeps only the
+    // last occurrence, so collect every occurrence from raw argv.
+    // Paths stay in launch configuration only (never in DTOs/logs).
+    const artifactSelections: ArtifactSelection[] = [];
+    try {
+      const argv = process.argv.slice(2);
+      for (let i = 0; i < argv.length; i++) {
+        const token = argv[i] as string;
+        for (const [flagName, kind] of [["transfer", "envelope"], ["report", "report"]] as const) {
+          if (token === `--${flagName}`) {
+            const value = argv[i + 1];
+            if (value === undefined || value.startsWith("--")) {
+              fail(`forms serve: --${flagName} requires <id>=<path>`);
+            }
+            artifactSelections.push(parseArtifactFlagValue(kind, value as string));
+            i++;
+          } else if (token.startsWith(`--${flagName}=`)) {
+            artifactSelections.push(
+              parseArtifactFlagValue(kind, token.slice(flagName.length + 3)),
+            );
+          }
+        }
+      }
+      validateArtifactSelections(artifactSelections);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
+    }
     await serveFormsCommand({
       sidecarPath: resolvedForms.sidecarDbPath,
       ...(sourcePath !== undefined ? { sourcePath } : {}),
@@ -698,6 +729,7 @@ async function main(): Promise<void> {
       ...(formsConfig.identity !== undefined ? { identityRaw: formsConfig.identity } : {}),
       ...(formsConfig.retention !== undefined ? { retention: formsConfig.retention } : {}),
       ...(formsConfig.privacy !== undefined ? { privacy: formsConfig.privacy } : {}),
+      ...(artifactSelections.length > 0 ? { artifactSelections } : {}),
     });
     return;
   }

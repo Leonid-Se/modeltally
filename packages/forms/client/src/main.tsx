@@ -8,6 +8,7 @@ import type {
   ExactCost, ModelCardData, ModelListData, Percent, PercentDelta, PlanData,
   Provenance, QuotaData, RuleDetailData, RuleListData, RulePredicateView,
   Section, SpendDetailData, SpendListData, SpendResponseData, TariffReportView,
+  TransferResponseData,
   ViewEnvelope,
 } from "../../src/contract.js";
 import {
@@ -508,6 +509,7 @@ function StatusView(props: { readonly env: EnvelopeLike; readonly route: ParsedR
             {STATUS_SECTION_LINKS.map((s) => (
               <li><a href={buildHash(["status"], { section: s.name })}>{s.label}</a></li>
             ))}
+            <li><a href={buildHash(["transfer"])}>Transfer artifacts and reports</a></li>
           </ul>
         </nav>
       </Show>
@@ -1233,6 +1235,7 @@ function RuleDetailView(props: { readonly env: ViewEnvelope<RuleDetailData> }) {
             </p>
             <p>The CLI rechecks the stored status and any existing active approval before writing.</p>
           </Show>
+          <p><a href={buildHash(["transfer"])}>Transfer artifacts and import reports</a></p>
         </section>
       </Show>
     </>
@@ -1775,6 +1778,172 @@ function SpendView(props: {
   );
 }
 
+function ExportPreviewBody(props: { readonly section: Section<TransferResponseData extends never ? never : import("../../src/contract.js").ExportPreviewView> }) {
+  const data = () => props.section.data;
+  return (
+    <>
+      <EnvelopeMessages env={props.section} />
+      <Show when={data() !== undefined} fallback={<p>No export candidate is available.</p>}>
+        <dl>
+          <dt>Device</dt>
+          <dd>{data()?.deviceId !== undefined ? <code>{data()?.deviceId}</code> : "unknown (not initialized)"}</dd>
+          <dt>Cursor</dt><dd>{data()?.cursor ?? "unknown"}</dd>
+          <dt>Preview at</dt><dd><TimeOrUnknown ms={data()?.previewAtMs} /></dd>
+        </dl>
+        <Show when={(data()?.counts ?? []).length > 0}>
+          <table>
+            <caption>Export candidate counts (per entity)</caption>
+            <thead><tr><th scope="col">Entity</th><th scope="col">Count</th></tr></thead>
+            <tbody>
+              {(data()?.counts ?? []).map((c) => (
+                <tr><td>{c.entity}</td><td>{c.count}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </Show>
+        <Show when={data()?.payloadChecksum !== undefined}>
+          <p>
+            {"Candidate checksum (this preview only): "}
+            <code>{data()?.payloadChecksum}</code>
+            <CopyButton label="Copy candidate checksum" text={data()?.payloadChecksum ?? ""} />
+          </p>
+        </Show>
+        <Show when={data()?.exportCommand !== undefined}>
+          <p>
+            {"Export on the server: "}
+            <code>{data()?.exportCommand}</code>
+            <CopyButton label="Copy export command" text={data()?.exportCommand ?? ""} />
+          </p>
+          <p>A later CLI export may differ in time or data; this candidate checksum belongs only to this preview.</p>
+        </Show>
+      </Show>
+    </>
+  );
+}
+
+function TransferView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<TransferResponseData> }) {
+  const rawData = () => props.env.data as unknown as AnyRecord | undefined;
+  const sectionKind = () => props.route.query["section"] ?? "";
+  const isSummary = () => rawData() !== undefined && "artifacts" in (rawData() as AnyRecord);
+  const result = (): EnvelopeLike | undefined => rawData()?.["result"] as EnvelopeLike | undefined;
+  const resultData = (): AnyRecord | undefined => (result()?.data ?? undefined) as AnyRecord | undefined;
+  return (
+    <>
+      <Show when={sectionKind() !== ""}>
+        <Breadcrumbs trail={[
+          { label: "Transfer", href: buildHash(["transfer"]) },
+          { label: sectionKind() === "import" ? "Import preview"
+            : sectionKind() === "report" ? "Import report" : "Export preview" },
+        ]} />
+      </Show>
+      <EnvelopeMessages env={props.env} />
+      <Show when={isSummary()}>
+        <section aria-label="Artifacts">
+          <h2>Selected artifacts</h2>
+          <EnvelopeMessages env={(rawData()?.["artifacts"] as EnvelopeLike | undefined) ?? props.env} />
+          <Show when={((rawData()?.["artifacts"] as Section<readonly AnyRecord[]> | undefined)?.data ?? []).length > 0} fallback={
+            <p>No transfer artifact selected at launch. Restart the server with --transfer/--report to preview files.</p>
+          }>
+            <table>
+              <caption>Launch-selected artifacts (read once at server startup)</caption>
+              <thead><tr><th scope="col">Artifact</th><th scope="col">Kind</th><th scope="col">Label</th></tr></thead>
+              <tbody>
+                {(rawData()?.["artifacts"] as Section<readonly AnyRecord[]>).data?.map((a) => (
+                  <tr>
+                    <td>
+                      <a href={buildHash(["transfer"], {
+                        section: a["kind"] === "envelope" ? "import" : "report", id: String(a["id"] ?? ""),
+                      })}><code>{a["id"]}</code></a>
+                    </td>
+                    <td>{a["kind"]}</td>
+                    <td>{a["label"]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </Show>
+        </section>
+        <section aria-label="Export preview">
+          <h2>Export preview</h2>
+          <Show when={rawData()?.["exportPreview"] as Section<import("../../src/contract.js").ExportPreviewView> | undefined} keyed>
+            {(s: Section<import("../../src/contract.js").ExportPreviewView>) => <ExportPreviewBody section={s} />}
+          </Show>
+        </section>
+        <p><a href={buildHash(["status"])}>Data status and audit</a></p>
+      </Show>
+      <Show when={!isSummary() && sectionKind() === "export"}>
+        <section aria-label="Export preview">
+          <h2>Export preview</h2>
+          <Show when={result() as Section<import("../../src/contract.js").ExportPreviewView> | undefined} keyed>
+            {(s: Section<import("../../src/contract.js").ExportPreviewView>) => <ExportPreviewBody section={s} />}
+          </Show>
+        </section>
+      </Show>
+      <Show when={!isSummary() && sectionKind() === "import"}>
+        <section aria-label="Import preview">
+          <h2>Import preview</h2>
+          <EnvelopeMessages env={result() ?? props.env} />
+          <Show when={resultData() !== undefined} fallback={
+            <p>
+              This artifact is not a valid known preview. Generic import command (run on the
+              server after your own verification; preview success is not implied and there
+              is no CLI dry-run):{" "}
+              <code>{"modeltally import --file <file> --sidecar <sidecar> --db <db>"}</code>
+            </p>
+          }>
+            <dl>
+              <dt>Schema version</dt><dd>{resultData()?.["schemaVersion"]}</dd>
+              <dt>Source device</dt><dd><code>{resultData()?.["sourceDeviceId"]}</code></dd>
+              <dt>Cursor</dt><dd>{resultData()?.["cursor"] ?? "unknown"}</dd>
+            </dl>
+            <Show when={((resultData()?.["counts"] ?? []) as AnyRecord[]).length > 0}>
+              <table>
+                <caption>Envelope payload counts (per entity)</caption>
+                <thead><tr><th scope="col">Entity</th><th scope="col">Count</th></tr></thead>
+                <tbody>
+                  {((resultData()?.["counts"] ?? []) as AnyRecord[]).map((c) => (
+                    <tr><td>{c["entity"]}</td><td>{c["count"]}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </Show>
+            <p>
+              {"Import on the server: "}
+              <code>{resultData()?.["importCommand"]}</code>
+              <CopyButton label="Copy import command" text={String(resultData()?.["importCommand"] ?? "")} />
+            </p>
+            <p>Newly imported snapshots stay archived until trusted, and newly imported active rules stay unverified until approved.</p>
+          </Show>
+        </section>
+      </Show>
+      <Show when={!isSummary() && sectionKind() === "report"}>
+        <section aria-label="Import report">
+          <h2>Import report</h2>
+          <EnvelopeMessages env={result() ?? props.env} />
+          <Show when={resultData() !== undefined} fallback={<p>No import report supplied.</p>}>
+            <dl>
+              <dt>Source device</dt>
+              <dd>{resultData()?.["sourceDeviceId"] !== undefined ? <code>{resultData()?.["sourceDeviceId"]}</code> : "unknown"}</dd>
+              <dt>Cursor</dt><dd>{resultData()?.["cursor"] ?? "unknown"}</dd>
+            </dl>
+            <Show when={((resultData()?.["imported"] ?? []) as AnyRecord[]).length > 0}>
+              <table>
+                <caption>Imported counts (as reported by the CLI import)</caption>
+                <thead><tr><th scope="col">Table</th><th scope="col">Count</th></tr></thead>
+                <tbody>
+                  {((resultData()?.["imported"] ?? []) as AnyRecord[]).map((r) => (
+                    <tr><td>{r["table"]}</td><td>{r["count"]}</td></tr>
+                  ))}
+                </tbody>
+              </table>
+            </Show>
+          </Show>
+        </section>
+      </Show>
+    </>
+  );
+}
+
 function RouteView(props: { readonly route: ParsedRoute }) {
   // Specialized views (status/quota/spend) render their sections;
   // routes whose forms arrive in later slices show the envelope's
@@ -1827,6 +1996,9 @@ function RouteView(props: { readonly route: ParsedRoute }) {
         }
         if (props.route.name === "ruleDetail") {
           return <RuleDetailView env={rawEnv as ViewEnvelope<RuleDetailData>} />;
+        }
+        if (props.route.name === "transfer") {
+          return <TransferView route={props.route} env={rawEnv as ViewEnvelope<TransferResponseData>} />;
         }
         return (
           <>

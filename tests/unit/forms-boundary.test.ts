@@ -80,6 +80,7 @@ describe("forms read-only boundary", () => {
         "close", "factDetail", "hasSelectedFact", "modelInputs", "planInputs",
         "reportInputs", "revisionDetail", "ruleInputs", "sidecarError",
         "sidecarSection", "sourceSection", "statusInputs", "tariffInputs",
+        "transferCandidateInputs",
       ]);
       for (const key of keys) {
         assert.equal(/insert|save|delete|update|write|approve|trust|import|export|set[A-Z]/.test(key), false,

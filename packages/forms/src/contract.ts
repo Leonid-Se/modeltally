@@ -766,3 +766,41 @@ export type SpendDetailData = SpendFactDetailData | SpendUnpricedDetailData;
 export type SpendResponseData =
   | { readonly list: Section<SpendListData> }
   | { readonly detail: Section<SpendDetailData> };
+
+// --- F6 transfer preview/report (design §4.6). Artifact ids use the
+// stricter launch-ID pattern; labels are fixed generic strings
+// derived from id/kind, never filenames or paths. ---
+export interface ArtifactSummaryView {
+  readonly id: OpaqueId;
+  readonly kind: "envelope" | "report";
+  readonly label: string;
+}
+export interface ExportPreviewView {
+  readonly deviceId?: OpaqueId;
+  readonly counts: readonly { readonly entity: string; readonly count: Count }[];
+  readonly cursor?: string;
+  readonly previewAtMs: number;
+  readonly payloadChecksum?: string;
+  readonly exportCommand?: string;
+}
+export interface ImportPreviewView {
+  readonly schemaVersion: 2 | 3;
+  readonly sourceDeviceId: OpaqueId;
+  readonly cursor?: string;
+  readonly counts: readonly { readonly entity: string; readonly count: Count }[];
+  readonly importCommand: string;
+}
+export interface ImportReportView {
+  readonly sourceDeviceId?: OpaqueId;
+  readonly cursor?: string;
+  readonly imported?: readonly { readonly table: string; readonly count: Count }[];
+}
+export interface TransferSummaryData {
+  readonly artifacts: Section<readonly ArtifactSummaryView[]>;
+  readonly exportPreview: Section<ExportPreviewView>;
+}
+export type TransferResponseData =
+  | TransferSummaryData
+  | { readonly section: "export"; readonly result: Section<ExportPreviewView> }
+  | { readonly section: "import"; readonly id: OpaqueId; readonly result: Section<ImportPreviewView> }
+  | { readonly section: "report"; readonly id: OpaqueId; readonly result: Section<ImportReportView> };

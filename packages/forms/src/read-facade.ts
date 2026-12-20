@@ -31,6 +31,7 @@ import {
   SchemaGateError, schemaGate,
 } from "../../../src/adapters/opencode-db/reader.js";
 import { isOpaqueId, type Section, type SidecarStatusData, type SourceStatusData } from "./contract.js";
+import type { ExportCandidateInputs } from "./transfer.js";
 import {
   knownSection, makeError, makeUnknown, unknownSection,
 } from "./envelope.js";
@@ -220,6 +221,8 @@ export interface FormsReadPort {
   planInputs(): PlanReadInputs;
   /** F3 rule rows; requires an opened sidecar. */
   ruleInputs(): { readonly rules: readonly RuleAssertionInput[] };
+  /** F6 export-candidate inputs (sanitized payload, never serialized). */
+  transferCandidateInputs(): ExportCandidateInputs;
   close(): void;
 }
 
@@ -745,6 +748,22 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
       return current.database.transaction((tx) => ({
         rules: current.store.listRuleAssertions(tx),
       }));
+    },
+    transferCandidateInputs() {
+      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
+      const current = opened;
+      return current.database.transaction((tx): ExportCandidateInputs => {
+        const deviceId = current.store.deviceId(tx);
+        const payload = current.store.exportTables(tx) as Record<string, unknown>;
+        const cursor = deviceId !== undefined
+          ? String(current.store.getIngestState(tx, deviceId)?.cursorRowid ?? 0)
+          : "0";
+        return {
+          ...(deviceId !== undefined ? { deviceId } : {}),
+          cursor,
+          payload,
+        };
+      });
     },
     close() {
       try { opened?.database.close(); } catch { /* already closed */ }

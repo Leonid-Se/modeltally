@@ -1,0 +1,369 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
+import { startFormsServer, type StartedFormsServer } from "../../packages/forms/src/server.js";
+import {
+  loadArtifacts, validateArtifactSelections,
+  type LoadedArtifact,
+} from "../../packages/forms/src/transfer.js";
+import { buildExportEnvelope } from "../../src/core/export.js";
+import {
+  DEVICE, NOW, T0, getJson, seedMain, startForms, tmpRoot, assertNoSecrets,
+} from "../helpers/formsSeed.js";
+import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
+
+const sha256 = (text: string): string =>
+  createHash("sha256").update(text).digest("hex");
+
+function envelopeObject(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const base = {
+    schemaVersion: 3,
+    deviceId: DEVICE,
+    cursor: "42",
+    exportedAtMs: T0,
+    payload: { msg_cost: [{ a: 1 }, { b: 2 }], plan: [] },
+  };
+  const merged: Record<string, unknown> = { ...base, ...overrides };
+  const checksum = (merged["payloadChecksum"] as string | undefined) ??
+    sha256(JSON.stringify({
+      schemaVersion: merged["schemaVersion"],
+      deviceId: merged["deviceId"],
+      cursor: merged["cursor"],
+      exportedAtMs: merged["exportedAtMs"],
+      payload: merged["payload"],
+    }));
+  return { ...merged, payloadChecksum: checksum };
+}
+
+async function startWithArtifacts(
+  sidecarPath: string,
+  artifacts: readonly LoadedArtifact[],
+): Promise<{ started: StartedFormsServer; readPort: ReturnType<typeof openFormsReadPort> }> {
+  const readPort = openFormsReadPort({ sidecarPath, sourceConfigured: false });
+  const started = await startFormsServer({
+    readPort, port: 0, now: () => NOW, artifacts,
+  });
+  return { started, readPort };
+}
+
+function writeArtifact(root: string, name: string, body: string): string {
+  const path = join(root, name);
+  writeFileSync(path, body, "utf8");
+  return path;
+}
+
+describe("F6 transfer preview and report", () => {
+  test("valid v3 and v2 envelopes preview known with counts and a generic import command", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const v3Path = writeArtifact(root, "secret-name-v3.json", JSON.stringify(envelopeObject()));
+    const v2 = envelopeObject({ schemaVersion: 2 });
+    const v2Path = writeArtifact(root, "secret-name-v2.json", JSON.stringify(v2));
+    const artifacts = loadArtifacts([
+      { id: "env-v3", kind: "envelope", path: v3Path },
+      { id: "env-v2", kind: "envelope", path: v2Path },
+    ]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const preview = await getJson(started.origin, "/api/v1/transfer?section=import&id=env-v3");
+      assert.equal(preview.status, 200);
+      assertNoSecrets(preview.body);
+      assert.equal(preview.body.includes("secret-name-v3"), false);
+      assert.equal(preview.body.includes(root), false);
+      const view = preview.env.data.result.data;
+      assert.equal(view.schemaVersion, 3);
+      assert.equal(view.sourceDeviceId, DEVICE);
+      assert.equal(view.cursor, "42");
+      assert.deepEqual(view.counts, [
+        { entity: "msg_cost", count: "2" },
+        { entity: "plan", count: "0" },
+      ]);
+      assert.ok(view.importCommand.includes("--file <file>"));
+      assert.ok(view.importCommand.includes("--sidecar <sidecar>"));
+      assert.equal(view.importCommand.includes("secret-name"), false);
+
+      const preview2 = await getJson(started.origin, "/api/v1/transfer?section=import&id=env-v2");
+      assert.equal(preview2.env.data.result.data.schemaVersion, 2);
+
+      const summary = await getJson(started.origin, "/api/v1/transfer");
+      assert.equal(summary.status, 200);
+      const listed = summary.env.data.artifacts.data;
+      assert.equal(listed.length, 2);
+      assert.equal(listed[0].label, "Transfer artifact");
+      assert.equal(summary.body.includes("secret-name"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("fixed validation order: unsupported version first, then shape/timestamp, then checksum states", async () => {
+    const root = tmpRoot();
+    const cases: { name: string; body: string; code: string }[] = [
+      {
+        name: "version wins over bad checksum",
+        body: JSON.stringify(envelopeObject({ schemaVersion: 9, payloadChecksum: "junk" })),
+        code: "artifact_version_unsupported",
+      },
+      {
+        name: "unsafe timestamp wins over checksum",
+        body: JSON.stringify(envelopeObject({ exportedAtMs: -5, payloadChecksum: "junk" })),
+        code: "artifact_unsafe_timestamp",
+      },
+      {
+        name: "missing checksum",
+        body: JSON.stringify({ ...envelopeObject(), payloadChecksum: undefined }),
+        code: "artifact_checksum_missing",
+      },
+      {
+        name: "malformed checksum",
+        body: JSON.stringify(envelopeObject({ payloadChecksum: "XYZ-not-hex" })),
+        code: "artifact_checksum_malformed",
+      },
+      {
+        name: "checksum mismatch after payload tamper",
+        body: JSON.stringify(envelopeObject({
+          payload: { msg_cost: [{ tampered: true }] },
+          payloadChecksum: sha256(JSON.stringify({
+            schemaVersion: 3, deviceId: DEVICE, cursor: "42",
+            exportedAtMs: T0, payload: { msg_cost: [{ a: 1 }] },
+          })),
+        })),
+        code: "artifact_checksum_mismatch",
+      },
+      {
+        name: "not JSON",
+        body: "{not json SECRET_RAW",
+        code: "artifact_invalid",
+      },
+      {
+        name: "non-integer version",
+        body: JSON.stringify(envelopeObject({ schemaVersion: "3" })),
+        code: "artifact_invalid",
+      },
+    ];
+    for (const [index, testCase] of cases.entries()) {
+      const sidecarPath = join(root, `sidecar-${index}.db`);
+      seedMain(sidecarPath);
+      const id = `case-${index}`;
+      const path = writeArtifact(root, `case-${index}.json`, testCase.body);
+      const artifacts = loadArtifacts([{ id, kind: "envelope", path }]);
+      assert.equal(artifacts[0]?.errorCode, testCase.code, testCase.name);
+      const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+      try {
+        const r = await getJson(started.origin, `/api/v1/transfer?section=import&id=${id}`);
+        assert.equal(r.status, 200, testCase.name);
+        assert.equal(r.env.completeness, "unknown", testCase.name);
+        assert.equal(r.env.error.code, testCase.code, testCase.name);
+        assert.equal(r.env.error.params.artifactId, id);
+        assert.equal(r.env.data, undefined, testCase.name);
+        assert.equal(r.body.includes("importCommand"), false, testCase.name);
+        assert.equal(r.body.includes("SECRET_RAW"), false, testCase.name);
+      } finally {
+        await started.close();
+        readPort.close();
+      }
+    }
+  });
+
+  test("launch file checks: missing, non-regular, non-.json, oversized become per-artifact sections", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const notJsonPath = writeArtifact(root, "envelope.txt", JSON.stringify(envelopeObject()));
+    const oversizedPath = join(root, "big.json");
+    writeFileSync(oversizedPath, Buffer.alloc(64 * 1024 * 1024 + 1, 32));
+    const artifacts = loadArtifacts([
+      { id: "missing1", kind: "envelope", path: join(root, "does-not-exist.json") },
+      { id: "dirpath1", kind: "envelope", path: root },
+      { id: "notjson1", kind: "envelope", path: notJsonPath },
+      { id: "oversize1", kind: "envelope", path: oversizedPath },
+    ]);
+    const byId = new Map(artifacts.map((a) => [a.id, a.errorCode]));
+    assert.equal(byId.get("missing1"), "artifact_missing");
+    assert.equal(byId.get("dirpath1"), "artifact_unreadable");
+    assert.equal(byId.get("notjson1"), "artifact_invalid");
+    assert.equal(byId.get("oversize1"), "artifact_invalid");
+
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const r = await getJson(started.origin, "/api/v1/transfer?section=import&id=missing1");
+      assert.equal(r.status, 200);
+      assert.equal(r.env.error.code, "artifact_missing");
+      assert.equal(r.body.includes("does-not-exist"), false);
+      assert.equal(r.body.includes(root), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("selection validation: duplicate and malformed ids rejected at launch", () => {
+    assert.throws(() => validateArtifactSelections([
+      { id: "dup-one", kind: "envelope", path: "/tmp/a.json" },
+      { id: "dup-one", kind: "report", path: "/tmp/b.json" },
+    ]));
+    assert.throws(() => validateArtifactSelections([
+      { id: "Bad_Id", kind: "envelope", path: "/tmp/a.json" },
+    ]));
+    assert.throws(() => validateArtifactSelections([
+      { id: "way-too-long-artifact-id-xxxxxxxxxxxx", kind: "envelope", path: "/tmp/a.json" },
+    ]));
+    assert.equal(validateArtifactSelections([
+      { id: "ok-1", kind: "envelope", path: "/tmp/a.json" },
+      { id: "ok-2", kind: "report", path: "/tmp/b.json" },
+    ]).length, 2);
+  });
+
+  test("artifacts are read once at startup: later file changes stay invisible", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const path = writeArtifact(root, "once.json", JSON.stringify(envelopeObject()));
+    const artifacts = loadArtifacts([{ id: "once1", kind: "envelope", path }]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const before = await getJson(started.origin, "/api/v1/transfer?section=import&id=once1");
+      assert.equal(before.env.data.result.data.sourceDeviceId, DEVICE);
+      // Tamper with the file after startup: the preview must not change.
+      writeFileSync(path, JSON.stringify(envelopeObject({ cursor: "tampered" })), "utf8");
+      const after = await getJson(started.origin, "/api/v1/transfer?section=import&id=once1");
+      assert.equal(after.env.data.result.data.cursor, "42");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("report artifact is independent: counts shown, no matchedPreview claim", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const reportPath = writeArtifact(root, "cli-report.json", JSON.stringify({
+      imported: { msg_cost: 3, price_snapshot_dropped_existing_snapshot: 1 },
+      sourceDeviceId: DEVICE,
+      cursor: "42",
+    }));
+    const artifacts = loadArtifacts([{ id: "rep-1", kind: "report", path: reportPath }]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const r = await getJson(started.origin, "/api/v1/transfer?section=report&id=rep-1");
+      assert.equal(r.status, 200);
+      const view = r.env.data.result.data;
+      assert.equal(view.sourceDeviceId, DEVICE);
+      assert.equal(view.cursor, "42");
+      assert.deepEqual(view.imported, [
+        { table: "msg_cost", count: "3" },
+        { table: "price_snapshot_dropped_existing_snapshot", count: "1" },
+      ]);
+      assert.equal("matchedPreview" in view, false);
+      assert.equal(r.body.includes("matchedPreview"), false);
+      assert.equal(r.body.includes("cli-report.json"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("selectors: unselected id is not_found, malformed combos are invalid_selector without echo", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, []);
+    try {
+      const unselected = await getJson(started.origin, "/api/v1/transfer?section=import&id=notpicked1");
+      assert.equal(unselected.status, 404);
+      assert.equal(unselected.env.error.code, "not_found");
+      assert.equal(unselected.env.error.params.resource, "transfer_artifact");
+
+      const badId = await getJson(started.origin, "/api/v1/transfer?section=import&id=Bad_Id999");
+      assert.equal(badId.status, 400);
+      assert.equal(badId.env.error.params.field, "id");
+      assert.equal(badId.body.includes("Bad_Id999"), false);
+
+      const noId = await getJson(started.origin, "/api/v1/transfer?section=import");
+      assert.equal(noId.status, 400);
+      const exportWithId = await getJson(started.origin, "/api/v1/transfer?section=export&id=x1");
+      assert.equal(exportWithId.status, 400);
+      const summaryWithId = await getJson(started.origin, "/api/v1/transfer?id=x1");
+      assert.equal(summaryWithId.status, 400);
+      const unknownKey = await getJson(started.origin, "/api/v1/transfer?bogus999=1");
+      assert.equal(unknownKey.status, 400);
+      assert.equal(unknownKey.body.includes("bogus999"), false);
+
+      const summary = await getJson(started.origin, "/api/v1/transfer");
+      assert.equal(summary.status, 200);
+      assert.deepEqual(summary.env.data.artifacts.data, []);
+      assert.equal(summary.env.data.artifacts.completeness, "known");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("export preview builds an in-memory v3 candidate; no file is written", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const artifacts = loadArtifacts([]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const beforeEntries = readdirSync(root).sort();
+      const r = await getJson(started.origin, "/api/v1/transfer?section=export");
+      assert.equal(r.status, 200);
+      const view = r.env.data.result.data;
+      assert.equal(view.deviceId, DEVICE);
+      assert.ok(typeof view.payloadChecksum === "string" && /^[0-9a-f]{64}$/.test(view.payloadChecksum));
+      assert.ok(view.counts.some((c: any) => c.entity === "msg_cost" && Number(c.count) >= 1));
+      assert.ok(view.exportCommand.includes("modeltally export --out <file>"));
+      assert.equal(view.exportCommand.includes(root), false);
+      const afterEntries = readdirSync(root).sort();
+      assert.deepEqual(afterEntries, beforeEntries);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("export preview without device id: counts known, candidate unavailable (partial)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    opened.database.close();
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/transfer?section=export");
+      assert.equal(r.status, 200);
+      const result = r.env.data.result;
+      assert.equal(result.completeness, "partial");
+      assert.ok(result.data.counts !== undefined);
+      assert.equal("payloadChecksum" in result.data, false);
+      assert.equal("deviceId" in result.data, false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("buildExportEnvelope round-trip stays previewable (core builder agreement)", () => {
+    const envelope = buildExportEnvelope({
+      deviceId: DEVICE,
+      cursor: "7",
+      exportedAtMs: T0,
+      payload: { plan: [{ id: "p1" }] },
+      hash: sha256,
+    });
+    const artifactsText = JSON.stringify(envelope);
+    const path = writeArtifact(tmpRoot(), "built.json", artifactsText);
+    const loaded = loadArtifacts([{ id: "built1", kind: "envelope", path }]);
+    assert.equal(loaded[0]?.errorCode, undefined);
+    assert.equal(loaded[0]?.preview?.cursor, "7");
+    assert.equal(existsSync(path), true);
+  });
+});

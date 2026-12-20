@@ -15,16 +15,20 @@ import {
   type StatusResponseData, type StatusSummaryData, type ViewEnvelope,
 } from "./contract.js";
 import {
-  aggregateEnvelope, makeError, makeUnknown, unknownSection, validateViewEnvelope,
-  wholeFailure,
+  aggregateEnvelope, knownSection, makeError, makeUnknown, unknownSection,
+  validateViewEnvelope, wholeFailure,
 } from "./envelope.js";
 import type { ResourceCode } from "./messages.js";
 import type { FormsReadPort } from "./read-facade.js";
 import {
   isBoundedToken, parseModelCardSelectors, parseModelListSelectors, parsePlanSelectors,
-  parseQuotaSelectors, parseRuleDetailSelectors, parseRawQuery, parseRulesListSelectors,
-  parseSpendSelectors, parseStatusSelectors,
+  parseQuotaSelectors, parseRawQuery, parseRuleDetailSelectors, parseRulesListSelectors,
+  parseSpendSelectors, parseStatusSelectors, parseTransferSelectors,
 } from "./selectors.js";
+import {
+  artifactErrorSection, buildExportPreviewSection,
+  type LoadedArtifact,
+} from "./transfer.js";
 import {
   buildFactDetail, buildQuota, buildRevisionDetail, buildSpendList,
   buildTariffSection, wrapDetail,
@@ -39,6 +43,8 @@ export interface FormsServerOptions {
   readonly port?: number;
   readonly staticDir?: string;
   readonly now?: () => number;
+  /** Launch-selected transfer artifacts, loaded once at startup. */
+  readonly artifacts?: readonly LoadedArtifact[];
 }
 
 export interface StartedFormsServer {
@@ -510,6 +516,73 @@ function handleSpend(
   };
 }
 
+function handleTransfer(
+  ctx: HandlerContext,
+  rawSearch: string,
+): { status: number; env: ViewEnvelope<unknown> } {
+  const nowMs = ctx.nowMs();
+  const opts = {
+    asOfMs: nowMs, generatedAtMs: nowMs,
+    provenance: { sourceKinds: ["sidecar"] } as const,
+  };
+  const parsed = queryOrInvalid(ctx, rawSearch, nowMs);
+  if (!parsed.ok) return parsed.handled;
+  const selectors = parseTransferSelectors(parsed.params);
+  if (selectors.kind === "invalid") return invalidSelector(ctx, selectors.field, nowMs);
+  const readPort = ctx.options.readPort;
+  const artifacts = ctx.options.artifacts ?? [];
+  const exportPreview = (): Section<import("./contract.js").ExportPreviewView> => {
+    if (readPort.sidecarError !== undefined) {
+      return unknownSection([makeUnknown("artifact", "request_failed")], {
+        ...opts,
+        error: makeError(readPort.sidecarError),
+      });
+    }
+    return buildExportPreviewSection(nowMs, readPort.transferCandidateInputs());
+  };
+  if (selectors.kind === "summary") {
+    const artifactsSection = knownSection(
+      [...artifacts]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((a) => ({ id: a.id, kind: a.kind, label: a.label })),
+      opts,
+    );
+    const preview = exportPreview();
+    const data = { artifacts: artifactsSection, exportPreview: preview };
+    return { status: 200, env: aggregateEnvelope(data, [artifactsSection, preview], opts) };
+  }
+  if (selectors.kind === "export") {
+    const result = exportPreview();
+    const data = { section: "export" as const, result };
+    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+  }
+  const kind = selectors.kind === "import" ? "envelope" : "report";
+  const artifact = artifacts.find((a) => a.id === selectors.id && a.kind === kind);
+  if (artifact === undefined) {
+    return {
+      status: 404,
+      env: notFoundEnvelope(ctx, kind === "envelope" ? "transfer_artifact" : "report_artifact", nowMs),
+    };
+  }
+  if (artifact.errorCode !== undefined) {
+    const result = artifactErrorSection(nowMs, selectors.id, artifact.errorCode);
+    const data = { section: selectors.kind, id: selectors.id, result };
+    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+  }
+  if (kind === "envelope") {
+    const result = artifact.preview !== undefined
+      ? knownSection(artifact.preview, opts)
+      : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
+    const data = { section: "import" as const, id: selectors.id, result };
+    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+  }
+  const result = artifact.report !== undefined
+    ? knownSection(artifact.report, opts)
+    : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
+  const data = { section: "report" as const, id: selectors.id, result };
+  return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+}
+
 async function handleStatic(
   ctx: HandlerContext,
   res: ServerResponse,
@@ -647,10 +720,8 @@ export function createFormsServer(options: FormsServerOptions): Server {
             sendHandled(handleRuleDetail(ctx, segments, url.search));
             return;
           }
-          if (resource === "transfer") {
-            // F6 arrives in a later slice; until then answer
-            // honestly, never a fake empty success.
-            sendJson(res, 404, notFoundEnvelope(ctx, "transfer_artifact", nowMs()));
+          if (resource === "transfer" && segments.length === 3) {
+            sendHandled(handleTransfer(ctx, url.search));
             return;
           }
           sendJson(res, 404, notFoundEnvelope(ctx, "view", nowMs()));

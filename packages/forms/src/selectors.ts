@@ -448,6 +448,34 @@ export function parseRuleDetailSelectors(
   return { kind: "ok", asOfMs: asOf.asOfMs };
 }
 
+export type TransferSelectors =
+  | { readonly kind: "summary" }
+  | { readonly kind: "export" }
+  | { readonly kind: "import"; readonly id: string }
+  | { readonly kind: "report"; readonly id: string }
+  | { readonly kind: "invalid"; readonly field: SelectorField };
+
+export function parseTransferSelectors(params: ReadonlyMap<string, string>): TransferSelectors {
+  const unknown = firstUnknownKey(params, ["section", "id"]);
+  if (unknown !== undefined) return { kind: "invalid", field: unknown };
+  const record: Record<string, string> = {};
+  for (const [k, v] of params) record[k] = v;
+  if (!transferQueryComboValid(record)) {
+    return { kind: "invalid", field: params.has("id") && !params.has("section") ? "id" : "section" };
+  }
+  const section = params.get("section");
+  if (section === undefined) return { kind: "summary" };
+  if (section === "export") return { kind: "export" };
+  if (section !== "import" && section !== "report") {
+    return { kind: "invalid", field: "section" };
+  }
+  const id = params.get("id");
+  if (id === undefined || !/^[a-z][a-z0-9_-]{0,31}$/.test(id)) {
+    return { kind: "invalid", field: "id" };
+  }
+  return section === "import" ? { kind: "import", id } : { kind: "report", id };
+}
+
 export type QuotaSelectors =
   | { readonly kind: "ok" }
   | { readonly kind: "invalid"; readonly field: SelectorField };

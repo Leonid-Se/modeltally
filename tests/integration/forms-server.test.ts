@@ -134,9 +134,12 @@ describe("forms server shell and status", () => {
       assert.equal(oneEnv.data.section, "sidecar");
       assert.equal(oneEnv.data.result.completeness, "known");
 
-      // Implemented resources answer honestly; the still-unimplemented
-      // transfer resource and unknown routes fail (never fake empty success).
-      for (const path of ["/api/v1/transfer", "/api/v1/nope"]) {
+      // Implemented resources answer honestly; unknown routes fail
+      // (never fake empty success). Transfer (F6) is served: on an
+      // empty sidecar its summary is a known empty artifact list.
+      const transferRes = await fetch(`${started.origin}/api/v1/transfer`);
+      assert.equal(transferRes.status, 200);
+      for (const path of ["/api/v1/nope"]) {
         const r = await fetch(`${started.origin}${path}`);
         assert.equal(r.status, 404, path);
         const e = await r.json() as { completeness: string; error?: { code?: string } };
