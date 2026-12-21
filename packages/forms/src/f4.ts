@@ -346,19 +346,14 @@ export function buildPlan(
   // historical slice), and a reset still ahead of asOf. An expired
   // reset is historical evidence at most, not a live countdown:
   // without a usable reset the view falls back to all-history.
-  // A truncated residual history cannot prove which reset is missing:
-  // never claim a derived grid from it, fall back to all-history and
-  // disclose the unknown observation dimension there.
-  // The facade selects the latest row per (scope, window key), so
-  // a truncated RECENT list no longer discards usable resets: the
-  // flag (newest key missing) only downgrades derived windows to
-  // partial below, it never blanks the grid.
+  // The facade selects the latest usable row per key at asOf.
+  // A bounded selection can still show its supported grids, marked partial.
   const residualsForScope = inputs.residuals.filter(
     (r) => r.accountScope === selectedProvider,
   );
   const usableResetByKey = new Map<string, (typeof residualsForScope)[number]>();
   for (const r of residualsForScope) {
-    if (r.status !== "ok") continue;
+    if (r.kind !== "observed" || r.status !== "ok") continue;
     if (!safeMs(r.resetsAtMs) || !safeMs(r.observedAtMs)) continue;
     if (r.observedAtMs > asOfMs) continue;
     if (r.resetsAtMs <= asOfMs) continue;
@@ -426,7 +421,7 @@ export function buildPlan(
         observationId: row.observationId,
         observedAtMs: row.observedAtMs,
         spec: view,
-        assumedFields: ["lengthMs", "capPercent"],
+        assumedFields: spec.kind === "fixed" ? ["lengthMs", "capPercent"] : ["capPercent"],
         pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed, inputs.deviceId, inputs.unpricedTruncated),
       });
     }

@@ -355,10 +355,12 @@ function scanAmounts(v: unknown, out: boolean[]): void {
   //   an envelope and fails the scalar check).
   const isCountsShape = "models" in v && "rates" in v && "multipliers" in v;
   const isDeviceActivityShape = "revisions" in v && "outcomes" in v;
-  // PercentInterval objects carry both bounds or neither field at
-  // all is not an interval; a lone bound is malformed.
-  if ("lower" in v || "upperExclusive" in v) {
-    out.push("lower" in v && "upperExclusive" in v);
+  if ("reportedInterval" in v && v["reportedInterval"] !== undefined) {
+    const interval = v["reportedInterval"];
+    out.push(isRecord(interval) && hasExactKeys(interval, ["lower", "upperExclusive"]) &&
+      [interval["lower"], interval["upperExclusive"]].every(
+        (bound) => isRecord(bound) && bound["unit"] === "percent_scaled" && validAmount(bound),
+      ));
   }
   for (const [key, value] of Object.entries(v)) {
     if (value === undefined) continue;

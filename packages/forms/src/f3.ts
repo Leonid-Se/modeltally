@@ -17,7 +17,7 @@ import {
   unknownSection, type EnvelopeOptions,
 } from "./envelope.js";
 import {
-  TARIFF_RULE_FORMAT, validateImportedTariffRule,
+  TARIFF_RULE_FORMAT, tariffRuleEffectiveAt, validateImportedTariffRule,
 } from "../../../src/core/tariff-rules.js";
 import { parseTariffPredicate, type TariffPredicate } from "../../../src/core/tariff-predicate.js";
 import type { RuleAssertionInput } from "../../../src/core/observations.js";
@@ -263,9 +263,7 @@ function inEffectAt(rule: RuleAssertionInput, asOfMs: number): boolean | null {
   const to = rule.effectiveToMs;
   if ((from !== undefined && !safeMs(from)) || (to !== undefined && !safeMs(to))) return null;
   if (from !== undefined && to !== undefined && to <= from) return null;
-  if (from !== undefined && asOfMs < from) return false;
-  if (to !== undefined && asOfMs >= to) return false;
-  return true;
+  return tariffRuleEffectiveAt(rule, asOfMs);
 }
 
 /** Semantic conflict between two valid supported values (core rules):
@@ -302,15 +300,63 @@ export function derivedStatesOf(
     return { asOfMs, superseded: null, inEffect: null, conflict: null };
   }
   const inEffect = inEffectAt(rule, asOfMs);
-  // Mirror the core applicability graph: a replacement supersedes
+  const rulesById = new Map(all.map((candidate) => [candidate.id, candidate]));
+  const replacementsById = new Map<string, RuleAssertionInput[]>();
+  for (const candidate of all) {
+    if (candidate.supersedes === undefined) continue;
+    const replacements = replacementsById.get(candidate.supersedes) ?? [];
+    replacements.push(candidate);
+    replacementsById.set(candidate.supersedes, replacements);
+  }
+  // Follow the same applicable links as pricing. A replacement supersedes
   // the old rule only once the replacement itself is applicable at
   // asOf (accepted AND effective). A future-effective replacement
   // leaves the old rule in effect until its effectiveFrom.
-  const supersededByAsOf = (id: string): boolean =>
-    all.some((o) => o.supersedes === id && safeMs(o.acceptedAtMs) &&
-      o.acceptedAtMs <= asOfMs && safeMs(o.effectiveFromMs) &&
-      o.effectiveFromMs <= asOfMs);
-  const superseded = supersededByAsOf(rule.id);
+  const supersededByAsOf = (target: RuleAssertionInput): boolean | null => {
+    const targetScope = parseScopeView(target);
+    let applicable = 0;
+    let uncertain = false;
+    for (const candidate of replacementsById.get(target.id) ?? []) {
+      if (candidate.category !== target.category ||
+          (candidate.status !== undefined && candidate.status !== "active") ||
+          (safeMs(candidate.acceptedAtMs) && candidate.acceptedAtMs > asOfMs) ||
+          inEffectAt(candidate, asOfMs) === false) continue;
+      const scope = parseScopeView(candidate);
+      if (scopesOverlap(targetScope, scope) === false) continue;
+      const coversTarget = targetScope !== undefined && scope !== undefined &&
+        (["providerId", "modelId", "sourceKind"] as const).every(
+          (field) => scope[field] === undefined || scope[field] === targetScope[field],
+        );
+      if (!coversTarget || inEffectAt(candidate, asOfMs) !== true ||
+          candidate.id === target.id || !isOpaqueId(candidate.id) ||
+          ruleFormatOf(candidate) !== TARIFF_RULE_FORMAT ||
+          parseValueView(candidate)?.view.when !== undefined) {
+        uncertain = true;
+      } else {
+        applicable++;
+      }
+    }
+    if (uncertain || applicable > 1) return null;
+    if (applicable === 1) {
+      // Pricing cannot resolve a cycle or a dangling target. If a
+      // link's scope or timing makes it ambiguous, don't assert a winner.
+      const visited = new Set<string>();
+      let node: RuleAssertionInput | undefined = target;
+      while (node?.supersedes !== undefined) {
+        if (visited.has(node.id)) return null;
+        visited.add(node.id);
+        const previous = rulesById.get(node.supersedes);
+        if (previous === undefined) return null;
+        if ((previous.status !== undefined && previous.status !== "active") ||
+            previous.category !== target.category || inEffectAt(previous, asOfMs) === false ||
+            (safeMs(previous.acceptedAtMs) && previous.acceptedAtMs > asOfMs) ||
+            scopesOverlap(targetScope, parseScopeView(previous)) === false) break;
+        node = previous;
+      }
+    }
+    return applicable === 1;
+  };
+  const superseded = supersededByAsOf(rule);
   let conflict: boolean | null = false;
   if (inEffect !== true) {
     conflict = inEffect === false ? false : null;
@@ -321,14 +367,15 @@ export function derivedStatesOf(
     const myParsed = mineValid ? parseValueView(rule) : undefined;
     // A lone conditional rule cannot be proven conflict-free: its
     // applicability needs pricing inputs this projection lacks.
-    if (myParsed?.view.when !== undefined) conflict = null;
+    if (superseded === null || myParsed === undefined || myParsed.view.when !== undefined) conflict = null;
     for (const other of all) {
       if (other.id === rule.id) continue;
       if (other.category !== rule.category) continue;
       // Assertions accepted after asOf are not in the graph yet,
       // and already-superseded assertions no longer compete.
       if (!safeMs(other.acceptedAtMs) || other.acceptedAtMs > asOfMs) continue;
-      if (supersededByAsOf(other.id)) continue;
+      const otherSuperseded = supersededByAsOf(other);
+      if (otherSuperseded === true) continue;
       if (inEffectAt(other, asOfMs) !== true) continue;
       const overlap = scopesOverlap(myScope, parseScopeView(other));
       if (overlap === undefined) {
@@ -351,7 +398,8 @@ export function derivedStatesOf(
       }
       // Predicates cannot be evaluated without pricing inputs in
       // this projection: applicability (hence conflict) is unknown.
-      if (myParsed.view.when !== undefined || otherParsed.view.when !== undefined) {
+      if (superseded === null || otherSuperseded === null ||
+          myParsed.view.when !== undefined || otherParsed.view.when !== undefined) {
         conflict = null;
         continue;
       }

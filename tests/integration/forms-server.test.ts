@@ -109,6 +109,7 @@ describe("raw path grammar before normalization (Sol minor)", () => {
         "/api/v1/models/../spend",
         "/api/v1/./spend",
         "/api/v1/models/%2e%2e/spend",
+        "/api/v1\\spend",
       ]) {
         const res = await rawRequest(port, { path });
         assert.equal(res.status, 404, path);

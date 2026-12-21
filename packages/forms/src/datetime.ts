@@ -5,6 +5,8 @@
 // and converting an ISO instant back yields the same wall time —
 // a deep link re-submitted from the form keeps its instant.
 
+import { validIsoTimestampMs } from "./selector-rules.js";
+
 /** Format an east-of-UTC offset in minutes as `±HH:MM` (or `Z`). */
 export function formatUtcOffset(offsetEastMinutes: number): string {
   if (!Number.isSafeInteger(offsetEastMinutes) || Math.abs(offsetEastMinutes) > 14 * 60) {
@@ -31,15 +33,9 @@ export function wallTimeToIso(wall: string, offsetEastMinutes: number): string {
   const seconds = m[6] ?? "00";
   const frac = m[7] ?? "";
   const iso = `${wall.slice(0, 16)}:${seconds}${frac}${formatUtcOffset(offsetEastMinutes)}`;
-  // Reject NONEXISTENT wall times (DST spring-forward gap): the
-  // instant must render back to the same wall time at this offset.
-  // Date parsing silently shifts gap times by an hour — the
-  // round-trip comparison catches exactly that shift. Ambiguous
-  // fall-back times round-trip under either offset and pass.
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) throw new RangeError("datetime: invalid wall time");
-  const backMs = Date.parse(`${isoToWallInput(iso, offsetEastMinutes)}${formatUtcOffset(offsetEastMinutes)}`);
-  if (backMs !== ms) throw new RangeError("datetime: nonexistent wall time");
+  // Calendar validity and precision match the selector grammar. The
+  // runtime-zone DST gap is detected by localOffsetEastMinutes instead.
+  if (validIsoTimestampMs(iso) === undefined) throw new RangeError("datetime: invalid wall time");
   return iso;
 }
 
@@ -54,8 +50,10 @@ export function isoToWallInput(iso: string, offsetEastMinutes?: number): string 
   if (!Number.isFinite(ms)) return "";
   const offset = offsetEastMinutes ?? -new Date(ms).getTimezoneOffset();
   const shifted = new Date(ms + offset * 60_000);
+  const year = shifted.getUTCFullYear();
+  if (!Number.isInteger(year) || year < 1 || year > 9999) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
-  const base = `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
+  const base = `${String(year).padStart(4, "0")}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
   const seconds = shifted.getUTCSeconds();
   const millis = shifted.getUTCMilliseconds();
   const withSeconds = seconds === 0 && millis === 0

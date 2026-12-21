@@ -76,7 +76,7 @@ export function snapshot(id: string, fetchedAtMs: number, hash: string): Catalog
       {
         providerId: "opencode-go",
         modelId: "model-c",
-        aliases: [],
+        aliases: ["model-c-alias"],
         rates: [rate("input", 0n)],
         goMonthlyUsageUsdMicros: {},
         timeMultipliers: [],
@@ -186,7 +186,7 @@ export function seedMain(path: string): void {
         providerId: "opencode-go", modelId: "model-a", verdict: "failure",
         source: "automatic", signal: "auto_steps", reason: "SECRET_REASON_2",
       });
-      // catalog observation + interpretation with an evicted payload blob
+      // Catalog observation and interpretation linked to payload metadata.
       const blobBytes = new Uint8Array([1, 2, 3]);
       const blobHash = createHash("sha256").update(blobBytes).digest("hex");
       opened.store.insertPayloadBlob(tx, {
@@ -202,7 +202,7 @@ export function seedMain(path: string): void {
         observedAtMs: T0, acceptedAtMs: T0 + 10, payloadBlobId: blob,
         status: "success", completeness: "complete",
       });
-      // Evict the bytes afterwards: metadata survives, contents do not.
+      // Metadata-only representation used by transfer imports.
       tx.execute("UPDATE payload_blob SET data = NULL WHERE id = ?", [blob]);
       opened.store.insertInterpretation(tx, {
         id: "interp-1", observationId: "obs-cat-1", interpreter: "go-catalog-v1",
@@ -210,13 +210,13 @@ export function seedMain(path: string): void {
         pricesStatus: "partial", attributesStatus: "unknown",
       });
       opened.store.insertLaunch(tx, {
-        id: "launch-1", deviceId: DEVICE, runId: "run-1", anchor: "setup",
+        id: "launch-1", deviceId: DEVICE, runId: "run-1", anchor: "window",
         source: "client", launchedAtMs: T0, refreshStatus: "started",
         heartbeatAtMs: T0 + 1000,
       });
       opened.store.insertLaunch(tx, {
-        id: "launch-2", deviceId: DEVICE2, runId: "run-2", anchor: "setup",
-        source: "observer", launchedAtMs: T0 - 5000, refreshStatus: "started",
+        id: "launch-2", deviceId: DEVICE2, runId: "run-2", anchor: "server",
+        source: "server", launchedAtMs: T0 - 5000, refreshStatus: "uncovered",
       });
       // F3 rules
       opened.store.insertRuleAssertion(tx, {

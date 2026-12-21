@@ -554,7 +554,9 @@ least a factor or non-empty overrides). Unknown formats show safe metadata
 and an `unknown` value, never raw JSON. Use `boundary_evidence` and the
 tariff report label for an affected revision; do not show internal interval
 evidence verbatim. Equal-authority conflicting values make the resolved
-value `unknown`.
+value `unknown`. A replacement must be active, accepted by `asOf` and
+effective then; omitted bounds are open. Where scope or a predicate
+makes supersession depend on pricing context, show `unknown`.
 
 **Sections.** Filterable list; rule detail rendered as labelled fields
 (scope as a definition list, value as typed rows); supersession/correction
@@ -687,8 +689,9 @@ with captions; "estimated" always a word, not a color.
   committed observer marker cap. Distinguish missing, evicted and never
   retained bytes only where the stored state can support the distinction.
 - Launches: run id, anchor/source, refresh status, heartbeat, closed or not,
-  covered/uncovered. `covered` is decided only for client-part launches;
-  the DTO type keeps `null` reserved for shapes that cannot decide.
+  covered/uncovered. `covered` is true on client launches and false on
+  server launches; it is `null` when the launch source is unavailable
+  or invalid.
 - Generations: `normgen-*` and `pricegen-*` stamps with row counts. They are
   provenance, not "updates".
 - Counts: revisions, selected priced/partial/unpriced records by provider,
@@ -985,7 +988,7 @@ Rules:
   reflecting inputs or server text. A new code, parameter or key/code pair
   requires a contract change and test, not an ad-hoc string.
   Reserved in v1 with no emitter (registered so future use needs no new
-  code): notices `observation_stale` and `report_unmatched`, and the
+  code): notices `observation_stale`, `payload_evicted` and `report_unmatched`, and the
   tariff-report field `newTariffApplies` (boundary + projection carry
   the state; the field stays unset).
 - Timestamps are safe integer UTC milliseconds. `asOfMs` is the view's
@@ -1237,11 +1240,12 @@ endpoint accepts filesystem paths, SQL, flags or upload bytes.
 Read bounds (facade defaults, disclosed via partial/truncated flags
 when they cut): outcomes 100_000 rows for ranking/per-device counts
 (distinct outcome model pairs for existence are unbounded by that
-limit), unpriced revisions 100_000 candidates, residual observations
-200 recent plus the latest row per (scope, window key), status lists
-200 rows per section (50 residual observations). Model/provider/
-tier tokens reject empty, `.` and `..` slash segments on both the
-client hash parser and the server (shared grammar).
+limit), unpriced revisions 100_000 candidates, and status lists of up
+to 200 rows per section (50 residual observations). Plan reads select
+at most one usable reset per supported window key for the requested
+scope and `asOf`, before applying any injected read bound. Model/provider/
+tier tokens reject empty, `.` and `..` slash segments, drive prefixes
+and URL schemes on both the client hash parser and the server.
 
 `asOf` is an ISO 8601 timestamp with an explicit offset (`Z` or `±HH:MM`),
 converted to a safe UTC millisecond integer; default is the read time;

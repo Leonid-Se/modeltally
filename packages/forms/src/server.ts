@@ -308,7 +308,7 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
     return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
   }
   const safeInputs = statusInputsSafe();
-  if ("failed" in safeInputs) {
+  if ("failed" in safeInputs || safeInputs.inputs.failedSections.includes("catalog")) {
     const result = unknownSection<import("./contract.js").CatalogSnapshotDetailData>(
       [makeUnknown("catalog", "request_failed")],
       {
@@ -427,7 +427,10 @@ function handlePlan(
   if (ctx.options.readPort.sidecarError !== undefined) {
     return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
   }
-  return { status: 200, env: buildPlan(nowMs, ctx.options.readPort.planInputs(), selectors) };
+  return {
+    status: 200,
+    env: buildPlan(nowMs, ctx.options.readPort.planInputs(selectors.asOfMs, selectors.provider), selectors),
+  };
 }
 
 function handleRulesList(
@@ -562,7 +565,7 @@ function handleSpend(
     };
   }
   const revision = readPort.revisionDetail(selectors.id);
-  if (revision === undefined || readPort.hasSelectedFact(selectors.id)) {
+  if (revision === undefined) {
     return { status: 404, env: notFoundEnvelope(ctx, "revision", nowMs) };
   }
   const inputs = readPort.reportInputs();
@@ -617,13 +620,10 @@ function handleTransfer(
   // (export preview aggregates device-scoped payload rows, G13)
   // and preserve the transfer source kinds of the sections inside
   // (never collapsed to plain "sidecar").
-  const withCoverage = (
-    result: Section<unknown>,
-    extraKinds: readonly ("transfer_artifact" | "transfer_preview")[] = [],
-  ) => ({
+  const withCoverage = (result: Section<unknown>, sections: readonly Section<unknown>[] = [result]) => ({
     ...opts,
     provenance: {
-      sourceKinds: [...new Set([...opts.provenance.sourceKinds, ...extraKinds])],
+      sourceKinds: [...new Set(sections.flatMap((section) => section.provenance.sourceKinds ?? []))],
       ...(result.provenance.devices !== undefined
         ? { devices: result.provenance.devices } : {}),
     },
@@ -638,12 +638,13 @@ function handleTransfer(
     );
     const preview = exportPreview();
     const data = { artifacts: artifactsSection, exportPreview: preview };
-    return { status: 200, env: aggregateEnvelope(data, [artifactsSection, preview], withCoverage(preview, ["transfer_artifact", "transfer_preview"])) };
+    const sections = [artifactsSection, preview];
+    return { status: 200, env: aggregateEnvelope(data, sections, withCoverage(preview, sections)) };
   }
   if (selectors.kind === "export") {
     const result = exportPreview();
     const data = { section: "export" as const, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_preview"])) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
   }
   const kind = selectors.kind === "import" ? "envelope" : "report";
   const artifact = artifacts.find((a) => a.id === selectors.id && a.kind === kind);
@@ -656,14 +657,14 @@ function handleTransfer(
   if (artifact.errorCode !== undefined) {
     const result = artifactErrorSection(nowMs, selectors.id, artifact.errorCode);
     const data = { section: selectors.kind, id: selectors.id, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_artifact"])) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
   }
   if (kind === "envelope") {
     const result = artifact.preview !== undefined
       ? knownSection(artifact.preview, artifactOpts)
       : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
     const data = { section: "import" as const, id: selectors.id, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_artifact"])) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
   }
   const dropped = artifact.reportDroppedFields ?? 0;
   const report = artifact.report;
@@ -678,7 +679,7 @@ function handleTransfer(
         ? partialSection(report, [makeUnknown("report", "invalid_data")], artifactOpts)
         : knownSection(report, artifactOpts);
   const data = { section: "report" as const, id: selectors.id, result };
-  return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_artifact"])) };
+  return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
 }
 
 async function handleStatic(
@@ -768,7 +769,11 @@ export function createFormsServer(options: FormsServerOptions): Server {
         // strip empty ones — such paths are rejected outright
         // (shared grammar with the client hash parser).
         const rawPath = (req.url ?? "/").split("?")[0]?.split("#")[0] ?? "/";
-        if (rawPath !== "/" && rawPath !== "") {
+        if (!rawPath.startsWith("/") || rawPath.includes("\\")) {
+          sendText(res, 404, "Not found\n");
+          return;
+        }
+        if (rawPath !== "/") {
           const badSegment = rawPath.split("/").slice(1).some((seg) => {
             if (seg === "" || seg === "." || seg === "..") return true;
             try {

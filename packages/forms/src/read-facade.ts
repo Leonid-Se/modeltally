@@ -253,14 +253,13 @@ export interface FormsReadPort {
   reportInputs(): ReportInputs;
   factDetail(factId: string): FactDetailRow | undefined;
   revisionDetail(revisionId: string): RevisionDetailRow | undefined;
-  hasSelectedFact(revisionId: string): boolean;
   tariffInputs(revisionId: string, asOfMs: number): TariffReportReadInputs;
   /** F5 status inputs in one transaction; requires an opened sidecar. */
   statusInputs(): StatusReadInputs;
   /** F2 model inputs in one transaction; requires an opened sidecar. */
   modelInputs(): ModelReadInputs;
   /** F4 plan inputs (lenient plan hydration); requires an opened sidecar. */
-  planInputs(): PlanReadInputs;
+  planInputs(asOfMs?: number, provider?: string): PlanReadInputs;
   /** F3 rule rows; requires an opened sidecar. */
   ruleInputs(): { readonly rules: readonly RuleAssertionInput[] };
   /** F6 export-candidate inputs (sanitized payload, never serialized). */
@@ -288,7 +287,7 @@ export interface OpenFormsReadOptions {
   readonly unpricedLimit?: number;
   /** Bound for the outcome list feeding F2 (default 100000). */
   readonly outcomesLimit?: number;
-  /** Bound for residual observations feeding F4 (default 200). */
+  /** Optional bound for the observations supplying the selected F4 resets. */
   readonly residualObservationLimit?: number;
 }
 
@@ -440,6 +439,16 @@ function lenientPlans(
   };
 }
 
+const SELECTED_REVISION = `NOT EXISTS (
+  SELECT 1 FROM src_session s
+  WHERE s.device_id = r.device_id AND s.id = r.session_id
+    AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created
+) AND NOT EXISTS (
+  SELECT 1 FROM src_message_revision newer
+  WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
+    AND newer.rowid > r.rowid
+)`;
+
 /**
  * Candidate-population revisions with no selected priced fact:
  * latest revision per (device, message) with the same fork guard
@@ -465,14 +474,7 @@ function unpricedCandidates(
     tx,
     `SELECT r.revision_id, r.provider_id, r.model_id, r.device_id, r.time_created
      FROM src_message_revision r
-     WHERE NOT EXISTS (
-       SELECT 1 FROM src_session s
-       WHERE s.device_id = r.device_id AND s.id = r.session_id
-         AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created)
-       AND NOT EXISTS (
-       SELECT 1 FROM src_message_revision newer
-       WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
-         AND newer.rowid > r.rowid)
+      WHERE ${SELECTED_REVISION}
      ORDER BY r.time_created ASC, r.rowid ASC LIMIT ${fetchCap}`,
   );
   const facts = candidateRows.flatMap((r) => {
@@ -601,17 +603,15 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         // only a currently-unpriced latest revision opens here. An
         // older revision of the same message (whose fact the list
         // excluded or replaced) is 404, never "unpriced".
-        const facts = current.store.listPricedFacts(tx);
-        const unpriced = unpricedCandidates(tx, facts, options.unpricedLimit);
-        if (!unpriced.facts.some((u) => u.revisionId === revisionId)) return undefined;
+        const selected = tx.queryOne(
+          `SELECT r.time_created FROM src_message_revision r
+           WHERE r.revision_id = ? AND ${SELECTED_REVISION}`,
+          [revisionId], (row) => safeMs(row["time_created"]),
+        );
+        if (selected === undefined ||
+            current.store.listPricedFacts(tx).some((fact) => fact.revisionId === revisionId)) return undefined;
         return current.store.revisionDetail(tx, revisionId);
       });
-    },
-    hasSelectedFact(revisionId) {
-      if (opened === undefined) throw new Error("forms read: sidecar unavailable");
-      const current = opened;
-      return current.database.transaction((tx) =>
-        current.store.listPricedFacts(tx).some((f) => f.revisionId === revisionId));
     },
     tariffInputs(revisionId, asOfMs) {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
@@ -963,119 +963,46 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         };
       });
     },
-    planInputs() {
+    planInputs(asOfMs = Date.now(), provider = "opencode-go") {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
       const current = opened;
       return current.database.transaction((tx): PlanReadInputs => {
         const { plans, invalidPlanVersionIds, invalidPriceVersionIds, invalidKindVersionIds } =
           lenientPlans(tx);
-        // All recent residual observations (bounded), not only the
-        // latest per scope: a derived window row must reference the
-        // observation that supplied its reset, which may be older
-        // than the newest observation for another window key. One extra
-        // row detects the bound instead of silently hiding a reset.
-        const residualLimit = Number.isSafeInteger(options.residualObservationLimit) &&
-            (options.residualObservationLimit ?? 0) > 0
-          ? options.residualObservationLimit! : 200;
-        const observations = queryAll(
-          tx,
-          `SELECT id, account_scope, kind, observed_at
-           FROM residual_observation ORDER BY observed_at DESC, id DESC LIMIT ${residualLimit + 1}`,
-        );
-        const boundedObservations = observations.slice(0, residualLimit);
-        const windowRows = queryAll(
-          tx,
-          "SELECT observation_id, window_key, percent_scaled, resets_at, status FROM residual_window",
-        );
-        const winsByObs = new Map<string, LatestResidualWindowRow[]>();
-        for (const w of windowRows) {
-          const obsId = String(w["observation_id"]);
-          let percentScaled: bigint | undefined;
-          if (w["percent_scaled"] !== null && w["percent_scaled"] !== undefined) {
-            try { percentScaled = BigInt(String(w["percent_scaled"])); } catch { percentScaled = undefined; }
-          }
-          const list = winsByObs.get(obsId) ?? [];
-          list.push({
-            accountScope: "",
-            windowKey: String(w["window_key"]),
-            observationId: obsId,
-            observedAtMs: 0,
-            kind: "observed",
-            status: String(w["status"] ?? ""),
-            percentScaled,
-            payloadPercent: undefined,
-            ...(safeMs(w["resets_at"]) !== undefined ? { resetsAtMs: safeMs(w["resets_at"]) } : { resetsAtMs: undefined }),
-          } as LatestResidualWindowRow);
-          winsByObs.set(obsId, list);
-        }
+        // Select the latest usable reset for each supported grid AT the
+        // selected instant, before limiting results. Later observations,
+        // other providers and unusable resets cannot hide historical rows.
+        const resetRows = ["rolling", "weekly", "monthly"].flatMap((key) => queryAll(tx,
+          `SELECT o.id, w.window_key, o.observed_at, w.resets_at
+           FROM residual_observation o INDEXED BY residual_observation_time_idx
+           CROSS JOIN residual_window w ON w.observation_id = o.id AND w.window_key = ?
+           WHERE o.account_scope = ? AND o.kind = 'observed' AND w.status = 'ok'
+             AND typeof(o.observed_at) = 'integer' AND o.observed_at BETWEEN 0 AND ?
+             AND typeof(w.resets_at) = 'integer' AND w.resets_at > ?
+             AND w.resets_at <= 9007199254740991
+             AND length(o.id) BETWEEN 1 AND 128 AND o.id NOT GLOB '*[^A-Za-z0-9_-]*'
+           ORDER BY o.observed_at DESC, o.id DESC LIMIT 1`,
+          [key, provider, asOfMs, asOfMs],
+        )).sort((a, b) => Number(b["observed_at"]) - Number(a["observed_at"]) ||
+          (String(b["id"]) < String(a["id"]) ? -1 : String(b["id"]) > String(a["id"]) ? 1 : 0));
+        const residualLimit = options.residualObservationLimit;
+        const selectedIds = [...new Set(resetRows.map((row) => row["id"]))];
+        const limit = residualLimit !== undefined && Number.isSafeInteger(residualLimit) &&
+          residualLimit > 0 ? residualLimit : selectedIds.length;
+        const included = new Set(selectedIds.slice(0, limit));
+        const residuals: LatestResidualWindowRow[] = resetRows.filter((row) => included.has(row["id"])).map((r) => ({
+          observationId: String(r["id"]),
+          accountScope: provider,
+          kind: "observed",
+          observedAtMs: Number(r["observed_at"]),
+          windowKey: String(r["window_key"]),
+          percentScaled: undefined,
+          resetsAtMs: Number(r["resets_at"]),
+          status: "ok",
+          payloadPercent: undefined,
+        }));
         const selectedFacts = current.store.listPricedFacts(tx);
         const unpriced = unpricedCandidates(tx, selectedFacts, options.unpricedLimit);
-        const unpricedFacts = unpriced.facts;
-        const unpricedTruncated = unpriced.truncated;
-        const residuals: LatestResidualWindowRow[] = boundedObservations.flatMap((o) => {
-          const observedAtMs = safeMs(o["observed_at"]);
-          if (observedAtMs === undefined) return [];
-          return (winsByObs.get(String(o["id"])) ?? []).map((w) => ({
-            ...w,
-            accountScope: String(o["account_scope"]),
-            observedAtMs,
-            kind: String(o["kind"]),
-          }));
-        });
-        // Latest row per (scope, window key) regardless of the
-        // global recent bound: a fresh usable reset must survive
-        // even when 200+ newer observations for other keys exist.
-        // Truncation is then disclosed only when a key's latest
-        // row is genuinely absent, not for an unrelated overflow.
-        const latestPerKey = new Map<string, LatestResidualWindowRow>();
-        let residualsCoverAllKeys = false;
-        {
-          const seenObsWindow = new Set(
-            residuals.map((r) => `${String(r.observationId)}\u0000${r.windowKey}`),
-          );
-          const allWindowRows = queryAll(
-            tx,
-            `SELECT o.id, o.account_scope, o.kind, o.observed_at,
-                    w.window_key, w.percent_scaled, w.resets_at, w.status
-             FROM residual_window w JOIN residual_observation o ON o.id = w.observation_id
-             ORDER BY o.observed_at DESC, o.id DESC`,
-          );
-          const totalKeys = new Set<string>();
-          for (const r of allWindowRows) {
-            totalKeys.add(`${String(r["account_scope"])}\u0000${String(r["window_key"])}`);
-          }
-          const picked = new Map<string, (typeof allWindowRows)[number]>();
-          for (const r of allWindowRows) {
-            const k = `${String(r["account_scope"])}\u0000${String(r["window_key"])}`;
-            if (!picked.has(k)) picked.set(k, r);
-          }
-          for (const r of picked.values()) {
-            const observedAtMs = safeMs(r["observed_at"]);
-            if (observedAtMs === undefined) continue;
-            const dedupeKey = `${String(r["id"])}\u0000${String(r["window_key"])}`;
-            if (seenObsWindow.has(dedupeKey)) continue;
-            let percentScaled: bigint | undefined;
-            if (r["percent_scaled"] !== null && r["percent_scaled"] !== undefined) {
-              try { percentScaled = BigInt(String(r["percent_scaled"])); } catch { percentScaled = undefined; }
-            }
-            residuals.push({
-              accountScope: String(r["account_scope"]),
-              windowKey: String(r["window_key"]),
-              observationId: String(r["id"]),
-              observedAtMs,
-              kind: String(r["kind"]),
-              status: String(r["status"] ?? ""),
-              payloadPercent: undefined,
-              ...(percentScaled !== undefined ? { percentScaled } : {}),
-              ...(safeMs(r["resets_at"]) !== undefined ? { resetsAtMs: safeMs(r["resets_at"]) } : { resetsAtMs: undefined }),
-            } as LatestResidualWindowRow);
-            seenObsWindow.add(dedupeKey);
-          }
-          for (const r of residuals) {
-            latestPerKey.set(`${r.accountScope}\u0000${r.windowKey}`, r);
-          }
-          residualsCoverAllKeys = latestPerKey.size >= totalKeys.size;
-        }
         return {
           facts: selectedFacts,
           snapshots: current.store.listSnapshots(tx),
@@ -1084,9 +1011,9 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           invalidPriceVersionIds,
           invalidKindVersionIds,
           residuals,
-          residualsTruncated: observations.length > residualLimit && !residualsCoverAllKeys,
-          unpricedFacts,
-          unpricedTruncated,
+          residualsTruncated: selectedIds.length > limit,
+          unpricedFacts: unpriced.facts,
+          unpricedTruncated: unpriced.truncated,
           deviceId: current.store.deviceId(tx) ?? undefined,
         };
       });
@@ -1121,7 +1048,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           const id = r["device_id"];
           return typeof id === "string" && id !== "" ? [id] : [];
         }).sort();
-        const hasUnattributed = queryAll(
+        const hasUnattributed = deviceIds.some((id) => !isOpaqueId(id)) || queryAll(
           tx,
           `SELECT
              (EXISTS(SELECT 1 FROM model_outcome WHERE device_id IS NULL OR device_id = '')
@@ -1132,7 +1059,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           cursor,
           payload,
           devices: [
-            ...deviceIds.map((id) => ({
+            ...deviceIds.filter(isOpaqueId).map((id) => ({
               deviceId: id,
               origin: (deviceId !== undefined && id === deviceId
                 ? "local" : "imported") as "local" | "imported",

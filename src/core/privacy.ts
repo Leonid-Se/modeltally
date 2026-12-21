@@ -362,6 +362,27 @@ function modelKeyOf(providerId: string, modelId: string): string {
   return `${providerId}\u0000${modelId}`;
 }
 
+export function resolveRecommendationPrivacy(
+  models: readonly Pick<StoredOutcome, "providerId" | "modelId">[],
+  snapshots: readonly CatalogSnapshot[],
+  layers: readonly PrivacyPolicyConfig[],
+  hostAllowedUnavailable = false,
+) {
+  const classifications = new Map<string, PrivacyClassification>();
+  for (const { providerId, modelId } of models) {
+    const key = modelKeyOf(providerId, modelId);
+    if (!classifications.has(key)) {
+      classifications.set(key, hostAllowedUnavailable
+        ? unk("host_allowed_unavailable")
+        : privacyAttributesConsensus(snapshots, providerId, modelId));
+    }
+  }
+  return {
+    classifications,
+    policy: resolvePrivacyPolicy(layers, [...classifications.values()]),
+  };
+}
+
 /**
  * Rank outcomes, classify each distinct (provider, model) from
  * the snapshots, resolve the owner's policy layers, then apply
@@ -395,20 +416,10 @@ export function computeEligibleRecommendations(
   const populationRanked = population === outcomes
     ? ranked
     : computeRecommendations(population, nowMs);
-  const classifications = new Map<string, PrivacyClassification>();
-  const classify = (providerId: string, modelId: string): void => {
-    const key = modelKeyOf(providerId, modelId);
-    if (classifications.has(key)) return;
-    classifications.set(
-      key,
-      opts.hostAllowedUnavailable === true
-        ? unk("host_allowed_unavailable")
-        : privacyAttributesConsensus(opts.snapshots, providerId, modelId),
-    );
-  };
-  for (const g of populationRanked.groups) classify(g.providerId, g.modelId);
-  for (const g of ranked.groups) classify(g.providerId, g.modelId);
-  const policy = resolvePrivacyPolicy(opts.privacyLayers ?? [], [...classifications.values()]);
+  const { classifications, policy } = resolveRecommendationPrivacy(
+    populationRanked === ranked ? ranked.groups : [...populationRanked.groups, ...ranked.groups],
+    opts.snapshots, opts.privacyLayers ?? [], opts.hostAllowedUnavailable,
+  );
   const hostCatalog = opts.hostAllowedModels !== undefined
     ? new Set(opts.hostAllowedModels.map((m) => modelKeyOf(m.providerId, m.modelId)))
     : undefined;

@@ -59,17 +59,7 @@ function safeProviderToken(value: string | undefined): string | undefined {
 }
 
 function safeDisplayToken(value: string | undefined): string | undefined {
-  if (value === undefined || !isBoundedToken(value)) return undefined;
-  if (value.includes("\\") || value.includes("://")) return undefined;
-  if (value.startsWith("/") || value.startsWith("~")) return undefined;
-  // Slash ids are validated SEGMENT by segment (as in F4): empty,
-  // '.' and '..' segments reject — a relative path like
-  // private/../../fixture.json can never pose as a model id,
-  // while vendor/model-a stays valid.
-  for (const segment of value.split("/")) {
-    if (segment === "" || segment === "." || segment === "..") return undefined;
-  }
-  return value;
+  return value !== undefined && isBoundedToken(value) ? value : undefined;
 }
 
 function validStamp(value: string | undefined, prefix: string): string | undefined {
@@ -94,7 +84,7 @@ function devicesInfo(
   const ids = new Set<string>();
   let unattributed = false;
   for (const id of deviceIds) {
-    if (id === undefined || id === "") { unattributed = true; continue; }
+    if (!isOpaqueId(id)) { unattributed = true; continue; }
     ids.add(id);
   }
   const included = [...ids].sort();
@@ -118,12 +108,14 @@ function snapshotProvenance(
     if (id === undefined || id === "" || seen.has(id)) continue;
     seen.add(id);
     const snap = byId.get(id);
-    if (snap === undefined) continue;
+    if (snap === undefined || !isOpaqueId(snap.id) ||
+        !["go", "zen", "modelsdev"].includes(snap.sourceKind) ||
+        !isSafeMs(snap.fetchedAtMs)) continue;
     out.push({
       id: snap.id,
       sourceKind: snap.sourceKind,
       fetchedAtMs: snap.fetchedAtMs,
-      ...(snap.lastSeenAtMs !== undefined ? { lastSeenAtMs: snap.lastSeenAtMs } : {}),
+      ...(isSafeMs(snap.lastSeenAtMs) ? { lastSeenAtMs: snap.lastSeenAtMs } : {}),
     });
   }
   return out.sort((a, b) => a.id.localeCompare(b.id));
@@ -194,11 +186,12 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
   const windowRows: ResidualWindowView[] = [];
   const notices = [];
   for (const row of inputs.residuals) {
+    if (row.kind !== "observed") continue;
     // An unsafe stored scope is an opaque label we cannot echo: show
     // the row under a generic scope instead of leaking or dropping it.
     const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
     const key = safeProviderToken(row.windowKey);
-    if (key === undefined || !isSafeMs(row.observedAtMs) ||
+    if (key === undefined || !isSafeMs(row.observedAtMs) || row.observedAtMs > nowMs ||
         !isOpaqueId(row.observationId)) {
       skippedWindows++;
       continue;
@@ -242,9 +235,11 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
     // estimated/unknown-status row must never supply the anchor,
     // and a same-named windowKey from another scope neither.
     if (row.accountScope !== "opencode-go" || row.kind !== "observed" ||
-        row.status !== "ok") continue;
+        row.status !== "ok" || !isOpaqueId(row.observationId) ||
+        !isSafeMs(row.observedAtMs) || row.observedAtMs > nowMs) continue;
     const key = safeProviderToken(row.windowKey);
-    if (key !== undefined && row.resetsAtMs !== undefined && resetsByKey[key] === undefined) {
+    if (key !== undefined && isSafeMs(row.resetsAtMs) &&
+        row.resetsAtMs > row.observedAtMs && resetsByKey[key] === undefined) {
       resetsByKey[key] = row.resetsAtMs;
     }
   }
@@ -273,7 +268,8 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       cutoffMs: number,
     ): { percentScaled: bigint; contributors: number; missing: number } => {
       const windowFacts = inputs.facts.filter(
-        (f) => f.timestampMs >= interval.startMs && f.timestampMs < interval.endMs &&
+        (f) => f.providerId === "opencode-go" &&
+          f.timestampMs >= interval.startMs && f.timestampMs < interval.endMs &&
           f.timestampMs <= cutoffMs);
       const shares = computedModelShares({
         facts: windowFacts, snapshots: inputs.snapshots,
@@ -310,8 +306,6 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
       const key = safeProviderToken(row.windowKey);
       if (key === undefined) continue;
-      const reported = row.percentScaled !== undefined && row.percentScaled >= 0n && row.percentScaled <= FULL_SCALED
-        ? row.percentScaled : undefined;
       const spec = specByKey.get(key);
       // Comparable only when the same account scope, the same
       // window grid, and a matching reset all line up; the computed
@@ -327,8 +321,11 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       // kind, ok status) with a matching reset can be compared:
       // estimated/unknown-status rows stay incomparable — shown
       // separately, never provisional, never with a delta.
-      const usable = scope === "opencode-go" && row.kind === "observed" &&
-        row.status === "ok";
+      const observed = row.kind === "observed" && row.status === "ok" &&
+        isOpaqueId(row.observationId) && isSafeMs(row.observedAtMs) && row.observedAtMs <= nowMs;
+      const reported = observed && row.percentScaled !== undefined &&
+        row.percentScaled >= 0n && row.percentScaled <= FULL_SCALED ? row.percentScaled : undefined;
+      const usable = observed && scope === "opencode-go";
       const comparable = usable && spec !== undefined &&
         basis !== "all_history_no_plan" && intervalAtObserved !== undefined && resetMatches;
       // Only a COMPARABLE row suppresses the computed_only row for
@@ -351,7 +348,7 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
         status: !comparable ? "incomparable" : "provisional",
         ...(hasComputed && computedInfo !== undefined ? { computed: percent(computedInfo.percentScaled) } : {}),
         ...(reported !== undefined ? { reported: percent(reported) } : {}),
-        ...(interval !== undefined && comparable
+        ...(interval !== undefined && comparable && interval.lower === reported
           ? { reportedInterval: { lower: percent(interval.lower), upperExclusive: percent(interval.upperExclusive) } }
           : {}),
         ...(deltaReady && computedInfo !== undefined && reported !== undefined

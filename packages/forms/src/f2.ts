@@ -22,13 +22,14 @@ import {
 } from "../../../src/core/catalog.js";
 import { policyForProvider } from "../../../src/core/policy.js";
 import {
-  computeHostRecommendations, privacyAttributesConsensus, resolvePrivacyPolicy,
-  type PrivacyClassification,
+  computeHostRecommendations, privacyAttributesConsensus, resolveRecommendationPrivacy,
 } from "../../../src/core/privacy.js";
+import { computeRecommendations } from "../../../src/core/recommend.js";
 import { latestPlanVersionAt } from "../../../src/domain/plans.js";
 import { buildSpendList } from "./f1.js";
 import type { ModelReadInputs } from "./read-facade.js";
 import { encodePageCursor, PAGE_SIZE, type ModelCardSelectors, type ModelListSelectors } from "./selectors.js";
+import { validTokenValue } from "./selector-rules.js";
 import type { StoredOutcome } from "../../../src/core/ports.js";
 
 const CATALOG_MAX_AGE_MS = 24 * 3_600_000;
@@ -44,14 +45,7 @@ function safeMs(value: number | undefined): value is number {
  * stay valid; path-like hostile ids are dropped, never echoed.
  */
 function safeDisplayId(value: string | undefined): string | undefined {
-  if (value === undefined || value.length === 0 || value.length > 256) return undefined;
-  if (value !== value.trim() || value.includes("\\") || value.includes("://")) return undefined;
-  if (value.startsWith("/") || value.startsWith("~")) return undefined;
-  for (const ch of value) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return undefined;
-  }
-  return value;
+  return value !== undefined && validTokenValue(value) ? value : undefined;
 }
 
 export function eraOfModel(model: CatalogModel | undefined): "free" | "paid" | "unknown" {
@@ -118,6 +112,8 @@ export function modelCardExists(
   model: string,
 ): boolean {
   const catalogProviderId = policyForProvider(provider).catalogProviderId;
+  // A canonical ID reached by resolving an outcome alias in a
+  // current trusted snapshot is already covered by this check.
   for (const snap of inputs.trustedSnapshots) {
     if (resolveModel(snap, catalogProviderId, model) !== undefined) return true;
   }
@@ -173,12 +169,7 @@ export function buildModelList(
     freshness: "unknown",
     provenance: {
       sourceKinds: ["sidecar"],
-      snapshots: currentSnapshots.map((s) => ({
-        id: s.id,
-        sourceKind: s.sourceKind,
-        fetchedAtMs: s.fetchedAtMs,
-        ...(s.lastSeenAtMs !== undefined ? { lastSeenAtMs: s.lastSeenAtMs } : {}),
-      })),
+      snapshots: currentSnapshots.flatMap((s) => snapshotProvenance(s).snapshots ?? []),
     },
   });
   const data = {
@@ -209,7 +200,7 @@ function opts(
 }
 
 function snapshotProvenance(snap: CatalogSnapshot | undefined): Provenance {
-  return snap === undefined
+  return snap === undefined || !isOpaqueId(snap.id) || !safeMs(snap.fetchedAtMs)
     ? { sourceKinds: ["sidecar"] }
     : {
         sourceKinds: ["sidecar", snap.sourceKind],
@@ -217,7 +208,7 @@ function snapshotProvenance(snap: CatalogSnapshot | undefined): Provenance {
           id: snap.id,
           sourceKind: snap.sourceKind,
           fetchedAtMs: snap.fetchedAtMs,
-          ...(snap.lastSeenAtMs !== undefined ? { lastSeenAtMs: snap.lastSeenAtMs } : {}),
+          ...(safeMs(snap.lastSeenAtMs) ? { lastSeenAtMs: snap.lastSeenAtMs } : {}),
         }],
       };
 }
@@ -249,10 +240,11 @@ function buildAliases(
   const addEntry = (alias: string) => {
     if (safeDisplayId(alias) === undefined) return;
     const owners = ownersByAlias.get(alias) ?? new Set<string>();
+    const canonical = owners.size === 1 ? safeDisplayId([...owners][0]) : undefined;
     byAlias.set(alias, {
       alias,
       ambiguous: owners.size > 1,
-      ...(owners.size === 1 ? { canonicalModelId: [...owners][0] as string } : {}),
+      ...(canonical !== undefined ? { canonicalModelId: canonical } : {}),
     });
   };
   for (const snap of selected) {
@@ -262,11 +254,12 @@ function buildAliases(
     }
   }
   if (claimantsOfModel.size > 0 && safeDisplayId(model) !== undefined) {
+    const canonical = claimantsOfModel.size === 1
+      ? safeDisplayId([...claimantsOfModel][0]) : undefined;
     byAlias.set(model, {
       alias: model,
       ambiguous: claimantsOfModel.size > 1,
-      ...(claimantsOfModel.size === 1
-        ? { canonicalModelId: [...claimantsOfModel][0] as string } : {}),
+      ...(canonical !== undefined ? { canonicalModelId: canonical } : {}),
     });
   }
   return [...byAlias.values()].sort((a, b) => a.alias.localeCompare(b.alias));
@@ -316,10 +309,15 @@ function buildTerms(
     if (days.length !== t.utcDays.length) invalid = true;
     // Project ONLY the validated fields: raw stored window objects
     // may carry arbitrary extra members that must never reach a DTO.
+    if (!Array.isArray(t.utcWindows)) { invalid = true; continue; }
     const windows = t.utcWindows.flatMap((w) =>
+      w !== null && typeof w?.start === "string" && typeof w.end === "string" &&
       MULTIPLIER_WINDOW_RE.test(w.start) && MULTIPLIER_WINDOW_RE.test(w.end)
         ? [{ start: w.start, end: w.end }] : []);
-    if (windows.length !== t.utcWindows.length) invalid = true;
+    if (windows.length !== t.utcWindows.length || days.length !== t.utcDays.length) {
+      invalid = true;
+      continue;
+    }
     multipliers.push({
       ruleKind: "time",
       factorScaled: String(t.factorScaled),
@@ -352,7 +350,7 @@ function buildTerms(
   const sectionOpts = opts(nowMs, asOfMs, {
     provenance: snapshotProvenance(snap),
     freshness,
-    notices: freshness === "stale"
+    notices: freshness === "stale" && isOpaqueId(snap.id)
       ? [makeNotice("catalog_stale", "warning", { snapshotId: snap.id })] : [],
   });
   return invalid
@@ -367,36 +365,26 @@ function buildPrivacy(
   provider: string,
   model: string,
   selected: readonly CatalogSnapshot[],
+  recommendationPrivacy: EligibleGroup["privacy"],
 ): Section<ModelPrivacyView> {
-  const classification: PrivacyClassification =
-    privacyAttributesConsensus(selected, provider, model);
-  let population: PrivacyClassification[] = [classification];
-  if (inputs.privacyLayers.length > 0) {
-    // ONE population for today's policy: the outcomes the
-    // recommendation ranks over (same population the core host
-    // evaluator uses). The catalog-wide population made privacy
-    // and recommendation disagree on one card (deny vs shadow).
-    // Historical cards classify the same outcome population over
-    // the snapshots in effect at asOf (`selected`).
-    const seen = new Set<string>();
-    population = [];
-    for (const o of inputs.outcomes) {
-      const catalogProviderId = policyForProvider(o.providerId).catalogProviderId;
-      const key = `${catalogProviderId}\u0000${o.modelId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      population.push(privacyAttributesConsensus(selected, catalogProviderId, o.modelId));
-    }
-    if (population.length === 0) population = [classification];
-  }
-  const policy = resolvePrivacyPolicy(inputs.privacyLayers, population);
-  const applied = policy.levelFor(classification.group, classification.label);
+  const currentPrivacy = asOfMs === nowMs ? recommendationPrivacy : undefined;
+  const classification = currentPrivacy ?? privacyAttributesConsensus(
+    asOfMs === nowMs ? inputs.latestSnapshots : selected, provider, model,
+  );
+  // The target's attributes are dated; the policy comes from today's
+  // same outcome population and snapshot inputs as recommendations.
+  const population = currentPrivacy === undefined && inputs.privacyLayers.length > 0
+    ? computeRecommendations(inputs.outcomes, nowMs).groups : [];
+  const applied = currentPrivacy ?? resolveRecommendationPrivacy(
+    population, inputs.latestSnapshots, inputs.privacyLayers,
+  ).policy.levelFor(classification.group, classification.label);
   // most_numerous inference is not an owner declaration for this
   // model: it surfaces as unknown rather than owner (design §4.6).
   const source: ModelPrivacyView["policySource"] =
     applied.source === "builtin" ? "builtin"
     : applied.source === "explicit" || applied.source === "default" ? "owner" : "unknown";
-  const provenance: Provenance = classification.snapshot !== undefined
+  const provenance: Provenance = classification.snapshot !== undefined &&
+      isOpaqueId(classification.snapshot.id) && safeMs(classification.snapshot.fetchedAtMs)
     ? {
         sourceKinds: ["sidecar", classification.snapshot.sourceKind],
         snapshots: [classification.snapshot],
@@ -406,7 +394,7 @@ function buildPrivacy(
     group: classification.group,
     ...(classification.classificationReason !== undefined
       ? { classificationReason: classification.classificationReason } : {}),
-    missingAttributes: [...classification.missingAttributes],
+    missingAttributes: [...(classification.missingAttributes ?? [])],
     ...(classification.limitedRegions !== undefined
       ? { limitedRegions: classification.limitedRegions } : {}),
     appliedLevel: applied.level,
@@ -662,14 +650,8 @@ function buildPlanCoverage(
     ...(recordedUnusable ? { denominatorRecordedUnusable: true } : {}),
   }, opts(nowMs, asOfMs, {
     provenance: {
-      sourceKinds: ["sidecar"],
+      ...snapshotProvenance(catalogSnap),
       ...(isOpaqueId(covering.id) ? { planVersionIds: [covering.id] } : {}),
-      ...(catalogSnap !== undefined ? {
-        snapshots: [{
-          id: catalogSnap.id, sourceKind: catalogSnap.sourceKind,
-          fetchedAtMs: catalogSnap.fetchedAtMs,
-        }],
-      } : {}),
     },
   }));
 }
@@ -691,14 +673,11 @@ export function buildModelCard(
     ...(aliases.length > 0 ? { aliases } : {}),
   }, opts(nowMs, asOfMs));
   const terms = buildTerms(nowMs, asOfMs, inputs, provider, model);
-  // One eligible-ranking lookup feeds both the recommendation
-  // section and the privacy section's demotion reasons (closed
-  // mapping of the core PrivacyInfo.reason codes).
+  // The current card shares its recommendation's policy decision.
+  // A dated card still classifies using the snapshot in effect then.
   const lookup = lookupRecommendation(nowMs, inputs, provider, model, sel);
-  // Demotion reasons are read-time policy outcomes of the CURRENT
-  // recommendation, not of the dated privacy classification: the
-  // privacy section stays purely classifier+policy-level.
-  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected);
+  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected,
+    lookup.kind === "found" ? lookup.group.privacy : undefined);
   const hostAllowed = knownSection({ status: "unreported" as const }, opts(nowMs, nowMs, {
     provenance: { sourceKinds: ["sidecar"] },
   }));

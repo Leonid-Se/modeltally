@@ -771,7 +771,11 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
       <section aria-label="Recommendation">
         <h2>Recommendation evidence (current, read time)</h2>
         <EnvelopeMessages env={data()?.recommendation ?? props.env} />
-        <Show when={data()?.recommendation.data !== undefined} fallback={<p>No outcomes.</p>}>
+        <Show when={data()?.recommendation.data !== undefined} fallback={
+          data()?.recommendation.unknown?.some((dimension) => dimension.reason === "not_recorded")
+            ? <p>No outcomes.</p>
+            : <p>Recommendation unknown — see messages above.</p>
+        }>
           <p>Ranking evidence only — not actionable advice while host eligibility is unreported.</p>
           <dl>
             <dt>Status</dt><dd>{data()?.recommendation.data?.status}</dd>
@@ -790,7 +794,10 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
         </Show>
         <details>
           <summary>Per-device outcome counts</summary>
-          <Show when={(data()?.perDeviceOutcomes.data ?? []).length > 0} fallback={<p>No per-device outcomes.</p>}>
+          <Show when={(data()?.perDeviceOutcomes.data ?? []).length > 0} fallback={
+            data()?.perDeviceOutcomes.completeness === "known"
+              ? <p>No per-device outcomes.</p> : <p>Per-device outcomes unknown.</p>
+          }>
             <table>
               <caption>Outcomes by device</caption>
               <thead><tr>
@@ -813,7 +820,10 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
       <section aria-label="Spend">
         <h2>Spend (current)</h2>
         <EnvelopeMessages env={spend() ?? props.env} />
-        <Show when={(spend()?.data?.groups ?? []).length > 0} fallback={<p>No priced usage for this model.</p>}>
+        <Show when={(spend()?.data?.groups ?? []).length > 0} fallback={
+          spend()?.completeness === "known" ? <p>No priced usage for this model.</p>
+            : <p>No usable spend rows for this model — see messages above.</p>
+        }>
           <table>
             <caption>Spend groups for this model</caption>
             <thead><tr>
@@ -1006,7 +1016,10 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
       <section aria-label="Denominators">
         <h2>Quota denominators</h2>
         <EnvelopeMessages env={data()?.denominators ?? props.env} />
-        <Show when={(data()?.denominators.data ?? []).length > 0} fallback={<p>No denominator rows.</p>}>
+        <Show when={(data()?.denominators.data ?? []).length > 0} fallback={
+          data()?.denominators.completeness === "known" ? <p>No denominator rows.</p>
+            : <p>No usable denominator rows — see messages above.</p>
+        }>
           <table>
             <caption>Denominators by model</caption>
             <thead><tr>
@@ -1854,14 +1867,18 @@ function SpendView(props: {
             </p>
             <Show when={list()?.data?.knownSubtotal !== undefined}>
               <p>
-                Known subtotal: <ExactAmount amount={list()?.data?.knownSubtotal} /> exact scaled USD
-                {list()?.completeness === "partial" ? " (partial facts included as known lines only; not a total)" : ""}
+                Known at-time subtotal: <ExactAmount amount={list()?.data?.knownSubtotal} />
+                {" (known lines only; estimates appear in their own basis rows)"}
                 {" — provenance: "}
                 <ProvenanceSummary provenance={list()?.provenance} />
               </p>
             </Show>
             <Show when={(list()?.data?.groups ?? []).length > 0} fallback={
-              <div class="state-box"><p>No priced usage yet.</p><CliCommandsHint /></div>
+              <div class="state-box">
+                <p>{list()?.completeness === "known" ? "No priced usage yet."
+                  : "No usable priced rows — see messages above."}</p>
+                <CliCommandsHint />
+              </div>
             }>
               <table>
                 <caption>Spend groups</caption>
@@ -1869,7 +1886,7 @@ function SpendView(props: {
                   <tr>
                     <th scope="col">Group</th>
                     <th scope="col">Key</th>
-                    <th scope="col">Amount (exact scaled USD)</th>
+                    <th scope="col">Amount (at-time except basis rows)</th>
                     <th scope="col">Facts</th>
                     <th scope="col">Completeness</th>
                     <th scope="col">Provenance</th>
@@ -2138,9 +2155,13 @@ function RouteView(props: { readonly route: ParsedRoute }) {
         <section aria-label="Invalid filters">
           <h2>Invalid link or filters</h2>
           <EnvelopeMessages env={env} />
-          <p>Adjust the filters above or use the navigation.</p>
+          <p>Use Back to adjust your filters, or open a view from the navigation.</p>
         </section>
       );
+    }
+    if (rawEnv.data === undefined && env.error !== undefined &&
+        props.route.name !== "status" && props.route.name !== "transfer") {
+      return <EnvelopeMessages env={env} />;
     }
     if (props.route.name === "quota") {
       return <QuotaView env={rawEnv as ViewEnvelope<QuotaData>} />;

@@ -17,7 +17,8 @@ export const PAGE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
  * vendor/model-a stays valid. */
 export function validTokenValue(value: string): boolean {
   if (value.length === 0 || value.length > 256 || value !== value.trim() ||
-      CONTROL_RE.test(value) || value.includes("\\")) return false;
+      CONTROL_RE.test(value) || value.includes("\\") || value.startsWith("~") ||
+      /^[A-Za-z]:/.test(value) || value.includes("://")) return false;
   for (const segment of value.split("/")) {
     if (segment === "" || segment === "." || segment === "..") return false;
   }

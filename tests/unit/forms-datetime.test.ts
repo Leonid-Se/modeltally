@@ -51,6 +51,8 @@ describe("spend filter datetime conversion", () => {
   test("invalid wall times are refused", () => {
     assert.throws(() => wallTimeToIso("2026-01-15 12:00", 0));
     assert.throws(() => wallTimeToIso("garbage", 0));
+    assert.throws(() => wallTimeToIso("2026-02-30T12:00", 0));
+    assert.throws(() => wallTimeToIso("2026-01-15T12:00:00.0001", 0));
   });
 
   // Regression (live-browser blocker): V8 throws "Invalid option"
@@ -68,18 +70,21 @@ describe("spend filter datetime conversion", () => {
     assert.equal(formatLocalWithZone(9_000_000_000_000_000), "9000000000000000");
   });
 
-  test("DST spring-gap wall times are rejected, ambiguous fall-back times pass", (t) => {
-    // Runtime-zone probes: only zones with DST have a gap on these
-    // dates (US 2026-03-08, EU 2026-03-29, both 02:30 local).
-    const gap = ["2026-03-08T02:30", "2026-03-29T02:30"]
-      .find((w) => Number.isNaN(localOffsetEastMinutes(w)));
-    if (gap === undefined) {
-      t.skip("runtime zone has no DST gap on the probe dates");
-      return;
+  test("DST spring-gap wall times are rejected, ambiguous fall-back times pass", () => {
+    const previousTimezone = process.env["TZ"];
+    process.env["TZ"] = "America/New_York";
+    try {
+      const gap = "2026-03-08T02:30";
+      const gapOffset = localOffsetEastMinutes(gap);
+      assert.ok(Number.isNaN(gapOffset));
+      assert.throws(() => wallTimeToIso(gap, gapOffset), RangeError);
+      const repeated = "2026-11-01T01:30";
+      assert.equal(wallTimeToIso(repeated, localOffsetEastMinutes(repeated)), `${repeated}:00-04:00`);
+      assert.equal(isoToWallInput(`${repeated}:00-05:00`), repeated);
+    } finally {
+      if (previousTimezone === undefined) delete process.env["TZ"];
+      else process.env["TZ"] = previousTimezone;
     }
-    assert.throws(() => wallTimeToIso(gap, localOffsetEastMinutes(gap)), RangeError);
-    // Regular wall times in the same zone still convert.
-    assert.ok(Number.isFinite(Date.parse(wallTimeToIso("2026-01-15T12:00", localOffsetEastMinutes("2026-01-15T12:00")))));
   });
 
   test("formatLocalWithZone never throws in V8 and keeps date, time and zone", () => {

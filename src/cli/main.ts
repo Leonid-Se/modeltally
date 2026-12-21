@@ -81,31 +81,32 @@ import {
 interface Args {
   readonly positionals: string[];
   readonly flags: Map<string, string | true>;
+  readonly flagOccurrences: readonly (readonly [string, string | true])[];
 }
 
 function parseArgs(argv: string[]): Args {
   const positionals: string[] = [];
-  const flags = new Map<string, string | true>();
+  const flagOccurrences: [string, string | true][] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] as string;
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq > 2) {
-        flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+        flagOccurrences.push([arg.slice(2, eq), arg.slice(eq + 1)]);
       } else {
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith("--")) {
-          flags.set(arg.slice(2), next);
+          flagOccurrences.push([arg.slice(2), next]);
           i++;
         } else {
-          flags.set(arg.slice(2), true);
+          flagOccurrences.push([arg.slice(2), true]);
         }
       }
     } else {
       positionals.push(arg);
     }
   }
-  return { positionals, flags };
+  return { positionals, flags: new Map(flagOccurrences), flagOccurrences };
 }
 
 function flag(args: Args, name: string): string | undefined {
@@ -678,78 +679,38 @@ async function main(): Promise<void> {
   }
 
   if (command === "forms" && sub === "serve") {
-    // Validate the whole launch argv before opening anything:
-    // unknown flags, missing values and non-decimal ports are
-    // rejected up front and never start the server. Artifact
-    // values are collected in this SAME pass (one strict parse).
-    let artifactSelections: readonly ArtifactSelection[] = [];
-    {
-      const allowed = new Set(["config", "sidecar", "db", "port", "transfer", "report"]);
-      const singletons = new Set(["config", "sidecar", "db", "port"]);
-      const seen = new Set<string>();
-      const rawArtifacts: { kind: "envelope" | "report"; value: string }[] = [];
-      let expecting: string | undefined;
-      let positionalCount = 0;
-      const checkPort = (value: string) => {
-        if (!/^\d+$/.test(value) || Number(value) > 65535) {
+    // Validate the single argv parse before reading config or opening a DB.
+    if (args.positionals.length !== 2) fail("forms serve: unexpected argument");
+    const singletons = new Set(["config", "sidecar", "db", "port"]);
+    const seen = new Set<string>();
+    const artifactSelections: ArtifactSelection[] = [];
+    let port = 0;
+    for (const [name, value] of args.flagOccurrences) {
+      const artifact = name === "transfer" || name === "report";
+      if (!artifact && !singletons.has(name)) fail("forms serve: unknown flag");
+      if (value === true || value === "") fail(`forms serve: --${name} requires a value`);
+      if (!artifact) {
+        if (seen.has(name)) fail("forms serve: duplicate flag");
+        seen.add(name);
+      }
+      if (name === "port") {
+        port = Number(value);
+        if (!/^\d+$/.test(value) || port > 65535) {
           fail("forms serve: --port must be a decimal integer in [0, 65535]");
         }
-      };
-      for (const token of process.argv.slice(2)) {
-        if (expecting !== undefined) {
-          if (token === "" || token.startsWith("--")) {
-            fail(`forms serve: --${expecting} requires a value`);
-          }
-          if (expecting === "port") checkPort(token);
-          if (expecting === "transfer") rawArtifacts.push({ kind: "envelope", value: token });
-          if (expecting === "report") rawArtifacts.push({ kind: "report", value: token });
-          expecting = undefined;
-          continue;
-        }
-        if (token.startsWith("--")) {
-          const body = token.slice(2);
-          const eq = body.indexOf("=");
-          const name = eq >= 0 ? body.slice(0, eq) : body;
-          if (!allowed.has(name)) fail("forms serve: unknown flag");
-          if (singletons.has(name)) {
-            if (seen.has(name)) fail("forms serve: duplicate flag");
-            seen.add(name);
-          }
-          if (eq >= 0) {
-            const value = body.slice(eq + 1);
-            if (value === "") fail(`forms serve: --${name} requires a value`);
-            if (name === "port") checkPort(value);
-            if (name === "transfer") rawArtifacts.push({ kind: "envelope", value });
-            if (name === "report") rawArtifacts.push({ kind: "report", value });
-          } else {
-            expecting = name;
-          }
-        } else {
-          positionalCount++;
-          if (positionalCount === 1 && token !== "forms") {
-            fail("forms serve: unexpected argument");
-          }
-          if (positionalCount === 2 && token !== "serve") {
-            fail("forms serve: unexpected argument");
-          }
-          if (positionalCount > 2) {
-            fail("forms serve: unexpected argument");
-          }
+      }
+      if (artifact) {
+        try {
+          artifactSelections.push(parseArtifactFlagValue(name === "transfer" ? "envelope" : "report", value));
+        } catch (err) {
+          fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
         }
       }
-      if (expecting !== undefined) {
-        fail(`forms serve: --${expecting} requires a value`);
-      }
-      // Artifact selections from the SAME pass, parsed BEFORE any
-      // config I/O: a bad --transfer value must not hide behind a
-      // config error (or vice versa).
-      try {
-        artifactSelections = validateArtifactSelections(
-          rawArtifacts.map((a) => parseArtifactFlagValue(a.kind, a.value)),
-        );
-      } catch (err) {
-        fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
-      }
+    }
+    try {
+      validateArtifactSelections(artifactSelections);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
     }
     // Config errors on this launch path stay generic: inner
     // messages can embed config values and must not reach logs.
@@ -774,11 +735,6 @@ async function main(): Promise<void> {
       cwd: process.cwd(),
       exists: existsSync,
     });
-    const portRaw = flag(args, "port") ?? "0";
-    const port = Number(portRaw);
-    if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
-      fail("forms serve: --port must be an integer in [0, 65535]");
-    }
     const sourcePath = explicitDb ?? resolvedForms.sourceDbPath;
     // (artifactSelections parsed above, before config I/O; paths
     // stay in launch configuration only — never in DTOs/logs.)

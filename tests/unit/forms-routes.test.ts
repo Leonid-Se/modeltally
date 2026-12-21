@@ -33,6 +33,7 @@ describe("hash route parser", () => {
     assert.equal(parseHash("#/models/opencode-go/..").kind, "invalid");
     assert.equal(parseHash("#/models/../model-a").kind, "invalid");
     assert.equal(parseHash("#/models/opencode-go/%2E%2E").kind, "invalid");
+    assert.equal(parseHash("#/models/opencode-go/C%3A%2Fprivate%2Fmodel.json").kind, "invalid");
     assert.equal(parseHash("#/models/opencode-go/vendor%2Fmodel-a").kind, "route");
     const rule = parseHash("#/rules/01ARZ3NDEKTSV4RRFFQ69G5FAV");
     assert.equal(rule.kind === "route" && rule.route.name, "ruleDetail");

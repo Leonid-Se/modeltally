@@ -290,6 +290,8 @@ describe("forms message table", () => {
       },
     }, OPTS)), true);
     // An interval missing a bound is malformed.
+    assert.equal(validateViewEnvelope(knownSection({ reportedInterval: {} }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ reportedInterval: [] }, OPTS)), false);
     assert.equal(validateViewEnvelope(knownSection({
       reportedInterval: { lower: { unit: "percent_scaled", value: "1" } },
     }, OPTS)), false);

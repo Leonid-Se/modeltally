@@ -66,13 +66,13 @@ describe("F5 data status", () => {
       assert.equal(badCombo.env.error.params.field, "id");
 
       const obs = summary.env.data.observations.data;
-      assert.equal(obs.catalogObservations[0].payloadState, "evicted");
+      assert.equal(obs.catalogObservations[0].payloadState, "missing");
+      assert.equal(summary.env.data.observations.notices.some((n: any) => n.code === "payload_evicted"), false);
       assert.equal(obs.interpretations[0].pricesStatus, "partial");
       assert.equal(obs.residualObservations.length, 1);
       const launches = summary.env.data.launches.data.launches;
       assert.equal(launches[0].covered, true);
-      // Non-client launches are explicitly uncovered (covered is a
-      // derived boolean in v1; null remains reserved in the DTO).
+      // An explicitly recorded server launch is uncovered.
       assert.ok(launches.some((l: any) => l.runId === "run-2" && l.covered === false));
       assert.equal(summary.env.data.sidecar.data.integrityCheck, "not_checked");
       assert.equal(summary.env.data.retention.data.payloadMaxBytes, "4096");
@@ -508,14 +508,14 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
         opened.store.insertInterpretation(tx, {
           id: "interp-hostile", observationId: "obs-hostile-01",
           interpreter: "SECRET_INTERP_XYZ", interpretedAtMs: T0 + 20,
-          inventoryStatus: "complete", pricesStatus: "complete",
+          inventoryStatus: "SECRET_STATUS_XYZ" as never, pricesStatus: "complete",
           attributesStatus: "complete",
         });
         opened.store.saveResidualObservation(tx, {
-          id: "res-hostile-01" as never, accountScope: "opencode-go",
+          id: "res-hostile-01" as never, accountScope: "/private/scope",
           kind: "SECRET_RESID_XYZ" as never, observedAtMs: T0,
           payloadJson: JSON.stringify({
-            windows: [{ key: "monthly", percent: 1, status: "ok" }],
+            windows: [{ key: "/private/key", percent: 1, status: "ok" }],
           }),
         });
       });
@@ -525,6 +525,8 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
     const { started, readPort } = await startForms(sidecarPath);
     try {
       const obs = await getJson(started.origin, "/api/v1/status?section=observations");
+      assert.equal(obs.env.data.result.completeness, "partial");
+      assert.ok(obs.env.data.result.unknown.some((d: any) => d.reason === "invalid_data"));
       const row = obs.env.data.result.data.catalogObservations
         .find((o: any) => o.id === "obs-hostile-01");
       assert.equal(row.kind, "unknown");
@@ -532,20 +534,26 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       assert.equal(obs.body.includes("SECRET_KIND_XYZ"), false);
       assert.equal(obs.body.includes("evil-source"), false);
       const launches = await getJson(started.origin, "/api/v1/status?section=launches");
+      assert.equal(launches.env.data.result.completeness, "partial");
       const launch = launches.env.data.result.data.launches
         .find((l: any) => l.runId === "run-hostile-1");
       assert.equal("anchor" in launch, false);
       assert.equal("source" in launch, false);
       assert.equal("refreshStatus" in launch, false);
+      assert.equal(launch.covered, null);
       assert.equal(launches.body.includes("SECRET_ANCHOR_XYZ"), false);
       assert.equal(launches.body.includes("SECRET_REFRESH_XYZ"), false);
       const interp = obs.env.data.result.data.interpretations
         .find((i: any) => i.id === "interp-hostile");
       assert.equal(interp.interpreter, "unknown");
+      assert.equal(interp.inventoryStatus, "unknown");
       assert.equal(obs.body.includes("SECRET_INTERP_XYZ"), false);
       const resid = obs.env.data.result.data.residualObservations
         .find((r: any) => r.observationId === "res-hostile-01");
       assert.equal(resid.kind, "unknown");
+      assert.equal(resid.accountScope, "unknown-scope");
+      assert.deepEqual(resid.windows, []);
+      assert.equal(obs.body.includes("/private/"), false);
       assert.equal(obs.body.includes("SECRET_RESID_XYZ"), false);
     } finally {
       await started.close();
@@ -953,6 +961,36 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
 });
 
 describe("bounded outcome reads", () => {
+  test("a trusted snapshot proves canonical card existence when its alias outcomes are outside the bound", async () => {
+    const sidecarPath = join(tmpRoot(), "sidecar.db");
+    seedMain(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.recordOutcome(tx, {
+          id: "out-old-alias" as never, recordedAtMs: T0, deviceId: DEVICE,
+          providerId: "opencode-go", modelId: "model-c-alias", verdict: "success",
+          source: "manual", signal: "manual_mark",
+        });
+      });
+    } finally { opened.database.close(); }
+    const { started, readPort } = await startForms(sidecarPath, { limits: { outcomes: 1 } });
+    try {
+      const inputs = readPort.modelInputs();
+      assert.equal(inputs.outcomesTruncated, true);
+      assert.equal(inputs.outcomes.some((o) => o.modelId === "model-c-alias"), false);
+      assert.equal(inputs.facts.some((f) => f.modelId === "model-c"), false);
+      const card = await getJson(started.origin, "/api/v1/models/opencode-go/model-c");
+      assert.equal(card.status, 200);
+      assert.equal(card.env.data.identity.data.model, "model-c");
+      assert.deepEqual(card.env.data.identity.data.aliases,
+        [{ alias: "model-c-alias", canonicalModelId: "model-c", ambiguous: false }]);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("outcome read bound is disclosed as partial, never a silent drop", async () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

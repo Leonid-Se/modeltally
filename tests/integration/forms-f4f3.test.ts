@@ -5,7 +5,10 @@ import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, PV2, SNAPSHOT_ID, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, snapshot as seedSnapshot, pricedLine, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 import { buildPlan } from "../../packages/forms/src/f4.js";
+import { derivedStatesOf } from "../../packages/forms/src/f3.js";
 import { factQuotaShareScaled } from "../../src/core/reconcile.js";
+import { resolveTariffRuleFactorAt } from "../../src/core/tariff-rules.js";
+import type { RuleAssertionInput } from "../../src/core/observations.js";
 import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
 import { PRICE_GENERATION, serializeCostLines } from "../../src/core/pricing.js";
 
@@ -200,8 +203,7 @@ describe("F3 rules and approval", () => {
           ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
           evidenceJson: "[]", status: "imported_unverified",
         });
-        // A non-active superseder changes the derived state but must
-        // not block approval eligibility (only an active one does).
+        // An unverified replacement neither supersedes the rule nor blocks approval.
         opened.store.insertRuleAssertion(tx, {
           id: "rule-imported-0002", category: "multiplier",
           scopeJson: JSON.stringify({ providerId: "opencode-go", modelId: "model-a" }),
@@ -222,7 +224,7 @@ describe("F3 rules and approval", () => {
       assert.equal(r.env.data.value.data.factorScaled, "5000");
       assert.equal(r.env.data.value.data.when.op, "eq");
       assert.equal(r.env.data.value.data.rateOverrides[0].usdMicrosPerMillionTokens, "123");
-      assert.equal(r.env.data.derived.superseded, true);
+      assert.equal(r.env.data.derived.superseded, false);
       assert.ok(r.env.data.approvalCommand.includes(`--rule ${RULE_IMPORTED}`));
       assert.ok(r.env.data.approvalDryRunCommand.includes("--dry-run"));
       assert.ok(r.env.data.approvalCommand.includes("<sidecar>"));
@@ -1144,10 +1146,86 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       const windows = plan.env.data.windows.data ?? [];
       assert.ok(windows.some((w: any) =>
         w.basis === "derived_from_provider_resetsAt" && w.spec.key === "monthly"));
+      assert.equal(plan.env.data.windows.completeness, "known");
     } finally {
       await started.close();
       readPort.close();
     }
+  });
+
+  test("as-of selects the usable reset even when newer rows for the same key fill the history", async () => {
+    const sidecarPath = join(tmpRoot(), "sidecar.db");
+    seedDerived(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        for (const [id, at, kind] of [
+          ["next-observed", NOW + 1000, "observed"],
+          ["next-estimated", NOW, "estimated"],
+          ["later-next", NOW + 2000, "observed"],
+        ] as const) {
+          opened.store.saveResidualObservation(tx, {
+            id: id as never, accountScope: "opencode-go", kind, observedAtMs: at,
+            payloadJson: JSON.stringify({
+              windows: [{ key: "monthly", percent: 9, resetsAtMs: NOW + 3 * DAY, status: "ok" }],
+            }),
+          });
+        }
+      });
+    } finally { opened.database.close(); }
+    const { started, readPort } = await startForms(sidecarPath, { limits: { residuals: 2 } });
+    try {
+      const response = await getJson(started.origin, `/api/v1/plan?asOf=${new Date(NOW).toISOString()}`);
+      const row = response.env.data.windows.data.find((w: any) =>
+        w.basis === "derived_from_provider_resetsAt" && w.spec.key === "monthly");
+      assert.ok(row);
+      assert.ok(row.observedAtMs < NOW);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("rule supersession matches pricing for open-start, expired and unverified replacements", () => {
+    const original: RuleAssertionInput = {
+      id: "open-start-original", category: "multiplier", recordedAtMs: T0, acceptedAtMs: T0,
+      ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+      scopeJson: '{"modelId":"vendor/model-a"}',
+      valueJson: '{"factorScaled":10000}', status: "active",
+    };
+    const replacement = {
+      ...original, id: "open-start-replacement", supersedes: original.id,
+      valueJson: '{"factorScaled":20000}',
+    };
+    for (const [rule, superseded] of [
+      [replacement, true],
+      [{ ...replacement, effectiveFromMs: T0, effectiveToMs: NOW }, false],
+      [{ ...replacement, effectiveFromMs: T0, status: "imported_unverified" }, false],
+    ] as const) {
+      const rules = [original, rule];
+      const resolved = resolveTariffRuleFactorAt({
+        rules, atMs: NOW, providerId: "opencode-go", modelId: "vendor/model-a", sourceKind: "go",
+      });
+      assert.equal(resolved.status === "resolved" && resolved.factorScaled, superseded ? 20_000 : 10_000);
+      const derived = derivedStatesOf(original, rules, NOW);
+      assert.equal(derived.superseded, superseded);
+      assert.equal(derived.conflict, false);
+    }
+    const narrower = { ...replacement, scopeJson: '{"providerId":"opencode-go","modelId":"vendor/model-a"}' };
+    assert.equal(derivedStatesOf(original, [original, narrower], NOW).superseded, null);
+    const conditional = { ...replacement, valueJson: '{"factorScaled":20000,"when":{"op":"eq","field":"contextTokens","value":2}}' };
+    assert.equal(derivedStatesOf(original, [original, conditional], NOW).superseded, null);
+    for (const invalid of [
+      { ...replacement, valueJson: '{"factorScaled":-1}' },
+      { ...replacement, ruleFormat: "unsupported-v2" },
+      { ...replacement, id: original.id },
+    ]) {
+      const derived = derivedStatesOf(original, [original, invalid], NOW);
+      assert.equal(derived.superseded, null);
+      assert.equal(derived.conflict, null);
+    }
+    const cycle = { ...original, supersedes: replacement.id };
+    assert.equal(derivedStatesOf(cycle, [cycle, replacement], NOW).superseded, null);
   });
 
   test("facade unpriced population: latest-per-message, fork guard, truncation, device", () => {
@@ -1220,12 +1298,13 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     try {
       const inputs = limited.planInputs();
       assert.equal(inputs.unpricedTruncated, true);
+      assert.equal(limited.revisionDetail("rev-unpriced-2")?.revisionId, "rev-unpriced-2");
     } finally {
       limited.close();
     }
   });
 
-  test("truncated residual history never claims a derived grid and is disclosed", async () => {
+  test("bounded reset selection keeps supported grids and discloses missing keys", async () => {
     const { buildPlan } = await import("../../packages/forms/src/f4.js");
     const env = buildPlan(NOW, {
       facts: [],

@@ -429,9 +429,11 @@ describe("reconciliation usable observations (Sol major 1)", () => {
     const rows = recon?.data ?? [];
     const incomparable = rows.find((r) => r.status === "incomparable");
     assert.ok(incomparable !== undefined);
+    assert.equal(incomparable.reported, undefined);
     assert.equal(incomparable.delta, undefined);
     assert.equal(incomparable.computed, undefined);
     assert.ok(rows.some((r) => r.status === "computed_only" && r.computed !== undefined));
+    assert.deepEqual(buildQuota(NOW, inputs).data?.windows.data, []);
   });
 
   test("reset-mismatched observed row does not suppress computed_only", () => {

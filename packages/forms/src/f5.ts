@@ -307,6 +307,9 @@ function buildObservationsSection(
       skipped++;
       continue;
     }
+    if (!OBSERVATION_KINDS.has(o.kind) || !SOURCE_KINDS.has(o.sourceKind) ||
+        (o.completeness !== undefined &&
+          !(COMPLETENESS_VALUES as readonly string[]).includes(o.completeness))) skipped++;
     const blob = o.payloadBlobId !== undefined ? blobById.get(o.payloadBlobId) : undefined;
     // Availability comes from the SQL JOIN row, not the bounded
     // recent-blobs list: a stored body beyond that list is present,
@@ -316,9 +319,8 @@ function buildObservationsSection(
       o.payloadBlobId === undefined ? "missing"
       : o.payloadExists === false ? "missing"
       : o.payloadPresent === true ? "present"
-      : o.payloadExists === true ? "evicted"
-      : blob === undefined ? "missing"
-      : blob.present ? "present" : "evicted";
+      : o.payloadExists === true ? "missing"
+      : blob?.present === true ? "present" : "missing";
     catalogObservations.push({
       id: o.id,
       kind: OBSERVATION_KINDS.has(o.kind) ? o.kind : "unknown",
@@ -339,9 +341,14 @@ function buildObservationsSection(
   const interpretations: InterpretationView[] = [];
   for (const i of inputs.interpretations) {
     if (!isOpaqueId(i.id) || !isOpaqueId(i.observationId)) { skipped++; continue; }
-    const statusOf = (v: string | undefined): InterpretationView["inventoryStatus"] =>
-      v !== undefined && (COMPLETENESS_VALUES as readonly string[]).includes(v)
-        ? v as InterpretationView["inventoryStatus"] : "unknown";
+    const statusOf = (v: string | undefined): InterpretationView["inventoryStatus"] => {
+      if (v !== undefined && (COMPLETENESS_VALUES as readonly string[]).includes(v)) {
+        return v as InterpretationView["inventoryStatus"];
+      }
+      if (v !== undefined) skipped++;
+      return "unknown";
+    };
+    if (!INTERPRETER_STAMPS.has(i.interpreter)) skipped++;
     interpretations.push({
       id: i.id,
       observationId: i.observationId,
@@ -355,18 +362,21 @@ function buildObservationsSection(
   const residualObservations: ResidualObservationView[] = [];
   for (const r of inputs.residualObservations) {
     if (!isOpaqueId(r.id)) { skipped++; continue; }
+    const scope = safeToken(r.accountScope);
+    if (scope === undefined || !RESIDUAL_KINDS.has(r.kind)) skipped++;
     residualObservations.push({
       observationId: r.id,
-      accountScope: safeToken(r.accountScope) ?? "unknown-scope",
+      accountScope: scope ?? "unknown-scope",
       kind: RESIDUAL_KINDS.has(r.kind) ? r.kind : "unknown",
       observedAtMs: r.observedAtMs,
       windows: r.windows.flatMap((w) => {
         const key = safeToken(w.windowKey);
-        if (key === undefined) return [];
+        if (key === undefined) { skipped++; return []; }
         const used = w.percentScaled !== undefined && w.percentScaled >= 0n && w.percentScaled <= FULL_SCALED
           ? percent(w.percentScaled) : undefined;
+        if (w.status !== "ok" || (w.percentScaled !== undefined && used === undefined)) skipped++;
         return [{
-          accountScope: safeToken(w.accountScope) ?? "unknown-scope",
+          accountScope: scope ?? "unknown-scope",
           windowKey: key,
           observationId: r.id,
           observedAtMs: r.observedAtMs,
@@ -449,20 +459,23 @@ function buildLaunchesSection(
   let skipped = 0;
   const launches = inputs.launches.flatMap((l) => {
     if (!isOpaqueId(l.runId)) { skipped++; return []; }
+    const deviceId = isOpaqueId(l.deviceId) ? l.deviceId : undefined;
+    const anchor = l.anchor !== undefined && LAUNCH_ANCHORS.has(l.anchor) ? l.anchor : undefined;
+    const source = l.source !== undefined && LAUNCH_SOURCES.has(l.source) ? l.source : undefined;
+    const refreshStatus = l.refreshStatus !== undefined && REFRESH_STATUSES.has(l.refreshStatus)
+      ? l.refreshStatus : undefined;
+    if (l.deviceId !== deviceId || l.anchor !== anchor || l.source !== source ||
+        l.refreshStatus !== refreshStatus) skipped++;
     return [{
       runId: l.runId,
-      ...(l.deviceId !== undefined && isOpaqueId(l.deviceId) ? { deviceId: l.deviceId } : {}),
-      ...(l.anchor !== undefined && LAUNCH_ANCHORS.has(l.anchor) ? { anchor: l.anchor } : {}),
-      ...(l.source !== undefined && LAUNCH_SOURCES.has(l.source) ? { source: l.source } : {}),
+      ...(deviceId !== undefined ? { deviceId } : {}),
+      ...(anchor !== undefined ? { anchor } : {}),
+      ...(source !== undefined ? { source } : {}),
       ...(safeMs(l.launchedAtMs) ? { launchedAtMs: l.launchedAtMs } : {}),
       ...(safeMs(l.heartbeatAtMs) ? { heartbeatAtMs: l.heartbeatAtMs } : {}),
       ...(safeMs(l.closedAtMs) ? { closedAtMs: l.closedAtMs } : {}),
-      ...(l.refreshStatus !== undefined && REFRESH_STATUSES.has(l.refreshStatus)
-        ? { refreshStatus: l.refreshStatus } : {}),
-      // covered is a derived launch-authority judgment: only a
-      // client-part setup/launcher covers (null stays possible in
-      // the DTO for shapes that cannot decide, unused by v1 rows).
-      covered: l.source === "client",
+      ...(refreshStatus !== undefined ? { refreshStatus } : {}),
+      covered: source === undefined ? null : source === "client",
     }];
   });
   const unknowns = [
@@ -479,7 +492,7 @@ function buildLaunchesSection(
       scope: "selection",
       devicesIncluded: launchDevices,
       unattributed: launchUnattributed,
-      complete: !launchUnattributed,
+      complete: !launchUnattributed && skipped === 0 && !inputs.truncated.launches,
     },
     provenance: {
       sourceKinds: ["sidecar"],

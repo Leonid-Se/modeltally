@@ -701,6 +701,29 @@ describe("F6 transfer preview and report", () => {
     }
   });
 
+  test("invalid stored device IDs do not erase export preview counts or enter provenance", async () => {
+    const sidecarPath = join(tmpRoot(), "sidecar.db");
+    seedMain(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute("UPDATE launch SET device_id = '/private/device' WHERE run_id = 'run-2'", []);
+      });
+    } finally { opened.database.close(); }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const preview = await getJson(started.origin, "/api/v1/transfer?section=export");
+      assert.equal(preview.status, 200);
+      assert.ok(preview.env.data.result.data.counts.length > 0);
+      assert.equal(preview.env.coverage.unattributed, true);
+      assert.equal(preview.env.coverage.complete, false);
+      assert.equal(preview.body.includes("/private/device"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("directory artifact is unreadable, garbage JSON is invalid", () => {
     const root = tmpRoot();
     const dirLoaded = loadArtifacts([{ id: "dir1", kind: "envelope", path: root }]);
