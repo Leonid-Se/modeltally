@@ -816,6 +816,30 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     }
   });
 
+  test("hostile tierKey never reaches denominator DTO; section partial invalid_data (Terra blocker)", () => {
+    const plansHostileTier = [{
+      id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: PV1, version: 1, monthlyPriceUsdMicros: 1_000_000n as never,
+        effectiveFromMs: T0, kind: "subscription",
+        tierKey: "private/../../fixture.json", windows: [],
+      }],
+    }] as never;
+    const env = buildPlan(NOW, unitInputs({
+      facts: [unitFact({ planVersionId: PV1 })],
+      plans: plansHostileTier,
+    }), { kind: "ok", asOfMs: NOW });
+    const rows = env.data?.denominators.data ?? [];
+    assert.equal(rows.some((r) => r.tier.includes("fixture")), false);
+    assert.equal(rows.length, 0);
+    assert.equal(env.data?.denominators.completeness, "partial");
+    assert.ok(env.data?.denominators.unknown?.some(
+      (u: any) => u.code === "denominator" && u.reason === "invalid_data"));
+    const serialized = JSON.stringify(env);
+    assert.equal(serialized.includes("fixture.json"), false);
+    assert.equal(serialized.includes("private/"), false);
+  });
+
   test("zero override never falls through to the catalog denominator (Terra major)", () => {
     const plansZero = [{
       id: PLAN_ID, providerId: "opencode-go", tierKey: "go",

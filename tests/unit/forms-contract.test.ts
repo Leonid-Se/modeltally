@@ -240,6 +240,55 @@ describe("forms message table", () => {
     assert.equal(validateViewEnvelope(knownSection({
       delta: { unit: "percentage_points_scaled", value: "-100" },
     }, OPTS)), true);
+    // Contextual DTO shapes (Terra major): counts.models is a scalar
+    // Count inside the snapshot counts object, never a collection.
+    assert.equal(validateViewEnvelope(knownSection({
+      counts: { models: [], rates: "1", multipliers: "2" },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      counts: { models: "3", rates: "2", multipliers: "1" },
+    }, OPTS)), true);
+    // A completeness-shaped record without v is NOT a nested
+    // envelope: launches stays a scalar-check failure there, while
+    // the real collection reading passes.
+    assert.equal(validateViewEnvelope(knownSection({
+      launches: { completeness: "known", data: [] },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      launches: [{ runId: "run-1" }],
+    }, OPTS)), true);
+    assert.equal(validateViewEnvelope(knownSection({
+      facts: { completeness: "known", data: [] },
+    }, OPTS)), false);
+    // Device-activity shape: facts/launches are scalar Counts.
+    assert.equal(validateViewEnvelope(knownSection({
+      revisions: "1", facts: [], outcomes: "2", launches: "3",
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      revisions: "1", facts: "4", outcomes: "2", launches: [],
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      revisions: "1", facts: "4", outcomes: "2", launches: "3",
+    }, OPTS)), true);
+    // reportedInterval bounds are Percents, both of them.
+    assert.equal(validateViewEnvelope(knownSection({
+      reportedInterval: {
+        lower: { unit: "exact_scaled_usd", value: "1" },
+        upperExclusive: { unit: "percent_scaled", value: "2" },
+      },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      reportedInterval: {
+        lower: { unit: "percent_scaled", value: "1" },
+        upperExclusive: { unit: "exact_scaled_usd", value: "2" },
+      },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      reportedInterval: {
+        lower: { unit: "percent_scaled", value: "1" },
+        upperExclusive: { unit: "percent_scaled", value: "2" },
+      },
+    }, OPTS)), true);
   });
 
   test("builders refuse unregistered code/param combinations", () => {

@@ -497,6 +497,7 @@ export function buildPlan(
     return best;
   };
   const denominatorRows: DenominatorRowView[] = [];
+  let denominatorInvalidTier = false;
   {
     const rowByKey = new Map<string, DenominatorRowView>();
     const addRow = (row: DenominatorRowView) => {
@@ -521,7 +522,15 @@ export function buildPlan(
         f as never, inputs.snapshots, tierInfo.tier, inputs.plans,
       );
       if (resolution.kind === "excluded") continue;
-      const tier = resolution.tierKey;
+      // Tier is a stored string (plan_version.tier_key via the
+      // facade, or the resolved default): never project it raw.
+      // An unsafe tier drops the row and marks the section partial
+      // (invalid_data) instead of echoing the value (Sol blocker).
+      const tier = safeToken(resolution.tierKey);
+      if (tier === undefined) {
+        denominatorInvalidTier = true;
+        continue;
+      }
       const assumedTier = resolution.version === undefined && tierInfo.tierAssumed;
       if (resolution.kind === "episode_override") {
         addRow({
@@ -569,9 +578,15 @@ export function buildPlan(
     },
     provenance: { sourceKinds: ["sidecar"], devices: unionDeviceEntries },
   });
+  const denomUnknowns = [
+    ...(denominatorRows.some((r) => r.source === "missing")
+      ? [makeUnknown("denominator" as const, "insufficient_evidence" as const)] : []),
+    ...(denominatorInvalidTier
+      ? [makeUnknown("denominator" as const, "invalid_data" as const)] : []),
+  ];
   const denominatorsSection: Section<readonly DenominatorRowView[]> =
-    denominatorRows.some((r) => r.source === "missing")
-      ? partialSection(denominatorRows, [makeUnknown("denominator", "insufficient_evidence")], denomOpts)
+    denomUnknowns.length > 0
+      ? partialSection(denominatorRows, denomUnknowns, denomOpts)
       : knownSection(denominatorRows, denomOpts);
 
   // Eras: counterfactual shares are labelled comparison assumptions

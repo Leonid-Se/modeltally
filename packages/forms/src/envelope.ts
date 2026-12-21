@@ -326,6 +326,8 @@ const FIELD_UNIT_EXPECTATIONS: Readonly<Record<string, string>> = {
   successRate: "percent_scaled",
   capPercent: "percent_scaled",
   delta: "percentage_points_scaled",
+  lower: "percent_scaled",
+  upperExclusive: "percent_scaled",
   rate: "list_USD_micros_per_million",
   denominator: "go_denominator_USD_micros",
   price: "subscription_USD_micros_per_month",
@@ -341,16 +343,32 @@ function scanAmounts(v: unknown, out: boolean[]): void {
   if ("v" in v && "completeness" in v) out.push(validateViewEnvelope(v));
   // Count-typed fields are non-negative integer strings, never
   // negative numbers, signed strings, null, objects or arrays.
-  // Scalar-only keys are always checked; ambiguous keys only in
-  // their scalar reading (arrays are collections, envelope-shaped
-  // records are nested sections validated above).
+  // Scalar-only keys are always checked. Ambiguous keys are checked
+  // by DTO CONTEXT (parent shape), not by value shape alone:
+  // - the snapshot counts object {models,rates,multipliers}: all
+  //   three are scalar Counts there, never collections;
+  // - the device-activity entry {revisions,facts,outcomes,launches}:
+  //   facts/launches are scalar Counts there;
+  // - elsewhere an array value is the collection reading, and a
+  //   record carrying v+completeness is a nested section envelope
+  //   (validated recursively above — completeness WITHOUT v is not
+  //   an envelope and fails the scalar check).
+  const isCountsShape = "models" in v && "rates" in v && "multipliers" in v;
+  const isDeviceActivityShape = "revisions" in v && "outcomes" in v;
   for (const [key, value] of Object.entries(v)) {
     if (value === undefined) continue;
     if (SCALAR_COUNT_KEYS.has(key)) {
       out.push(typeof value === "string" && SCALED_INT_RE.test(value));
-    } else if (AMBIGUOUS_COUNT_KEYS.has(key) && !Array.isArray(value) &&
-        !(isRecord(value) && "completeness" in value)) {
-      out.push(typeof value === "string" && SCALED_INT_RE.test(value));
+    } else if (AMBIGUOUS_COUNT_KEYS.has(key)) {
+      const contextualScalar =
+        (isCountsShape && (key === "models" || key === "rates" || key === "multipliers")) ||
+        (isDeviceActivityShape && (key === "facts" || key === "launches"));
+      if (contextualScalar) {
+        out.push(typeof value === "string" && SCALED_INT_RE.test(value));
+      } else if (!Array.isArray(value) &&
+          !(isRecord(value) && "v" in value && "completeness" in value)) {
+        out.push(typeof value === "string" && SCALED_INT_RE.test(value));
+      }
     }
   }
   // Amount fields have exactly one expected unit each (G1): a
