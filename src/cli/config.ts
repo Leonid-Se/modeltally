@@ -90,7 +90,8 @@ export function parseConfigText(text: string): ModeltallyConfig {
 export function loadConfig(path: string | undefined): ModeltallyConfig {
   if (path === undefined) return {};
   if (!existsSync(path)) {
-    throw new Error(`config: file not found: ${path}`);
+    // Generic message: never echo the config path into stderr/logs.
+    throw new Error("config: file not found");
   }
   try {
     const parsed = parseConfigText(readFileSync(path, "utf8")) as ModeltallyConfig & { privacy?: unknown };
@@ -121,8 +122,9 @@ export function loadConfig(path: string | undefined): ModeltallyConfig {
     }
     return parsed;
   } catch (err) {
+    // Generic message: never echo the config path into stderr/logs.
     throw new Error(
-      `config: cannot parse ${path}: ${err instanceof Error ? err.message : String(err)}`,
+      `config: cannot parse: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 }

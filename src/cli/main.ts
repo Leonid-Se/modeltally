@@ -668,6 +668,12 @@ async function main(): Promise<void> {
     return;
   }
 
+  // The whole `forms` group is handled (and rejected) before
+  // openCli: a typo'd subcommand must never create/open a sidecar.
+  if (command === "forms" && sub !== "serve") {
+    fail("forms: expected subcommand `serve` (forms serve --sidecar PATH --db PATH)");
+  }
+
   if (command === "forms" && sub === "serve") {
     const formsConfig = loadConfig(
       flag(args, "config") || process.env["MODELTALLY_CONFIG"],

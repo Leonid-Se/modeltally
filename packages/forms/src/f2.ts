@@ -135,8 +135,13 @@ export function buildModelList(
   inputs: ModelReadInputs,
   sel: Extract<ModelListSelectors, { kind: "ok" }>,
 ): ReturnType<typeof aggregateEnvelope<ModelListData>> {
+  // Current list uses the same fetched-at semantics as the card's
+  // terms (snapshot in effect at read time per source), never
+  // last_seen_at: a refetch of old content refreshes last_seen_at
+  // only and must not resurrect a model a newer snapshot removed.
+  const currentSnapshots = snapshotsInEffectAt(inputs.trustedSnapshots, nowMs);
   const byKey = new Map<string, ModelListItemView>();
-  for (const snap of inputs.latestSnapshots) {
+  for (const snap of currentSnapshots) {
     for (const m of snap.models) {
       if (sel.provider !== undefined && m.providerId !== sel.provider) continue;
       if (safeDisplayId(m.providerId) === undefined || safeDisplayId(m.modelId) === undefined) {
@@ -163,7 +168,7 @@ export function buildModelList(
     freshness: "unknown",
     provenance: {
       sourceKinds: ["sidecar"],
-      snapshots: inputs.latestSnapshots.map((s) => ({
+      snapshots: currentSnapshots.map((s) => ({
         id: s.id,
         sourceKind: s.sourceKind,
         fetchedAtMs: s.fetchedAtMs,
@@ -468,6 +473,7 @@ function lookupRecommendation(
 function buildRecommendation(
   nowMs: number,
   lookup: RecommendationResult,
+  localDeviceId?: string,
 ): Section<ModelRecommendationView> {
   if (lookup.kind === "missing") {
     return unknownSection(
@@ -486,11 +492,28 @@ function buildRecommendation(
     untaggedFailures: countOf(lookup.untaggedFailures),
     ...(group.noPositiveEvidence === true ? { noPositiveEvidence: true } : {}),
   };
+  const recDevices = [...new Set(
+    filtered.flatMap((o) => (o.deviceId !== undefined ? [String(o.deviceId)] : [])),
+  )].sort();
+  const recUnattributed = filtered.some((o) => o.deviceId === undefined);
   return knownSection(data, opts(nowMs, nowMs, {
+    provenance: {
+      sourceKinds: ["sidecar"],
+      devices: [
+        ...recDevices.map((id) => ({
+          deviceId: id,
+          origin: (localDeviceId !== undefined && id === localDeviceId
+            ? "local" : "imported") as "local" | "imported",
+          ...(localDeviceId === undefined || id !== localDeviceId
+            ? { sourceDeviceId: id } : {}),
+        })),
+        ...(recUnattributed ? [{ origin: "unknown" as const }] : []),
+      ],
+    },
     coverage: {
       scope: "selection",
-      devicesIncluded: [...new Set(filtered.flatMap((o) => (o.deviceId !== undefined ? [String(o.deviceId)] : [])))].sort(),
-      unattributed: filtered.some((o) => o.deviceId === undefined),
+      devicesIncluded: recDevices,
+      unattributed: recUnattributed,
       complete: filtered.every((o) => o.deviceId !== undefined),
     },
   }));
@@ -626,7 +649,7 @@ export function buildModelCard(
   const hostAllowed = knownSection({ status: "unreported" as const }, opts(nowMs, nowMs, {
     provenance: { sourceKinds: ["sidecar"] },
   }));
-  const recommendation = buildRecommendation(nowMs, lookup);
+  const recommendation = buildRecommendation(nowMs, lookup, inputs.deviceId);
   const perDeviceOutcomes = buildPerDeviceOutcomes(nowMs, inputs, provider, model, sel);
   const spendEnv = buildSpendList(nowMs, {
     facts: inputs.facts,
@@ -634,6 +657,8 @@ export function buildModelCard(
     plans: inputs.plans,
     residuals: inputs.residuals,
     deviceId: inputs.deviceId,
+    unpricedFacts: inputs.unpricedFacts,
+    unpricedTruncated: inputs.unpricedTruncated,
   }, {
     kind: "list",
     toMs: nowMs,

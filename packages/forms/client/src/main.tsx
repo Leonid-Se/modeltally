@@ -614,6 +614,8 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
   const provider = () => props.route.pathParams["provider"] ?? "";
   const model = () => props.route.pathParams["model"] ?? "";
   const [asOf, setAsOf] = createSignal(isoToLocalInput(props.route.query["asOf"]));
+  const asOfWall0 = asOf();
+  const asOfIso0 = props.route.query["asOf"];
   const [variant, setVariant] = createSignal(props.route.query["variant"] ?? "");
   const [taskClass, setTaskClass] = createSignal(props.route.query["taskClass"] ?? "");
   const [device, setDevice] = createSignal(props.route.query["device"] ?? "");
@@ -631,7 +633,7 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
         <h2>Host eligibility</h2>
         <p>
           <span class="badge">{data()?.hostAllowed.data?.status ?? "unreported"}</span>
-          {" — unreported: standalone v1 has no host catalog input."}
+          {" — No source: host eligibility is unreported in standalone v1 (no host catalog input)."}
         </p>
       </section>
       <form
@@ -639,7 +641,7 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
         onSubmit={(ev: SubmitEvent) => {
           ev.preventDefault();
           const params: Record<string, string> = {};
-          if (asOf() !== "") params["asOf"] = localInputToIso(asOf());
+          if (asOf() !== "") params["asOf"] = preservedIsoValue(asOfIso0, asOfWall0, asOf());
           if (variant().trim() !== "") params["variant"] = variant().trim();
           if (taskClass().trim() !== "") params["taskClass"] = taskClass().trim();
           if (device().trim() !== "") params["device"] = device().trim();
@@ -842,7 +844,12 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
             <dt>Denominator</dt>
             <dd>{data()?.planCoverage.data?.denominator !== undefined ? <code>{data()?.planCoverage.data?.denominator?.value} go_denominator_USD_micros</code> : "unknown (does not prove exclusion)"}</dd>
           </dl>
-          <p><a href={buildHash(["plan"])}>Open plan view</a></p>
+          <p>
+            <a href={buildHash(["plan"], {
+              provider: provider(),
+              ...(props.route.query["asOf"] !== undefined ? { asOf: props.route.query["asOf"] as string } : {}),
+            })}>Open plan view</a>
+          </p>
         </Show>
       </section>
     </>
@@ -852,6 +859,8 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
 function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<PlanData> }) {
   const data = () => props.env.data;
   const [asOf, setAsOf] = createSignal(isoToLocalInput(props.route.query["asOf"]));
+  const asOfWall0 = asOf();
+  const asOfIso0 = props.route.query["asOf"];
   const [provider, setProvider] = createSignal(props.route.query["provider"] ?? "");
   const [tier, setTier] = createSignal(props.route.query["tier"] ?? "");
   return (
@@ -862,7 +871,7 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
         onSubmit={(ev: SubmitEvent) => {
           ev.preventDefault();
           const params: Record<string, string> = {};
-          if (asOf() !== "") params["asOf"] = localInputToIso(asOf());
+          if (asOf() !== "") params["asOf"] = preservedIsoValue(asOfIso0, asOfWall0, asOf());
           if (provider().trim() !== "") params["provider"] = provider().trim();
           if (tier().trim() !== "") params["tier"] = tier().trim();
           window.location.hash = buildHash(["plan"], params);
@@ -1042,6 +1051,8 @@ function RulesView(props: { readonly route: ParsedRoute; readonly env: ViewEnvel
   const [provider, setProvider] = createSignal(q["provider"] ?? "");
   const [model, setModel] = createSignal(q["model"] ?? "");
   const [asOf, setAsOf] = createSignal(isoToLocalInput(q["asOf"]));
+  const asOfWall0 = asOf();
+  const asOfIso0 = q["asOf"];
   const triSelect = (id: string, label: string, value: () => string, set: (v: string) => void) => (
     <label for={id}>{label}
       <select id={id} value={value()} onChange={(ev) => set((ev.target as HTMLSelectElement).value)}>
@@ -1064,7 +1075,7 @@ function RulesView(props: { readonly route: ParsedRoute; readonly env: ViewEnvel
           if (category().trim() !== "") params["category"] = category().trim();
           if (provider().trim() !== "") params["provider"] = provider().trim();
           if (model().trim() !== "") params["model"] = model().trim();
-          if (asOf() !== "") params["asOf"] = localInputToIso(asOf());
+          if (asOf() !== "") params["asOf"] = preservedIsoValue(asOfIso0, asOfWall0, asOf());
           window.location.hash = buildHash(["rules"], params);
         }}
       >
@@ -1132,8 +1143,12 @@ function predicateText(p: RulePredicateView): string {
   return `${p.op}(${p.args.map(predicateText).join(", ")})`;
 }
 
-function RuleDetailView(props: { readonly env: ViewEnvelope<RuleDetailData> }) {
+function RuleDetailView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelope<RuleDetailData> }) {
   const data = () => props.env.data;
+  const ruleLink = (id: string) => buildHash(
+    ["rules", id],
+    props.route.query["asOf"] !== undefined ? { asOf: props.route.query["asOf"] as string } : {},
+  );
   return (
     <>
       <Breadcrumbs trail={[
@@ -1160,11 +1175,11 @@ function RuleDetailView(props: { readonly env: ViewEnvelope<RuleDetailData> }) {
           <dt>Accepted</dt><dd><TimeOrUnknown ms={data()?.acceptedAtMs} /></dd>
           <Show when={data()?.supersedes !== undefined}>
             <dt>Supersedes</dt>
-            <dd><a href={buildHash(["rules", data()?.supersedes ?? ""])}><code>{data()?.supersedes}</code></a></dd>
+            <dd><a href={ruleLink(data()?.supersedes ?? "")}><code>{data()?.supersedes}</code></a></dd>
           </Show>
           <Show when={data()?.corrects !== undefined}>
             <dt>Corrects</dt>
-            <dd><a href={buildHash(["rules", data()?.corrects ?? ""])}><code>{data()?.corrects}</code></a></dd>
+            <dd><a href={ruleLink(data()?.corrects ?? "")}><code>{data()?.corrects}</code></a></dd>
           </Show>
         </dl>
         <section aria-label="Scope">
@@ -1292,16 +1307,39 @@ function ModelCardLink(props: { readonly provider?: string; readonly model?: str
 }
 
 function TimeText(props: { readonly ms: number }) {
-  const iso = new Date(props.ms).toISOString();
+  const asDate = new Date(props.ms);
+  const iso = Number.isFinite(asDate.getTime()) ? asDate.toISOString() : String(props.ms);
   // formatLocalWithZone avoids the V8 "Invalid option" throw from
   // combining style+timeZoneName in one Intl call (round-6 blocker).
   const local = formatLocalWithZone(props.ms);
   return <time dateTime={iso} title={iso}>{`${local} (${iso})`}</time>;
 }
 
+/** Half-even rounding of exact_scaled_usd (÷10^10) to USD micros,
+ * matching the core presentation rounding; the exact string stays
+ * copyable alongside the rounded display. */
+function roundedUsdMicros(scaled: string): string {
+  let value: bigint;
+  try { value = BigInt(scaled); } catch { return scaled; }
+  const negative = value < 0n;
+  const abs = negative ? -value : value;
+  const quotient = abs / 10_000_000_000n;
+  const remainder = abs % 10_000_000_000n;
+  const half = 5_000_000_000n;
+  let rounded = quotient;
+  if (remainder > half || (remainder === half && quotient % 2n === 1n)) {
+    rounded += 1n;
+  }
+  return `${negative && rounded !== 0n ? "-" : ""}${rounded.toString()}`;
+}
+
 function ExactAmount(props: { readonly amount?: ExactCost }) {
   return props.amount !== undefined
-    ? <code>{props.amount.value}</code>
+    ? <>
+        <code>{props.amount.value}</code>
+        {` exact scaled USD (≈ ${roundedUsdMicros(props.amount.value)} USD micros, half-even rounded)`}
+        <CopyButton label="Copy exact amount" text={props.amount.value} />
+      </>
     : <span>unknown</span>;
 }
 
@@ -1501,12 +1539,49 @@ function ProjectionText(props: { readonly projection: TariffReportView["projecti
     : <span>Unknown: {p.reason}</span>;
 }
 
-function TariffReportViewSection(props: { readonly section: Section<TariffReportView> }) {
+function TariffReportViewSection(props: {
+  readonly route?: ParsedRoute;
+  readonly section: Section<TariffReportView>;
+}) {
   const data = () => props.section.data;
+  const initialAsOfIso = data() !== undefined
+    ? new Date(data()?.asOfMs ?? 0).toISOString()
+    : props.route?.query["asOf"];
+  const [asOf, setAsOf] = createSignal(isoToLocalInput(initialAsOfIso));
+  const asOfWall0 = asOf();
+  const [clock, setClock] = createSignal(props.route?.query["clock"] ?? data()?.clock ?? "accepted");
   return (
     <section aria-label="Tariff report">
       <h3>Tariff report</h3>
       <EnvelopeMessages env={props.section} />
+      <Show when={props.route?.query["section"] !== undefined && props.route?.query["id"] !== undefined}>
+        <form
+          class="filters"
+          onSubmit={(ev: SubmitEvent) => {
+            ev.preventDefault();
+            const params: Record<string, string> = {
+              section: props.route?.query["section"] as string,
+              id: props.route?.query["id"] as string,
+              clock: clock(),
+            };
+            if (asOf() !== "") {
+              params["asOf"] = preservedIsoValue(initialAsOfIso, asOfWall0, asOf());
+            }
+            window.location.hash = buildHash(["spend"], params);
+          }}
+        >
+          <label for="tariff-asof">Tariff as of (local)
+            <input id="tariff-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+          </label>
+          <label for="tariff-clock">Clock
+            <select id="tariff-clock" value={clock()} onChange={(ev) => setClock((ev.target as HTMLSelectElement).value)}>
+              <option value="accepted">accepted</option>
+              <option value="recorded">recorded</option>
+            </select>
+          </label>
+          <button type="submit">Apply tariff projection</button>
+        </form>
+      </Show>
       <Show when={data() !== undefined}>
         <dl>
           <dt>As of</dt>
@@ -1527,7 +1602,7 @@ function TariffReportViewSection(props: { readonly section: Section<TariffReport
   );
 }
 
-function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) {
+function SpendDetailView(props: { readonly route: ParsedRoute; readonly section: Section<SpendDetailData> }) {
   const data = () => props.section.data;
   const fact = () => {
     const d = data();
@@ -1552,7 +1627,7 @@ function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) 
               <dt>State</dt><dd>unpriced (no priced fact)</dd>
             </dl>
             <Show when={data()?.tariffReport} keyed>
-              {(t: Section<TariffReportView>) => <TariffReportViewSection section={t} />}
+              {(t: Section<TariffReportView>) => <TariffReportViewSection route={props.route} section={t} />}
             </Show>
           </section>
         }>
@@ -1607,7 +1682,7 @@ function SpendDetailView(props: { readonly section: Section<SpendDetailData> }) 
               </tbody>
             </table>
             <Show when={data()?.tariffReport} keyed>
-              {(t: Section<TariffReportView>) => <TariffReportViewSection section={t} />}
+              {(t: Section<TariffReportView>) => <TariffReportViewSection route={props.route} section={t} />}
             </Show>
             <Show when={fact()?.auditCommand !== undefined}>
               <p>
@@ -1633,10 +1708,30 @@ function localInputToIso(value: string): string {
   return wallTimeToIso(value, localOffsetEastMinutes(value));
 }
 
+/**
+ * Re-submit an untouched datetime field as its original ISO string.
+ * Re-deriving the offset from the wall time alone is ambiguous in
+ * DST overlap/gap windows and would silently shift the instant;
+ * an edited field goes through the wall conversion as before.
+ */
+function preservedIsoValue(
+  initialIso: string | undefined,
+  initialWall: string,
+  currentWall: string,
+): string {
+  return initialIso !== undefined && currentWall === initialWall
+    ? initialIso
+    : localInputToIso(currentWall);
+}
+
 function SpendFilters(props: { readonly route: ParsedRoute }) {
   const q = props.route.query;
   const [from, setFrom] = createSignal(isoToLocalInput(q["from"]));
+  const fromWall0 = from();
+  const fromIso0 = q["from"];
   const [to, setTo] = createSignal(isoToLocalInput(q["to"]));
+  const toWall0 = to();
+  const toIso0 = q["to"];
   const [provider, setProvider] = createSignal(q["provider"] ?? "");
   const [model, setModel] = createSignal(q["model"] ?? "");
   const [device, setDevice] = createSignal(q["device"] ?? "");
@@ -1647,8 +1742,8 @@ function SpendFilters(props: { readonly route: ParsedRoute }) {
       onSubmit={(ev: SubmitEvent) => {
         ev.preventDefault();
         const params: Record<string, string> = {};
-        if (from() !== "") params["from"] = localInputToIso(from());
-        if (to() !== "") params["to"] = localInputToIso(to());
+        if (from() !== "") params["from"] = preservedIsoValue(fromIso0, fromWall0, from());
+        if (to() !== "") params["to"] = preservedIsoValue(toIso0, toWall0, to());
         if (provider().trim() !== "") params["provider"] = provider().trim();
         if (model().trim() !== "") params["model"] = model().trim();
         if (device().trim() !== "") params["device"] = device().trim();
@@ -1781,7 +1876,7 @@ function SpendView(props: {
         </>
       }>
         <Show when={detail()} keyed fallback={<EnvelopeMessages env={props.env} />}>
-          {(d: Section<SpendDetailData>) => <SpendDetailView section={d} />}
+          {(d: Section<SpendDetailData>) => <SpendDetailView route={props.route} section={d} />}
         </Show>
       </Show>
     </>
@@ -2023,7 +2118,7 @@ function RouteView(props: { readonly route: ParsedRoute }) {
       return <RulesView route={props.route} env={rawEnv as ViewEnvelope<RuleListData>} />;
     }
     if (props.route.name === "ruleDetail") {
-      return <RuleDetailView env={rawEnv as ViewEnvelope<RuleDetailData>} />;
+      return <RuleDetailView route={props.route} env={rawEnv as ViewEnvelope<RuleDetailData>} />;
     }
     if (props.route.name === "transfer") {
       return <TransferView route={props.route} env={rawEnv as ViewEnvelope<TransferResponseData>} />;

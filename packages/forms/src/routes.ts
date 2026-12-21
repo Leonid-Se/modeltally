@@ -7,8 +7,8 @@
 // carry validated fields only, and failures carry no raw input.
 
 import {
-  ARTIFACT_ID_RE, OPAQUE_ID_RE, isoBoundsOrdered, isValidPageCursor,
-  validIsoTimestampMs, validTokenValue,
+  ARTIFACT_ID_RE, OPAQUE_ID_RE, decodeFormComponent, isoBoundsOrdered,
+  isValidPageCursor, validIsoTimestampMs, validTokenValue,
 } from "./selector-rules.js";
 
 export type RouteName =
@@ -177,9 +177,15 @@ export function parseHash(hash: string): HashParse {
   }
   const query: Record<string, string> = {};
   if (queryPart !== undefined && queryPart !== "") {
-    if (MALFORMED_PERCENT.test(queryPart)) return { kind: "invalid" };
-    const params = new URLSearchParams(queryPart);
-    for (const [key, value] of params) {
+    // Strict component decoding (shared with the server): invalid
+    // UTF-8 or malformed percent sequences reject the whole hash.
+    for (const pair of queryPart.split("&")) {
+      const eq = pair.indexOf("=");
+      const rawKey = eq >= 0 ? pair.slice(0, eq) : pair;
+      const rawValue = eq >= 0 ? pair.slice(eq + 1) : "";
+      const key = decodeFormComponent(rawKey);
+      const value = decodeFormComponent(rawValue);
+      if (key === undefined || value === undefined) return { kind: "invalid" };
       if (key in query) return { kind: "invalid" };
       query[key] = value;
     }

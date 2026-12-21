@@ -33,7 +33,9 @@ import {
   buildFactDetail, buildQuota, buildRevisionDetail, buildSpendList,
   buildTariffSection, wrapDetail,
 } from "./f1.js";
-import { buildCatalogDetailSection, buildStatusSections } from "./f5.js";
+import { buildCatalogDetailSection, buildStatusSection } from "./f5.js";
+import type { StatusReadInputs } from "./read-facade.js";
+import type { StatusSectionName } from "./contract.js";
 import { buildModelCard, buildModelList, modelCardExists } from "./f2.js";
 import { buildPlan } from "./f4.js";
 import { buildRuleDetail, buildRulesList } from "./f3.js";
@@ -204,21 +206,46 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
       ...opts,
       error: makeError(readPort.sidecarError ?? "io_failed"),
     });
-  const allSections = (): StatusSummaryData => {
-    if (readPort.sidecarError !== undefined) {
-      return {
-        source, sidecar,
-        identity: diagnosticSection("identity"),
-        catalog: diagnosticSection("catalog"),
-        ingest: diagnosticSection("ingest"),
-        observations: diagnosticSection("observations"),
-        retention: diagnosticSection("retention"),
-        launches: diagnosticSection("launches"),
-        generations: diagnosticSection("generations"),
-        counts: diagnosticSection("counts"),
-      };
+  // Sections are built lazily and independently: a corrupt fact
+  // table must never take down source/sidecar/catalog (or a single
+  // requested section) with a whole-response 500. statusInputs is
+  // read at most once per request and only when a section that
+  // needs it is actually requested.
+  const SECTION_DIMENSIONS: Record<string, DimensionCode> = {
+    identity: "identity", catalog: "catalog", ingest: "ingest",
+    observations: "observations", retention: "retention", launches: "launches",
+    generations: "generations", counts: "counts",
+  };
+  let inputsCache: { inputs: StatusReadInputs } | { failed: true } | undefined;
+  const statusInputsSafe = (): { inputs: StatusReadInputs } | { failed: true } => {
+    if (inputsCache === undefined) {
+      try {
+        inputsCache = { inputs: readPort.statusInputs() };
+      } catch {
+        inputsCache = { failed: true };
+      }
     }
-    return buildStatusSections(nowMs, readPort.statusInputs(), source, sidecar);
+    return inputsCache;
+  };
+  const sectionFor = (name: StatusSectionName): Section<unknown> => {
+    if (name === "source") return source;
+    if (name === "sidecar") return sidecar;
+    if (readPort.sidecarError !== undefined) {
+      return diagnosticSection(SECTION_DIMENSIONS[name] ?? "view");
+    }
+    const safe = statusInputsSafe();
+    if ("failed" in safe) {
+      return unknownSection([makeUnknown(SECTION_DIMENSIONS[name] ?? "view", "request_failed")], {
+        ...opts,
+        error: makeError("internal_error"),
+      });
+    }
+    return buildStatusSection(name, nowMs, safe.inputs, source, sidecar);
+  };
+  const allSections = (): StatusSummaryData => {
+    const built = {} as Record<string, Section<unknown>>;
+    for (const name of STATUS_SECTION_NAMES) built[name] = sectionFor(name);
+    return built as unknown as StatusSummaryData;
   };
   // G13: the summary aggregates device-scoped rows, so the outer
   // envelope carries coverage + provenance.devices from the
@@ -251,7 +278,7 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
     };
   }
   if (selectors.kind === "section") {
-    const result = allSections()[selectors.section];
+    const result = sectionFor(selectors.section);
     const data = { section: selectors.section, result };
     return {
       status: 200,
@@ -263,7 +290,23 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
   if (readPort.sidecarError !== undefined) {
     return { status: 200, env: diagnosticEnvelope(ctx, nowMs) };
   }
-  const detail = buildCatalogDetailSection(nowMs, readPort.statusInputs(), selectors.id);
+  const safeInputs = statusInputsSafe();
+  if ("failed" in safeInputs) {
+    const result = unknownSection<import("./contract.js").CatalogSnapshotDetailData>(
+      [makeUnknown("catalog", "request_failed")],
+      {
+        ...opts,
+        error: makeError("internal_error"),
+      },
+    );
+    const failedData: StatusResponseData = {
+      section: "catalog",
+      id: selectors.id,
+      result,
+    };
+    return { status: 200, env: aggregateEnvelope(failedData, [result], opts) };
+  }
+  const detail = buildCatalogDetailSection(nowMs, safeInputs.inputs, selectors.id);
   if (detail === undefined) {
     return { status: 404, env: notFoundEnvelope(ctx, "catalog_snapshot", nowMs) };
   }

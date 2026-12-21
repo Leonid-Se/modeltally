@@ -4,7 +4,7 @@
 
 import { isArtifactId, isOpaqueId, type OpaqueId } from "./contract.js";
 import {
-  decodePageCursorValue, validIsoTimestampMs, validTokenValue,
+  decodeFormComponent, decodePageCursorValue, validIsoTimestampMs, validTokenValue,
 } from "./selector-rules.js";
 import { isSelectorField, type SelectorField } from "./messages.js";
 import { STATUS_SECTION_NAMES, type StatusSectionName } from "./contract.js";
@@ -16,16 +16,20 @@ export type QueryParse =
   | { readonly ok: true; readonly params: ReadonlyMap<string, string> }
   | { readonly ok: false; readonly field: SelectorField };
 
-const MALFORMED_PERCENT = /%(?![0-9A-Fa-f]{2})/;
-
-/** Parse a raw query string; repeated keys are invalid. */
+/** Parse a raw query string; repeated keys are invalid. Decoding is
+ * strict (shared decodeFormComponent): malformed percent sequences
+ * and invalid UTF-8 reject instead of being silently replaced. */
 export function parseRawQuery(rawSearch: string): QueryParse {
   const raw = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
-  if (MALFORMED_PERCENT.test(raw)) return { ok: false, field: "selector" };
   const params = new Map<string, string>();
   if (raw === "") return { ok: true, params };
-  const parsed = new URLSearchParams(raw);
-  for (const [key, value] of parsed) {
+  for (const pair of raw.split("&")) {
+    const eq = pair.indexOf("=");
+    const key = decodeFormComponent(eq >= 0 ? pair.slice(0, eq) : pair);
+    const value = decodeFormComponent(eq >= 0 ? pair.slice(eq + 1) : "");
+    if (key === undefined || value === undefined) {
+      return { ok: false, field: "selector" };
+    }
     if (params.has(key)) {
       return { ok: false, field: isSelectorField(key) ? key : "selector" };
     }

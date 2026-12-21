@@ -10,7 +10,7 @@
 // checksum verification — then, and only then, a known preview.
 
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { extname } from "node:path";
 import {
   countOf, isArtifactId, isOpaqueId,
@@ -238,6 +238,7 @@ export function validateEnvelopeText(text: string): EnvelopeValidation {
       schemaVersion: version as 2 | 3,
       sourceDeviceId: deviceId,
       cursor,
+      exportedAtMs,
       counts,
       importCommand: "modeltally import --file <file> --sidecar <sidecar> --db <db>",
     },
@@ -268,11 +269,13 @@ export function validateReportText(text: string): ReportValidation {
   const sourceRaw = parsed["sourceDeviceId"];
   const sourceDeviceId = typeof sourceRaw === "string" && isOpaqueId(sourceRaw)
     ? sourceRaw : undefined;
-  if (sourceRaw !== undefined && sourceDeviceId === undefined) droppedFields++;
+  // Absent expected fields count too: a report carrying only one
+  // field is partial, never silently known-complete.
+  if (sourceDeviceId === undefined) droppedFields++;
   const cursorRaw = parsed["cursor"];
   const cursor = typeof cursorRaw === "string" && CURSOR_RE.test(cursorRaw)
     ? cursorRaw : undefined;
-  if (cursorRaw !== undefined && cursor === undefined) droppedFields++;
+  if (cursor === undefined) droppedFields++;
   let imported: ImportReportView["imported"];
   if (parsed["imported"] !== undefined) {
     if (!isRecord(parsed["imported"])) return { ok: false, code: "artifact_invalid" };
@@ -287,6 +290,9 @@ export function validateReportText(text: string): ReportValidation {
     }
     valid.sort((a, b) => a.table.localeCompare(b.table));
     if (valid.length > 0) imported = valid;
+    else droppedFields++;
+  } else {
+    droppedFields++;
   }
   return {
     ok: true,
@@ -310,35 +316,59 @@ export function loadArtifacts(
   validateArtifactSelections(selections);
   return selections.map((sel): LoadedArtifact => {
     const base = { id: sel.id, kind: sel.kind, label: ARTIFACT_LABELS[sel.kind] };
-    let stat;
+    // One open descriptor per artifact: stat, size cap and content
+    // all come from the same fd (no stat/read race), and every
+    // per-file failure — including a validation throw — is isolated
+    // to this artifact's safe error code so startup never falls.
+    let fd: number | undefined;
     try {
-      stat = statSync(sel.path);
-    } catch {
-      return { ...base, errorCode: "artifact_missing" };
-    }
-    if (!stat.isFile()) return { ...base, errorCode: "artifact_unreadable" };
-    if (extname(sel.path).toLowerCase() !== ".json") {
-      return { ...base, errorCode: "artifact_invalid" };
-    }
-    if (stat.size > ARTIFACT_MAX_BYTES) {
-      return { ...base, errorCode: "artifact_invalid" };
-    }
-    let text: string;
-    try {
-      text = readFileSync(sel.path, "utf8");
-    } catch {
-      return { ...base, errorCode: "artifact_unreadable" };
-    }
-    if (sel.kind === "envelope") {
-      const result = validateEnvelopeText(text);
+      try {
+        fd = openSync(sel.path, "r");
+      } catch (err) {
+        const code = (err as { code?: unknown }).code;
+        return {
+          ...base,
+          errorCode: code === "ENOENT" ? "artifact_missing" : "artifact_unreadable",
+        };
+      }
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return { ...base, errorCode: "artifact_unreadable" };
+      if (extname(sel.path).toLowerCase() !== ".json") {
+        return { ...base, errorCode: "artifact_invalid" };
+      }
+      if (stat.size > ARTIFACT_MAX_BYTES) {
+        return { ...base, errorCode: "artifact_invalid" };
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const buffer = Buffer.alloc(64 * 1024);
+      for (;;) {
+        const read = readSync(fd, buffer, 0, buffer.length, null);
+        if (read === 0) break;
+        total += read;
+        if (total > ARTIFACT_MAX_BYTES) {
+          return { ...base, errorCode: "artifact_invalid" };
+        }
+        chunks.push(Buffer.from(buffer.subarray(0, read)));
+      }
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (sel.kind === "envelope") {
+        const result = validateEnvelopeText(text);
+        return result.ok
+          ? { ...base, preview: result.view }
+          : { ...base, errorCode: result.code };
+      }
+      const result = validateReportText(text);
       return result.ok
-        ? { ...base, preview: result.view }
+        ? { ...base, report: result.view, reportDroppedFields: result.droppedFields }
         : { ...base, errorCode: result.code };
+    } catch {
+      return { ...base, errorCode: "artifact_invalid" };
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* already closed */ }
+      }
     }
-    const result = validateReportText(text);
-    return result.ok
-      ? { ...base, report: result.view, reportDroppedFields: result.droppedFields }
-      : { ...base, errorCode: result.code };
   });
 }
 
@@ -346,6 +376,11 @@ export interface ExportCandidateInputs {
   readonly deviceId?: string | undefined;
   readonly cursor: string;
   readonly payload: Record<string, unknown>;
+  /** Distinct device ids present in the export payload population. */
+  readonly devices?: readonly {
+    readonly deviceId?: string | undefined;
+    readonly origin: "local" | "imported" | "unknown";
+  }[];
 }
 
 function sectionOpts(nowMs: number, extra: Partial<EnvelopeOptions> = {}): EnvelopeOptions {
@@ -372,6 +407,19 @@ export function buildExportPreviewSection(
       EXPORT_ENTITIES.has(entity) && Array.isArray(rows)
         ? [{ entity, count: countOf(rows.length) }] : [])
     .sort((a, b) => a.entity.localeCompare(b.entity));
+  const previewDevices = inputs.devices !== undefined && inputs.devices.length > 0
+    ? inputs.devices
+    : inputs.deviceId !== undefined && isOpaqueId(inputs.deviceId)
+      ? [{ deviceId: inputs.deviceId, origin: "local" as const }]
+      : [{ origin: "unknown" as const }];
+  const previewCoverage = {
+    scope: "selection" as const,
+    devicesIncluded: previewDevices.flatMap((d) =>
+      d.deviceId !== undefined && isOpaqueId(d.deviceId) ? [d.deviceId] : []),
+    unattributed: previewDevices.some((d) => d.origin === "unknown"),
+    complete: previewDevices.length > 0 &&
+      previewDevices.every((d) => d.origin !== "unknown"),
+  };
   if (inputs.deviceId === undefined || !isOpaqueId(inputs.deviceId)) {
     // Counts stay known without an initialized installation, but no
     // candidate envelope or checksum exists to show.
@@ -379,7 +427,8 @@ export function buildExportPreviewSection(
       { counts, previewAtMs: nowMs },
       [makeUnknown("artifact", "not_recorded")],
       sectionOpts(nowMs, {
-        provenance: { sourceKinds: ["sidecar", "transfer_preview"] },
+        provenance: { sourceKinds: ["sidecar", "transfer_preview"], devices: previewDevices },
+        coverage: previewCoverage,
       }),
     );
   }
@@ -400,8 +449,9 @@ export function buildExportPreviewSection(
   }, sectionOpts(nowMs, {
     provenance: {
       sourceKinds: ["sidecar", "transfer_preview"],
-      devices: [{ deviceId: inputs.deviceId, origin: "local" }],
+      devices: previewDevices,
     },
+    coverage: previewCoverage,
   }));
 }
 

@@ -79,6 +79,7 @@ describe("F6 transfer preview and report", () => {
       assert.equal(preview.body.includes(root), false);
       const view = preview.env.data.result.data;
       assert.equal(view.schemaVersion, 3);
+      assert.equal(view.exportedAtMs, T0);
       assert.equal(view.sourceDeviceId, DEVICE);
       assert.equal(view.cursor, "42");
       assert.deepEqual(view.counts, [
@@ -454,7 +455,7 @@ describe("F6 transfer preview and report", () => {
       assert.equal(empty.env.completeness, "unknown");
       assert.equal(empty.env.error, undefined);
       assert.ok(empty.env.unknown.some((u: any) =>
-        u.code === "report" && u.reason === "not_recorded"));
+        u.code === "report" && u.reason === "invalid_data"));
     } finally {
       await started.close();
       readPort.close();
@@ -541,6 +542,47 @@ describe("F6 transfer preview and report", () => {
       assert.deepEqual(summary.env.data.artifacts.data, []);
       assert.equal(summary.env.error, undefined);
       assert.equal(summary.env.data.exportPreview.completeness, "known");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("one bad artifact beside a good one: good preview still works", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const badPath = writeArtifact(root, "broken.json", "{broken json");
+    const goodPath = writeArtifact(root, "good.json", JSON.stringify(envelopeObject()));
+    const artifacts = loadArtifacts([
+      { id: "bad-one", kind: "envelope", path: badPath },
+      { id: "good-one", kind: "envelope", path: goodPath },
+    ]);
+    assert.equal(artifacts.find((a) => a.id === "bad-one")?.errorCode, "artifact_invalid");
+    assert.equal(artifacts.find((a) => a.id === "good-one")?.errorCode, undefined);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const good = await getJson(started.origin, "/api/v1/transfer?section=import&id=good-one");
+      assert.equal(good.env.data.result.data.sourceDeviceId, DEVICE);
+      const bad = await getJson(started.origin, "/api/v1/transfer?section=import&id=bad-one");
+      assert.equal(bad.env.error.code, "artifact_invalid");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("report with only one expected field is partial, not known", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const repPath = writeArtifact(root, "one-field.json", JSON.stringify({ cursor: "42" }));
+    const artifacts = loadArtifacts([{ id: "rep-one", kind: "report", path: repPath }]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const r = await getJson(started.origin, "/api/v1/transfer?section=report&id=rep-one");
+      assert.equal(r.env.data.result.completeness, "partial");
+      assert.equal(r.env.data.result.data.cursor, "42");
     } finally {
       await started.close();
       readPort.close();

@@ -1,7 +1,9 @@
 # ModelTally user forms: design and task statement
 
-> **Status on 2026-12-20.** Design only. No code is implemented by this
-> document. Current status and queue: [audit-improvements-log.md](audit-improvements-log.md).
+> **Status on 2026-12-21.** Implemented (foundation through F6 and the
+> hardening pass, slices 1–6 of §5.1) on `feat/forms-v1`; this document
+> remains the normative contract. Current status and queue:
+> [audit-improvements-log.md](audit-improvements-log.md).
 
 Scope: the user-facing forms ModelTally needs beyond the composer pill, what
 data each form may actually show today, and the DTO contract every surface
@@ -981,6 +983,10 @@ Rules:
   Clients handle unknown codes/keys with a generic local message, without
   reflecting inputs or server text. A new code, parameter or key/code pair
   requires a contract change and test, not an ad-hoc string.
+  Reserved in v1 with no emitter (registered so future use needs no new
+  code): notices `observation_stale` and `report_unmatched`, and the
+  tariff-report field `newTariffApplies` (boundary + projection carry
+  the state; the field stays unset).
 - Timestamps are safe integer UTC milliseconds. `asOfMs` is the view's
   reference time (`generatedAtMs` for current-only blocks, where `asOfMs`
   equals the read reference time); `generatedAtMs` is when it was read.

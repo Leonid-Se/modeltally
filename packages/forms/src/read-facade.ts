@@ -78,6 +78,17 @@ export interface ReportInputs {
   readonly plans: readonly Plan[];
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
+  /** Candidate-population revisions without a selected priced fact. */
+  readonly unpricedFacts: readonly UnpricedRevision[];
+  readonly unpricedTruncated: boolean;
+}
+
+export interface UnpricedRevision {
+  readonly revisionId: string;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly deviceId?: string;
+  readonly timestampMs: number;
 }
 
 /** Raw catalog-observation row (projection allowlists every field). */
@@ -91,6 +102,10 @@ export interface CatalogObservationRow {
   readonly observedAtMs?: number;
   readonly acceptedAtMs?: number;
   readonly payloadBlobId?: string;
+  /** From the payload_blob JOIN (not the bounded recent-blobs list). */
+  readonly payloadExists?: boolean;
+  readonly payloadPresent?: boolean;
+  readonly payloadExpiresAtMs?: number;
 }
 export interface InterpretationRow {
   readonly id: string;
@@ -159,6 +174,8 @@ export interface StatusReadInputs {
   };
   /** A stored residual percent was not an integer string (omitted). */
   readonly residualPercentInvalid: boolean;
+  /** listPricedFacts failed (e.g. corrupt exact amount): counts only. */
+  readonly factsFailed: boolean;
   readonly catalogObservations: readonly CatalogObservationRow[];
   readonly interpretations: readonly InterpretationRow[];
   readonly residualObservations: readonly ResidualObservationRow[];
@@ -191,6 +208,8 @@ export interface ModelReadInputs {
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
   readonly privacyLayers: readonly PrivacyPolicyConfig[];
+  readonly unpricedFacts: readonly UnpricedRevision[];
+  readonly unpricedTruncated: boolean;
 }
 
 export interface PlanReadInputs {
@@ -206,11 +225,7 @@ export interface PlanReadInputs {
    * (missing contributors): latest revision per (device, message)
    * with the same fork guard as listPricedFacts, so superseded
    * pre-fork/older copies never double-count as separate spend. */
-  readonly unpricedFacts: readonly {
-    readonly providerId?: string;
-    readonly deviceId?: string;
-    readonly timestampMs: number;
-  }[];
+  readonly unpricedFacts: readonly UnpricedRevision[];
   /** The unpriced candidate list was cut at the configured bound. */
   readonly unpricedTruncated: boolean;
   readonly residuals: readonly LatestResidualWindowRow[];
@@ -409,6 +424,54 @@ function lenientPlans(
   };
 }
 
+/**
+ * Candidate-population revisions with no selected priced fact:
+ * latest revision per (device, message) with the same fork guard
+ * as listPricedFacts, so older copies and pre-fork duplicates never
+ * reappear as separate contributions. Fetches limit+1 rows so
+ * truncation is detected instead of silently dropping late
+ * missing contributors.
+ */
+function unpricedCandidates(
+  tx: StorageTransaction,
+  pricedFacts: readonly PricedFact[],
+  limitOption: number | undefined,
+): { readonly facts: UnpricedRevision[]; readonly truncated: boolean } {
+  const pricedRevisionIds = new Set(pricedFacts.map((f) => String(f.revisionId)));
+  const limit =
+    limitOption !== undefined && Number.isSafeInteger(limitOption) && limitOption > 0
+      ? limitOption : 100_000;
+  const candidateRows = queryAll(
+    tx,
+    `SELECT r.revision_id, r.provider_id, r.model_id, r.device_id, r.time_created
+     FROM src_message_revision r
+     WHERE NOT EXISTS (
+       SELECT 1 FROM src_session s
+       WHERE s.device_id = r.device_id AND s.id = r.session_id
+         AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created)
+       AND NOT EXISTS (
+       SELECT 1 FROM src_message_revision newer
+       WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
+         AND newer.rowid > r.rowid)
+     ORDER BY r.time_created ASC, r.rowid ASC LIMIT ${limit + 1}`,
+  );
+  const truncated = candidateRows.length > limit;
+  const facts = candidateRows.slice(0, limit).flatMap((r) => {
+    if (pricedRevisionIds.has(String(r["revision_id"]))) return [];
+    const timestampMs = safeMs(r["time_created"]);
+    if (timestampMs === undefined) return [];
+    return [{
+      revisionId: String(r["revision_id"]),
+      ...(typeof r["provider_id"] === "string" ? { providerId: r["provider_id"] } : {}),
+      ...(typeof r["model_id"] === "string" ? { modelId: r["model_id"] } : {}),
+      ...(typeof r["device_id"] === "string" && r["device_id"] !== ""
+        ? { deviceId: r["device_id"] } : {}),
+      timestampMs,
+    }];
+  });
+  return { facts, truncated };
+}
+
 export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort {
   const source = checkSource(options.sourcePath, options.sourceConfigured);
   let opened: OpenedSidecar | undefined;
@@ -470,13 +533,19 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
     reportInputs() {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
       const current = opened;
-      return current.database.transaction((tx) => ({
-        facts: current.store.listPricedFacts(tx),
-        snapshots: current.store.listSnapshots(tx),
-        plans: current.store.listPlans(tx),
-        residuals: current.store.listLatestResidualWindows(tx),
-        deviceId: current.store.deviceId(tx),
-      }));
+      return current.database.transaction((tx): ReportInputs => {
+        const facts = current.store.listPricedFacts(tx);
+        const unpriced = unpricedCandidates(tx, facts, options.unpricedLimit);
+        return {
+          facts,
+          snapshots: current.store.listSnapshots(tx),
+          plans: current.store.listPlans(tx),
+          residuals: current.store.listLatestResidualWindows(tx),
+          deviceId: current.store.deviceId(tx),
+          unpricedFacts: unpriced.facts,
+          unpricedTruncated: unpriced.truncated,
+        };
+      });
     },
     factDetail(factId) {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
@@ -630,8 +699,21 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           bump(r["device_id"], "launches", safeCount(r["c"]), r["f"], r["l"]);
         }
         const unpricedAgg = new Map<string, number>();
-        for (const u of current.store.countUnpricedByProvider(tx)) {
-          unpricedAgg.set(u.providerId, (unpricedAgg.get(u.providerId) ?? 0) + u.count);
+        // A corrupt fact row must not take down every status section:
+        // isolate the facts read and flag it for the counts section.
+        let factsFailed = false;
+        let factsList: PricedFact[] = [];
+        try {
+          factsList = current.store.listPricedFacts(tx);
+        } catch {
+          factsFailed = true;
+        }
+        try {
+          for (const u of current.store.countUnpricedByProvider(tx)) {
+            unpricedAgg.set(u.providerId, (unpricedAgg.get(u.providerId) ?? 0) + u.count);
+          }
+        } catch {
+          factsFailed = true;
         }
         // Bounded lists below are LIMITed; compare full table counts
         // so an overflow is disclosed as partial, never as complete.
@@ -664,9 +746,14 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
               ? { updatedAtMs: safeMs(ingestRow["updated_at"]) } : {}),
           },
           catalogObservations: queryAll(tx,
-            `SELECT id, kind, source_kind, status, completeness, http_status,
-                    observed_at, accepted_at, payload_blob_id
-             FROM observation ORDER BY observed_at DESC, id DESC LIMIT 200`,
+            `SELECT o.id, o.kind, o.source_kind, o.status, o.completeness, o.http_status,
+                    o.observed_at, o.accepted_at, o.payload_blob_id,
+                    (b.id IS NOT NULL) AS blob_exists,
+                    (b.data IS NOT NULL) AS has_data,
+                    b.retention_expires_at AS blob_expires_at
+             FROM observation o
+             LEFT JOIN payload_blob b ON b.id = o.payload_blob_id
+             ORDER BY o.observed_at DESC, o.id DESC LIMIT 200`,
           ).map((r) => ({
             id: String(r["id"]),
             kind: String(r["kind"]),
@@ -678,6 +765,10 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             ...(safeMs(r["observed_at"]) !== undefined ? { observedAtMs: safeMs(r["observed_at"]) } : {}),
             ...(safeMs(r["accepted_at"]) !== undefined ? { acceptedAtMs: safeMs(r["accepted_at"]) } : {}),
             ...(r["payload_blob_id"] != null ? { payloadBlobId: String(r["payload_blob_id"]) } : {}),
+            payloadExists: Number(r["blob_exists"] ?? 0) !== 0,
+            payloadPresent: Number(r["has_data"] ?? 0) !== 0,
+            ...(safeMs(r["blob_expires_at"]) !== undefined
+              ? { payloadExpiresAtMs: safeMs(r["blob_expires_at"]) } : {}),
           })),
           interpretations: queryAll(tx,
             `SELECT id, observation_id, interpreter, interpreted_at,
@@ -724,7 +815,8 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })),
           revisionsCount: safeCount(
             queryAll(tx, "SELECT COUNT(*) AS c FROM src_message_revision")[0]?.["c"]),
-          facts: current.store.listPricedFacts(tx),
+          facts: factsList,
+          factsFailed,
           unpricedByProvider: [...unpricedAgg.entries()]
             .map(([providerId, count]) => ({ providerId, count }))
             .sort((a, b) => a.providerId.localeCompare(b.providerId)),
@@ -745,17 +837,21 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
       const current = opened;
       return current.database.transaction((tx): ModelReadInputs => {
         const { plans, invalidPlanVersionIds } = lenientPlans(tx);
+        const facts = current.store.listPricedFacts(tx);
+        const unpriced = unpricedCandidates(tx, facts, options.unpricedLimit);
         return {
           trustedSnapshots: current.store.listSnapshots(tx),
           archivedSnapshots: current.store.listArchivedSnapshots(tx),
           latestSnapshots: current.store.listLatestSnapshots(tx),
-          facts: current.store.listPricedFacts(tx),
+          facts,
           plans,
           invalidPlanVersionIds,
           outcomes: current.store.listOutcomes(tx, 100_000),
           residuals: current.store.listLatestResidualWindows(tx),
           deviceId: current.store.deviceId(tx) ?? undefined,
           privacyLayers: options.privacy !== undefined ? [options.privacy] : [],
+          unpricedFacts: unpriced.facts,
+          unpricedTruncated: unpriced.truncated,
         };
       });
     },
@@ -800,43 +896,9 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           winsByObs.set(obsId, list);
         }
         const selectedFacts = current.store.listPricedFacts(tx);
-        const pricedRevisionIds = new Set(selectedFacts.map((f) => String(f.revisionId)));
-        // Same logical population as listPricedFacts: latest revision
-        // per (device, message) with the fork guard, so older copies
-        // of a priced message and pre-fork duplicates never reappear
-        // as separate unpriced contributions. Fetch limit+1 rows so
-        // truncation is detected instead of silently dropping late
-        // missing contributors.
-        const unpricedLimit =
-          options.unpricedLimit !== undefined &&
-          Number.isSafeInteger(options.unpricedLimit) && options.unpricedLimit > 0
-            ? options.unpricedLimit : 100_000;
-        const candidateRows = queryAll(
-          tx,
-          `SELECT r.revision_id, r.provider_id, r.device_id, r.time_created
-           FROM src_message_revision r
-           WHERE NOT EXISTS (
-             SELECT 1 FROM src_session s
-             WHERE s.device_id = r.device_id AND s.id = r.session_id
-               AND s.fork_session_id IS NOT NULL AND r.time_created < s.time_created)
-             AND NOT EXISTS (
-             SELECT 1 FROM src_message_revision newer
-             WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
-               AND newer.rowid > r.rowid)
-           ORDER BY r.time_created ASC, r.rowid ASC LIMIT ${unpricedLimit + 1}`,
-        );
-        const unpricedTruncated = candidateRows.length > unpricedLimit;
-        const unpricedFacts = candidateRows.slice(0, unpricedLimit).flatMap((r) => {
-          if (pricedRevisionIds.has(String(r["revision_id"]))) return [];
-          const timestampMs = safeMs(r["time_created"]);
-          if (timestampMs === undefined) return [];
-          return [{
-            ...(typeof r["provider_id"] === "string" ? { providerId: r["provider_id"] } : {}),
-            ...(typeof r["device_id"] === "string" && r["device_id"] !== ""
-              ? { deviceId: r["device_id"] } : {}),
-            timestampMs,
-          }];
-        });
+        const unpriced = unpricedCandidates(tx, selectedFacts, options.unpricedLimit);
+        const unpricedFacts = unpriced.facts;
+        const unpricedTruncated = unpriced.truncated;
         const residuals: LatestResidualWindowRow[] = observations.flatMap((o) => {
           const observedAtMs = safeMs(o["observed_at"]);
           if (observedAtMs === undefined) return [];
@@ -877,10 +939,22 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         const cursor = deviceId !== undefined
           ? String(current.store.getIngestState(tx, deviceId)?.cursorRowid ?? 0)
           : "0";
+        const deviceIds = queryAll(
+          tx,
+          "SELECT DISTINCT device_id FROM src_message_revision LIMIT 1000",
+        ).flatMap((r) => {
+          const id = r["device_id"];
+          return typeof id === "string" && id !== "" ? [id] : [];
+        }).sort();
         return {
           ...(deviceId !== undefined ? { deviceId } : {}),
           cursor,
           payload,
+          devices: deviceIds.map((id) => ({
+            deviceId: id,
+            origin: (deviceId !== undefined && id === deviceId
+              ? "local" : "imported") as "local" | "imported",
+          })),
         };
       });
     },

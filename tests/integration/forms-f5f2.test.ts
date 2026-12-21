@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
@@ -435,5 +436,219 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       readPort.close();
     }
   });
-});
 
+  test("refetch of old catalog content does not resurrect a removed model in list or card", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const { snapshot: makeSnapshot } = await import("../helpers/formsSeed.js");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        // A: model-a paid. B (later fetch): model removed.
+        opened.store.saveSnapshot(tx, {
+          ...makeSnapshot("snap-a-0001", T0, "hash-a"),
+          models: (makeSnapshot("snap-a-0001", T0, "hash-a").models as any[])
+            .filter((m: any) => m.modelId === "model-a"),
+        });
+        opened.store.saveSnapshot(tx, {
+          ...makeSnapshot("snap-b-0002", T0 + 10 * DAY, "hash-b"),
+          models: [],
+        });
+        // Refetch of A's content: same hash, fetched_at must not move,
+        // only last_seen_at refreshes.
+        opened.store.saveSnapshot(tx, {
+          ...makeSnapshot("snap-a-0001", T0, "hash-a"),
+          lastSeenAtMs: T0 + 20 * DAY,
+          models: (makeSnapshot("snap-a-0001", T0, "hash-a").models as any[])
+            .filter((m: any) => m.modelId === "model-a"),
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const list = await getJson(started.origin, "/api/v1/models");
+      assert.equal(list.env.data.items.data.some((m: any) => m.model === "model-a"), false);
+      const card = await getJson(started.origin, "/api/v1/models/opencode-go/model-a");
+      assert.equal(card.env.data.terms.completeness, "unknown");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("hostile F5 code strings collapse to unknown/omitted, never echoed (blocker 2)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.insertObservation(tx, {
+          id: "obs-hostile-01", kind: "SECRET_KIND_XYZ", sourceKind: "evil-source",
+          sourceUrl: "https://example.invalid/x",
+          observedAtMs: T0, acceptedAtMs: T0 + 10,
+          status: "success", completeness: "complete",
+        });
+        opened.store.insertLaunch(tx, {
+          id: "launch-hostile", deviceId: DEVICE, runId: "run-hostile-1",
+          anchor: "SECRET_ANCHOR_XYZ", source: "evil-source",
+          launchedAtMs: T0, refreshStatus: "SECRET_REFRESH_XYZ",
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const obs = await getJson(started.origin, "/api/v1/status?section=observations");
+      const row = obs.env.data.result.data.catalogObservations
+        .find((o: any) => o.id === "obs-hostile-01");
+      assert.equal(row.kind, "unknown");
+      assert.equal(row.sourceKind, "unknown");
+      assert.equal(obs.body.includes("SECRET_KIND_XYZ"), false);
+      assert.equal(obs.body.includes("evil-source"), false);
+      const launches = await getJson(started.origin, "/api/v1/status?section=launches");
+      const launch = launches.env.data.result.data.launches
+        .find((l: any) => l.runId === "run-hostile-1");
+      assert.equal("anchor" in launch, false);
+      assert.equal("source" in launch, false);
+      assert.equal("refreshStatus" in launch, false);
+      assert.equal(launches.body.includes("SECRET_ANCHOR_XYZ"), false);
+      assert.equal(launches.body.includes("SECRET_REFRESH_XYZ"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("historical privacy uses the snapshot in effect at asOf, current uses today's", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const { snapshot: makeSnapshot } = await import("../helpers/formsSeed.js");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        const withPrivacy = (m: any, privacy: any) => ({ ...m, privacy });
+        const base = makeSnapshot("snap-p1-001", T0, "hash-p1");
+        opened.store.saveSnapshot(tx, {
+          ...base,
+          models: (base.models as any[]).map((m: any) =>
+            m.modelId === "model-a" ? withPrivacy(m, { training: false, zdr: true }) : m),
+        });
+        const newer = makeSnapshot("snap-p2-002", T0 + 10 * DAY, "hash-p2");
+        opened.store.saveSnapshot(tx, {
+          ...newer,
+          models: (newer.models as any[]).map((m: any) =>
+            m.modelId === "model-a" ? withPrivacy(m, undefined) : m),
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const historical = await getJson(started.origin,
+        `/api/v1/models/opencode-go/model-a?asOf=${new Date(T0 + 5 * DAY).toISOString()}`);
+      assert.equal(historical.env.data.privacy.data.group, "ZDR+");
+      const current = await getJson(started.origin, "/api/v1/models/opencode-go/model-a");
+      assert.equal(current.env.data.privacy.data.group, "UNK");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("corrupt fact rows isolate to counts; source/sidecar/catalog stay readable", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, provider_id, model_id,
+             variant, stored_cost_text, raw_data, raw_hash, created_at)
+           VALUES ('rev-corrupt', ?, 'msg-corrupt', 9, 'sess-a', 'assistant', 1, ?, ?, 'opencode-go', 'model-a', NULL, NULL, '{}', 'hash-corrupt', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        tx.execute(
+          `INSERT INTO msg_cost(revision_id, norm_version, algo_version, snapshot_id,
+             exact_scaled_usd, pricing_basis, priced_at, accepted_at, fact_id)
+           VALUES ('rev-corrupt', 'normgen-test1', 'pricegen-corrupt', '', 'garbage', 'at_time', ?, ?, 'fact-corrupt-1')`,
+          [T0, T0],
+        );
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const source = await getJson(started.origin, "/api/v1/status?section=source");
+      assert.equal(source.status, 200);
+      // No source configured: outer unknown without data (section-level
+      // unknown only), and crucially not a 500 from the corrupt facts.
+      assert.equal(source.env.completeness, "unknown");
+      assert.ok(source.env.unknown.some((u: any) => u.code === "source"));
+      const sidecar = await getJson(started.origin, "/api/v1/status?section=sidecar");
+      assert.equal(sidecar.env.data.result.completeness, "known");
+      const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
+      assert.equal(catalog.env.data.result.completeness, "known");
+      const counts = await getJson(started.origin, "/api/v1/status?section=counts");
+      assert.equal(counts.env.completeness, "unknown");
+      assert.equal(counts.env.error.code, "internal_error");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("blob availability comes from the join, not the bounded recent list", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    let firstBlobId = "";
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        for (let i = 0; i < 205; i++) {
+          const bytes = new TextEncoder().encode(`blob-${i}`);
+          const hash = createHash("sha256").update(bytes).digest("hex");
+          opened.store.insertPayloadBlob(tx, {
+            contentHash: hash, mediaType: "application/json", bytes,
+            createdAtMs: T0 + i * 1000, retentionExpiresAtMs: T0 + 90 * DAY,
+          });
+          if (i === 0) {
+            firstBlobId = tx.queryOne(
+              "SELECT id FROM payload_blob WHERE content_hash = ?",
+              [hash], (r: any) => String(r["id"]),
+            ) ?? "";
+          }
+        }
+        opened.store.insertObservation(tx, {
+          id: "obs-blob-0001", kind: "catalog", sourceKind: "go",
+          sourceUrl: "https://example.invalid/x",
+          observedAtMs: T0, acceptedAtMs: T0 + 10,
+          payloadBlobId: firstBlobId,
+          status: "success", completeness: "complete",
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/status?section=observations");
+      const obs = r.env.data.result.data.catalogObservations
+        .find((o: any) => o.id === "obs-blob-0001");
+      assert.equal(obs.payloadState, "present");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+});

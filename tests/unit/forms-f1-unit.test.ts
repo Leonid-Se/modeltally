@@ -5,6 +5,7 @@ import type { FactDetailRow } from "../../src/adapters/sidecar/sidecar.js";
 import type { TariffReportReadInputs } from "../../src/core/tariff-report-read.js";
 import type { Plan } from "../../src/domain/plans.js";
 import type { PricedFact } from "../../src/core/ports.js";
+import { windowInterval } from "../../src/domain/plans.js";
 import {
   buildFactDetail, buildQuota, buildSpendList, buildTariffSection,
   FACT_IDS_PROVENANCE_CAP, unknownLineDimension,
@@ -91,6 +92,7 @@ describe("reconciliation failure shape", () => {
     }];
     const inputs: ReportInputs = {
       facts: [], snapshots: [], plans, residuals: [], deviceId: undefined,
+      unpricedFacts: [], unpricedTruncated: false,
     };
     const env = buildQuota(NOW, inputs);
     const recon = env.data?.reconciliation;
@@ -126,9 +128,13 @@ describe("aggregate provenance factIds cap", () => {
     );
     const env = buildSpendList(NOW, {
       facts: many, snapshots: [], plans: [], residuals: [], deviceId: undefined,
+      unpricedFacts: [], unpricedTruncated: false,
     }, { kind: "list", toMs: NOW });
     const list = env.data !== undefined && "list" in env.data ? env.data.list : undefined;
-    assert.equal(list?.completeness, "known");
+    // No snapshots -> no computable quota shares: partial, with the
+    // factIds provenance still capped (the point of this test).
+    assert.equal(list?.completeness, "partial");
+    assert.ok(list?.unknown?.some((u) => u.code === "share"));
     const basisGroup = list?.data?.groups.find((g) => g.groupBy === "basis");
     const ids = basisGroup?.provenance.factIds ?? [];
     assert.equal(ids.length, FACT_IDS_PROVENANCE_CAP);
@@ -139,10 +145,135 @@ describe("aggregate provenance factIds cap", () => {
     const few = buildSpendList(NOW, {
       facts: [syntheticFact(0), syntheticFact(1)],
       snapshots: [], plans: [], residuals: [], deviceId: undefined,
+      unpricedFacts: [], unpricedTruncated: false,
     }, { kind: "list", toMs: NOW });
     const fewList = few.data !== undefined && "list" in few.data ? few.data.list : undefined;
     const fewIds = fewList?.data?.groups
       .find((g) => g.groupBy === "basis")?.provenance.factIds ?? [];
     assert.deepEqual(fewIds, ["fact-0000", "fact-0001"]);
+  });
+});
+
+describe("reconciliation window binding (Sol major)", () => {
+  const goSnapshot = {
+    id: "snap-go-0001", sourceKind: "go", sourceUrl: "https://example.invalid/x",
+    fetchedAtMs: T0, contentHash: "h",
+    models: [
+      {
+        providerId: "opencode-go", modelId: "model-a", aliases: [],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 1_000_000n, tierMinContextTokens: 0,
+        }],
+        goMonthlyUsageUsdMicros: { go: 10_000_000n }, timeMultipliers: [],
+      },
+      {
+        providerId: "opencode-go", modelId: "model-b", aliases: [],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 1_000_000n, tierMinContextTokens: 0,
+        }],
+        goMonthlyUsageUsdMicros: {}, timeMultipliers: [],
+      },
+    ],
+  } as never;
+  const spec = { key: "monthly", kind: "calendarMonthly", anchorMs: T0, capPercent: 100 } as const;
+  const plans = [{
+    id: "plan-1", providerId: "opencode-go", tierKey: "go",
+    versions: [{
+      id: "pv-1", version: 1, monthlyPriceUsdMicros: 0n,
+      effectiveFromMs: T0, tierKey: "go", windows: [spec],
+    }],
+  }] as never;
+  const EXACT_10PCT = 1_000_000n * 1_000_000n * 10_000n; // 1_000_000 USD micros = 10% of denominator
+  const qFact = (overrides: Record<string, unknown>): PricedFact => ({
+    revisionId: "rev-q1", factId: "fact-q000001", deviceId: "device-unit-1",
+    messageId: "msg-q1", providerId: "opencode-go", modelId: "model-a",
+    timestampMs: T0 + 1000, snapshotId: "snap-go-0001",
+    pricingBasis: "at_time", completeness: "full",
+    exactScaledUsd: EXACT_10PCT, unknownLines: [],
+    algoVersion: "pricegen-test", normVersion: "normgen-test",
+    ...overrides,
+  } as never);
+  const residual = (overrides: Record<string, unknown> = {}): never => ({
+    observationId: "obs-q-0001", accountScope: "opencode-go", kind: "observed",
+    observedAtMs: T0 + 86_400_000, windowKey: "monthly",
+    percentScaled: 10_000_000n,
+    resetsAtMs: windowInterval(spec, T0 + 86_400_000).endMs,
+    status: "ok", payloadPercent: undefined,
+    ...overrides,
+  } as never);
+  const quotaInputs = (facts: PricedFact[], residuals: unknown[]): ReportInputs => ({
+    facts, snapshots: [goSnapshot], plans, residuals: residuals as never,
+    deviceId: "device-unit-1" as never,
+    unpricedFacts: [], unpricedTruncated: false,
+  });
+
+  test("exact match: delta is canonical 0, no verdict anywhere", () => {
+    const env = buildQuota(NOW, quotaInputs([qFact({})], [residual()]));
+    const row = env.data?.reconciliation.data?.[0];
+    assert.equal(row?.status, "provisional");
+    assert.equal(row?.delta?.value, "0");
+    assert.equal("verdict" in (row ?? {}), false);
+    assert.equal(env.data?.reconciliation.completeness, "known");
+  });
+
+  test("facts after the observation are excluded from its computed side", () => {
+    const env = buildQuota(NOW, quotaInputs([
+      qFact({}),
+      qFact({
+        revisionId: "rev-q2", factId: "fact-q000002", messageId: "msg-q2",
+        timestampMs: T0 + 2 * 86_400_000,
+      }),
+    ], [residual()]));
+    const row = env.data?.reconciliation.data?.[0];
+    assert.equal(row?.delta?.value, "0");
+  });
+
+  test("other account scope: no computed value or delta leaks onto its row", () => {
+    const env = buildQuota(NOW, quotaInputs([qFact({})], [
+      residual({ accountScope: "aaa-other" }),
+    ]));
+    const row = env.data?.reconciliation.data?.[0];
+    assert.equal(row?.status, "incomparable");
+    assert.equal("computed" in (row ?? {}), false);
+    assert.equal("delta" in (row ?? {}), false);
+  });
+
+  test("missing denominator: computed omitted, section partial with share unknown", () => {
+    const env = buildQuota(NOW, quotaInputs([
+      qFact({ modelId: "model-b" }),
+    ], [residual()]));
+    const recon = env.data?.reconciliation;
+    assert.equal(recon?.completeness, "partial");
+    assert.ok(recon?.unknown?.some((u) => u.code === "share" && u.reason === "insufficient_evidence"));
+    const row = recon?.data?.[0];
+    assert.equal("computed" in (row ?? {}), false);
+  });
+
+  test("spend period with only unpriced revisions is partial, never known-empty", () => {
+    const env = buildSpendList(NOW, {
+      facts: [], snapshots: [], plans: [], residuals: [], deviceId: undefined,
+      unpricedFacts: [{
+        revisionId: "rev-u1", providerId: "opencode-go", modelId: "model-b",
+        deviceId: "device-unit-1", timestampMs: T0,
+      }],
+      unpricedTruncated: false,
+    }, { kind: "list", toMs: NOW });
+    const list = env.data !== undefined && "list" in env.data ? env.data.list : undefined;
+    assert.equal(list?.completeness, "partial");
+    assert.equal(list?.data?.knownSubtotal, undefined);
+    assert.ok(list?.unknown?.some((u) => u.code === "facts"));
+  });
+
+  test("fact detail with lost snapshot: exact stays known, rate omitted and disclosed", () => {
+    const tariffInputs: TariffReportReadInputs = { facts: [], boundary: [] };
+    const tariff = buildTariffSection(NOW, tariffInputs, "rev-unit-1", NOW, "accepted");
+    const row = factRow({ snapshotId: "snap-missing-1" as never });
+    const detail = buildFactDetail(NOW, row, tariff, [], undefined);
+    assert.equal(detail.completeness, "partial");
+    assert.equal(detail.data?.lines[0]?.rate, undefined);
+    assert.equal(detail.data?.knownSubtotal?.value, "500");
+    assert.ok(detail.data?.unknownDimensions.includes("rate"));
   });
 });

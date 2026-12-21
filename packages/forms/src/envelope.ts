@@ -284,10 +284,34 @@ function validAmount(v: unknown): boolean {
   return false;
 }
 
+const COUNT_KEYS = new Set([
+  "count", "rows", "models", "rates", "multipliers", "revisions", "facts",
+  "outcomes", "launches", "fullFacts", "partialFacts", "unpricedRevisions",
+  "pricingAttempts", "successes", "failures", "total", "manual", "automatic",
+  "untaggedFailures", "outcomesSeen", "tierMinContextTokens", "sizeBytes",
+  "payloadMaxBytes", "payloadTtlMs", "payloadBudgetBytes", "rawDataDays",
+  "observerCommittedMarkerCap", "cursorRowid",
+]);
+
 function scanAmounts(v: unknown, out: boolean[]): void {
   if (Array.isArray(v)) { for (const x of v) scanAmounts(x, out); return; }
   if (!isRecord(v)) return;
   if ("unit" in v && "value" in v) out.push(validAmount(v));
+  // Nested section envelopes must satisfy the same invariants.
+  if (v["v"] === 1 && "completeness" in v) out.push(validateViewEnvelope(v));
+  // Count-typed fields are non-negative integer strings, never
+  // negative numbers or signed strings.
+  for (const [key, value] of Object.entries(v)) {
+    if (COUNT_KEYS.has(key) && (typeof value === "string" || typeof value === "number")) {
+      out.push(typeof value === "string" && SCALED_INT_RE.test(value));
+    }
+  }
+  // A fact line's rate must be denominated in the line's own unit.
+  const quantityUnit = v["quantityUnit"];
+  const rate = v["rate"];
+  if (typeof quantityUnit === "string" && isRecord(rate)) {
+    out.push(rate["perUnit"] === quantityUnit);
+  }
   for (const x of Object.values(v)) scanAmounts(x, out);
 }
 
@@ -306,7 +330,8 @@ export function validateViewEnvelope(env: unknown): boolean {
   const unknown = env["unknown"];
   const hasUnknown = Array.isArray(unknown) && unknown.length > 0;
   if (completeness === "known") {
-    if (!hasData || hasUnknown || "error" in env) return false;
+    // Known carries data and omits unknown entirely (even []).
+    if (!hasData || "unknown" in env || "error" in env) return false;
   } else if (completeness === "partial") {
     if (!hasData || !hasUnknown) return false;
     if (!(unknown as unknown[]).every(validUnknown)) return false;
@@ -318,6 +343,14 @@ export function validateViewEnvelope(env: unknown): boolean {
     if ("error" in env && !validError(env["error"])) return false;
   }
   if (hasUnknown && !(unknown as unknown[]).every(validUnknown)) return false;
+  // An error at this scope means a failed request/read/validation:
+  // it must be paired with a request_failed unknown dimension.
+  if ("error" in env) {
+    if (!hasUnknown) return false;
+    if (!(unknown as unknown[]).some(
+      (u) => isRecord(u) && u["reason"] === "request_failed",
+    )) return false;
+  }
   const amounts: boolean[] = [];
   if (hasData) scanAmounts(env["data"], amounts);
   return amounts.every(Boolean);

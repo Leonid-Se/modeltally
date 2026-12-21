@@ -15,7 +15,7 @@ import {
   type SubscriptionLabelView,
 } from "./contract.js";
 import {
-  knownSection, makeNotice, makeUnknown, partialSection, unknownSection,
+  knownSection, makeError, makeNotice, makeUnknown, partialSection, unknownSection,
   type EnvelopeOptions,
 } from "./envelope.js";
 import { validateIdentityConfig } from "./identity.js";
@@ -26,14 +26,10 @@ import type { CatalogSnapshotDetailData, IdentityStatusData } from "./contract.j
 
 const CATALOG_MAX_AGE_MS = 24 * 3_600_000;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const SAFE_CODE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const FULL_SCALED = BigInt(FULL_PERCENT_SCALED);
 
 function safeToken(value: string | undefined): string | undefined {
   return value !== undefined && SAFE_TOKEN_RE.test(value) ? value : undefined;
-}
-function safeCode(value: string | undefined): string | undefined {
-  return value !== undefined && SAFE_CODE_RE.test(value) ? value : undefined;
 }
 function safeMs(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
@@ -214,7 +210,14 @@ function buildIdentitySection(
     devices,
   };
   return knownSection(data, opts(nowMs, {
-    provenance: { sourceKinds: ["local_config", "sidecar"] },
+    provenance: {
+      sourceKinds: ["local_config", "sidecar"],
+      devices: devices.map((d) => ({
+        ...(d.deviceId !== undefined ? { deviceId: d.deviceId } : {}),
+        origin: d.origin,
+        ...(d.sourceDeviceId !== undefined ? { sourceDeviceId: d.sourceDeviceId } : {}),
+      })),
+    },
     coverage: {
       scope: "selection",
       devicesIncluded: devices.flatMap((d) => (d.deviceId !== undefined ? [d.deviceId] : [])),
@@ -248,6 +251,18 @@ function buildIngestSection(
 
 const OBS_STATUSES = ["success", "failed", "partial", "unavailable"] as const;
 const COMPLETENESS_VALUES = ["complete", "partial", "unknown"] as const;
+// Closed code sets for free-form stored strings: anything outside
+// the evidenced writer values collapses to "unknown"/omitted and
+// is never echoed (a token-shaped secret must not pass as a code).
+const OBSERVATION_KINDS = new Set(["catalog"]);
+const SOURCE_KINDS = new Set(["go", "zen", "modelsdev"]);
+const INTERPRETER_STAMPS = new Set(["go-catalog-v1", "test-v1", "interp-v1", "vendor-v9"]);
+const RESIDUAL_KINDS = new Set(["observed", "estimated", "unknown"]);
+const LAUNCH_ANCHORS = new Set(["window", "launcher", "server"]);
+const LAUNCH_SOURCES = new Set(["client", "server"]);
+const REFRESH_STATUSES = new Set([
+  "unknown", "started", "confirmed", "completed", "uncovered", "interrupted",
+]);
 
 function buildObservationsSection(
   nowMs: number,
@@ -262,14 +277,21 @@ function buildObservationsSection(
       continue;
     }
     const blob = o.payloadBlobId !== undefined ? blobById.get(o.payloadBlobId) : undefined;
+    // Availability comes from the SQL JOIN row, not the bounded
+    // recent-blobs list: a stored body beyond that list is present,
+    // and a missing row is simply missing (eviction nulls the link,
+    // so its cause is never guessed here).
     const payloadState: CatalogObservationView["payloadState"] =
       o.payloadBlobId === undefined ? "missing"
+      : o.payloadExists === false ? "missing"
+      : o.payloadPresent === true ? "present"
+      : o.payloadExists === true ? "evicted"
       : blob === undefined ? "missing"
       : blob.present ? "present" : "evicted";
     catalogObservations.push({
       id: o.id,
-      kind: safeToken(o.kind) ?? "unknown",
-      sourceKind: safeToken(o.sourceKind) ?? "unknown",
+      kind: OBSERVATION_KINDS.has(o.kind) ? o.kind : "unknown",
+      sourceKind: SOURCE_KINDS.has(o.sourceKind) ? o.sourceKind : "unknown",
       status: o.status as CatalogObservationView["status"],
       completeness: o.completeness !== undefined &&
         (COMPLETENESS_VALUES as readonly string[]).includes(o.completeness)
@@ -279,7 +301,8 @@ function buildObservationsSection(
       ...(safeMs(o.observedAtMs) ? { observedAtMs: o.observedAtMs } : {}),
       ...(safeMs(o.acceptedAtMs) ? { acceptedAtMs: o.acceptedAtMs } : {}),
       payloadState,
-      ...(blob?.expiresAtMs !== undefined ? { payloadExpiresAtMs: blob.expiresAtMs } : {}),
+      ...((o.payloadExpiresAtMs ?? blob?.expiresAtMs) !== undefined
+        ? { payloadExpiresAtMs: o.payloadExpiresAtMs ?? blob?.expiresAtMs } : {}),
     });
   }
   const interpretations: InterpretationView[] = [];
@@ -291,7 +314,7 @@ function buildObservationsSection(
     interpretations.push({
       id: i.id,
       observationId: i.observationId,
-      interpreter: safeToken(i.interpreter) ?? "unknown",
+      interpreter: INTERPRETER_STAMPS.has(i.interpreter) ? i.interpreter : "unknown",
       ...(safeMs(i.interpretedAtMs) ? { interpretedAtMs: i.interpretedAtMs } : {}),
       inventoryStatus: statusOf(i.inventoryStatus),
       pricesStatus: statusOf(i.pricesStatus),
@@ -304,7 +327,7 @@ function buildObservationsSection(
     residualObservations.push({
       observationId: r.id,
       accountScope: safeToken(r.accountScope) ?? "unknown-scope",
-      kind: safeToken(r.kind) ?? "unknown",
+      kind: RESIDUAL_KINDS.has(r.kind) ? r.kind : "unknown",
       observedAtMs: r.observedAtMs,
       windows: r.windows.flatMap((w) => {
         const key = safeToken(w.windowKey);
@@ -400,12 +423,13 @@ function buildLaunchesSection(
     return [{
       runId: l.runId,
       ...(l.deviceId !== undefined && isOpaqueId(l.deviceId) ? { deviceId: l.deviceId } : {}),
-      ...(safeCode(l.anchor) !== undefined ? { anchor: safeCode(l.anchor) } : {}),
-      ...(safeCode(l.source) !== undefined ? { source: safeCode(l.source) } : {}),
+      ...(l.anchor !== undefined && LAUNCH_ANCHORS.has(l.anchor) ? { anchor: l.anchor } : {}),
+      ...(l.source !== undefined && LAUNCH_SOURCES.has(l.source) ? { source: l.source } : {}),
       ...(safeMs(l.launchedAtMs) ? { launchedAtMs: l.launchedAtMs } : {}),
       ...(safeMs(l.heartbeatAtMs) ? { heartbeatAtMs: l.heartbeatAtMs } : {}),
       ...(safeMs(l.closedAtMs) ? { closedAtMs: l.closedAtMs } : {}),
-      ...(safeCode(l.refreshStatus) !== undefined ? { refreshStatus: safeCode(l.refreshStatus) } : {}),
+      ...(l.refreshStatus !== undefined && REFRESH_STATUSES.has(l.refreshStatus)
+        ? { refreshStatus: l.refreshStatus } : {}),
       // covered is a derived launch-authority judgment: only a
       // client-part setup/launcher covers (null stays possible in
       // the DTO for shapes that cannot decide, unused by v1 rows).
@@ -417,9 +441,32 @@ function buildLaunchesSection(
     ...(inputs.truncated.launches
       ? [makeUnknown("launches", "insufficient_evidence")] : []),
   ];
+  const launchDevices = [...new Set(
+    launches.flatMap((l) => (l.deviceId !== undefined ? [l.deviceId] : [])),
+  )].sort();
+  const launchUnattributed = launches.some((l) => l.deviceId === undefined);
+  const launchOpts = opts(nowMs, {
+    coverage: {
+      scope: "selection",
+      devicesIncluded: launchDevices,
+      unattributed: launchUnattributed,
+      complete: !launchUnattributed,
+    },
+    provenance: {
+      sourceKinds: ["sidecar"],
+      devices: [
+        ...launchDevices.map((id) => ({
+          deviceId: id,
+          origin: (id === inputs.deviceId ? "local" : "imported") as "local" | "imported",
+          ...(id !== inputs.deviceId ? { sourceDeviceId: id } : {}),
+        })),
+        ...(launchUnattributed ? [{ origin: "unknown" as const }] : []),
+      ],
+    },
+  });
   return unknowns.length > 0
-    ? partialSection({ launches }, unknowns, opts(nowMs))
-    : knownSection({ launches }, opts(nowMs));
+    ? partialSection({ launches }, unknowns, launchOpts)
+    : knownSection({ launches }, launchOpts);
 }
 
 function buildGenerationsSection(
@@ -447,6 +494,12 @@ function buildCountsSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<CountsStatusData> {
+  if (inputs.factsFailed) {
+    return unknownSection([makeUnknown("counts", "request_failed")], {
+      ...opts(nowMs),
+      error: makeError("internal_error"),
+    });
+  }
   const byProvider = new Map<string, ProviderCountView & {
     full: number; partial: number; unpriced: number;
   }>();
@@ -489,15 +542,27 @@ function buildCountsSection(
       { code: "pricing_attempts", count: countOf(inputs.pricingAttempts) },
     ],
   };
-  // Counts aggregate device-scoped facts: carry coverage + device
-  // provenance here as well as on the identity section (G13).
-  const factDevices = new Set<string>();
-  let unattributed = false;
-  for (const f of inputs.facts) {
-    if (f.deviceId === undefined || String(f.deviceId) === "") unattributed = true;
-    else if (isOpaqueId(String(f.deviceId))) factDevices.add(String(f.deviceId));
+  // Counts aggregate every device-scoped population (revisions,
+  // facts, outcomes, launches — including devices that only appear
+  // in unpriced revisions or launches): carry coverage + device
+  // provenance from the facade's per-device aggregates (G13).
+  const devicesIncluded = inputs.devices
+    .flatMap((d) => (d.deviceId !== undefined && isOpaqueId(d.deviceId) ? [d.deviceId] : []))
+    .sort();
+  const unattributed = inputs.unattributedActivity;
+  const deviceEntries: Array<NonNullable<import("./contract.js").Provenance["devices"]>[number]> = [];
+  for (const d of inputs.devices) {
+    if (d.deviceId === undefined) {
+      deviceEntries.push({ origin: "unknown" });
+    } else if (isOpaqueId(d.deviceId)) {
+      const isLocal = d.deviceId === inputs.deviceId;
+      deviceEntries.push({
+        deviceId: d.deviceId,
+        origin: isLocal ? "local" : "imported",
+        ...(!isLocal ? { sourceDeviceId: d.deviceId } : {}),
+      });
+    }
   }
-  const devicesIncluded = [...factDevices].sort();
   return knownSection(data, opts(nowMs, {
     coverage: {
       scope: "selection",
@@ -507,16 +572,31 @@ function buildCountsSection(
     },
     provenance: {
       sourceKinds: ["sidecar"],
-      devices: [
-        ...devicesIncluded.map((id) => ({
-          deviceId: id,
-          origin: (id === inputs.deviceId ? "local" : "imported") as "local" | "imported",
-          ...(id !== inputs.deviceId ? { sourceDeviceId: id } : {}),
-        })),
-        ...(unattributed ? [{ origin: "unknown" as const }] : []),
-      ],
+      devices: deviceEntries,
     },
   }));
+}
+
+/** One F5 section; the server builds only the requested section. */
+export function buildStatusSection(
+  name: import("./contract.js").StatusSectionName,
+  nowMs: number,
+  inputs: StatusReadInputs,
+  source: Section<SourceStatusData>,
+  sidecar: Section<SidecarStatusData>,
+): Section<unknown> {
+  switch (name) {
+    case "source": return source;
+    case "sidecar": return sidecar;
+    case "identity": return buildIdentitySection(nowMs, inputs);
+    case "catalog": return buildCatalogSection(nowMs, inputs);
+    case "ingest": return buildIngestSection(nowMs, inputs);
+    case "observations": return buildObservationsSection(nowMs, inputs);
+    case "retention": return buildRetentionSection(nowMs, inputs);
+    case "launches": return buildLaunchesSection(nowMs, inputs);
+    case "generations": return buildGenerationsSection(nowMs, inputs);
+    case "counts": return buildCountsSection(nowMs, inputs);
+  }
 }
 
 /** All ten F5 sections; source/sidecar are owned by the facade. */

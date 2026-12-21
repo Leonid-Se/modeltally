@@ -237,7 +237,8 @@ export function percent(value: bigint | string): Percent {
   return { unit: "percent_scaled", value: scaledString(value, false) };
 }
 export function percentDelta(value: bigint | string): PercentDelta {
-  if (value === "-0" || value === -0n) throw new RangeError("contract: -0 not allowed");
+  // Canonical zero ("0" / 0n) is a legitimate exact-match delta;
+  // the signed regex already rejects the non-canonical "-0".
   return { unit: "percentage_points_scaled", value: scaledString(value, true) };
 }
 export function listRate(value: bigint | string, perUnit: TokenUnit): ListRate {
@@ -787,6 +788,8 @@ export interface ImportPreviewView {
   readonly schemaVersion: 2 | 3;
   readonly sourceDeviceId: OpaqueId;
   readonly cursor?: string;
+  /** Artifact header export time (validated safe integer). */
+  readonly exportedAtMs: number;
   readonly counts: readonly { readonly entity: string; readonly count: Count }[];
   readonly importCommand: string;
 }

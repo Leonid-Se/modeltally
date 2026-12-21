@@ -17,7 +17,7 @@ export function formatUtcOffset(offsetEastMinutes: number): string {
   return `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
 }
 
-const WALL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+const WALL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(\.\d+)?$/;
 
 /**
  * Attach an explicit offset to a `datetime-local` wall time.
@@ -29,7 +29,8 @@ export function wallTimeToIso(wall: string, offsetEastMinutes: number): string {
   const m = WALL_RE.exec(wall);
   if (m === null) throw new RangeError("datetime: invalid wall time");
   const seconds = m[6] ?? "00";
-  return `${wall.slice(0, 16)}:${seconds}${formatUtcOffset(offsetEastMinutes)}`;
+  const frac = m[7] ?? "";
+  return `${wall.slice(0, 16)}:${seconds}${frac}${formatUtcOffset(offsetEastMinutes)}`;
 }
 
 /**
@@ -46,7 +47,11 @@ export function isoToWallInput(iso: string, offsetEastMinutes?: number): string 
   const pad = (n: number) => String(n).padStart(2, "0");
   const base = `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
   const seconds = shifted.getUTCSeconds();
-  return seconds === 0 ? base : `${base}:${pad(seconds)}`;
+  const millis = shifted.getUTCMilliseconds();
+  const withSeconds = seconds === 0 && millis === 0
+    ? base
+    : `${base}:${pad(seconds)}${millis === 0 ? "" : `.${String(millis).padStart(3, "0")}`}`;
+  return withSeconds;
 }
 
 /**
@@ -60,6 +65,7 @@ export function isoToWallInput(iso: string, offsetEastMinutes?: number): string 
  */
 export function formatLocalWithZone(ms: number): string {
   const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return String(ms);
   const iso = d.toISOString();
   try {
     const base = new Intl.DateTimeFormat(undefined, {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
-import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, SNAPSHOT_ID, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, snapshot as seedSnapshot, pricedLine, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, PV2, SNAPSHOT_ID, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, snapshot as seedSnapshot, pricedLine, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 import { buildPlan } from "../../packages/forms/src/f4.js";
 import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
 import { PRICE_GENERATION, serializeCostLines } from "../../src/core/pricing.js";
@@ -188,7 +188,7 @@ describe("F3 rules and approval", () => {
           scopeJson: JSON.stringify({ providerId: "opencode-go", modelId: "model-a" }),
           valueJson: JSON.stringify({
             factorScaled: 5000,
-            when: { op: "eq", field: "variant", value: "high" },
+            when: { op: "eq", field: "providerId", value: "opencode-go" },
             rateOverrides: [{
               kind: "input", unit: "tokens",
               usdMicrosPerMillionTokens: "123", tierMinContextTokens: 0,
@@ -657,6 +657,184 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     assert.equal((env.provenance.devices ?? []).some((d) => d.deviceId === DEVICE2), false);
   });
 
+  test("hostile predicate field/value in a supported rule is never echoed (blocker 2)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.insertRuleAssertion(tx, {
+          id: "rule-hostile-pred1", category: "multiplier",
+          scopeJson: JSON.stringify({ providerId: "opencode-go", modelId: "model-a" }),
+          valueJson: JSON.stringify({
+            factorScaled: 10_000,
+            when: { op: "eq", field: "secretPathField", value: "/home/SECRET_TOKEN_XYZ" },
+          }),
+          recordedAtMs: T0, acceptedAtMs: T0,
+          ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+          evidenceJson: "[]", status: "active",
+        } as never);
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/rules/rule-hostile-pred1");
+      assert.equal(r.status, 200);
+      assert.equal(r.env.data.format, "invalid");
+      assert.equal(r.env.data.value.completeness, "unknown");
+      assert.equal(r.body.includes("SECRET_TOKEN_XYZ"), false);
+      assert.equal(r.body.includes("secretPathField"), false);
+      assert.equal(r.body.includes("/home/"), false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("denominators resolve per fact episode/snapshot (Sol major 5)", () => {
+    const snap1 = goSnapshot;
+    const snap2 = {
+      ...(goSnapshot as never as Record<string, unknown>),
+      id: "snap-go-0002",
+      models: [{
+        providerId: "opencode-go", modelId: "model-a", aliases: [],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 1_000_000n, tierMinContextTokens: 0,
+        }],
+        goMonthlyUsageUsdMicros: { go: 3_000_000n }, timeMultipliers: [],
+      }],
+    } as never;
+    const plans2 = [{
+      id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
+      versions: [
+        {
+          id: PV1, version: 1, monthlyPriceUsdMicros: 1_000_000n as never,
+          effectiveFromMs: T0, effectiveToMs: T0 + 10 * DAY, kind: "subscription",
+          tierKey: "go", windows: [],
+          denominatorsByModelUsdMicros: { "model-a": 2_000_000n },
+        },
+        {
+          id: PV2, version: 2, monthlyPriceUsdMicros: 1_000_000n as never,
+          effectiveFromMs: T0 + 10 * DAY, kind: "subscription", tierKey: "go",
+          windows: [],
+        },
+      ],
+    }] as never;
+    const env = buildPlan(NOW, unitInputs({
+      facts: [
+        unitFact({ planVersionId: PV1, snapshotId: "snap-go-0001" }),
+        unitFact({
+          revisionId: "rev-p2", factId: "fact-p200001", messageId: "msg-p2",
+          planVersionId: PV2, snapshotId: "snap-go-0002", timestampMs: T0 + 11 * DAY,
+        }),
+      ],
+      snapshots: [snap1, snap2],
+      plans: plans2,
+    }), { kind: "ok", asOfMs: NOW });
+    const rows = env.data?.denominators.data ?? [];
+    const overrideRow = rows.find((r) => r.source === "episode_override");
+    assert.equal(overrideRow?.denominator?.value, "2000000");
+    assert.equal(overrideRow?.planVersionId, PV1);
+    const catalogRow = rows.find((r) => r.source === "catalog_snapshot");
+    assert.equal(catalogRow?.denominator?.value, "3000000");
+    assert.equal(catalogRow?.snapshotId, "snap-go-0002");
+  });
+
+  test("eras: rounded micros are never repackaged as exact; partial facts make eras partial", () => {
+    const fractional = buildPlan(NOW, unitInputs({
+      facts: [unitFact({ exactScaledUsd: 15_000_000_000n })],
+    }), { kind: "ok", asOfMs: NOW });
+    const fracRow = fractional.data?.eras.data?.[0];
+    assert.equal("listUsdEquivalent" in (fracRow ?? {}), false);
+
+    const whole = buildPlan(NOW, unitInputs({
+      facts: [unitFact({ exactScaledUsd: 20_000_000_000n })],
+    }), { kind: "ok", asOfMs: NOW });
+    assert.equal(whole.data?.eras.data?.[0]?.listUsdEquivalent?.value, "20000000000");
+
+    const partialOnly = buildPlan(NOW, unitInputs({
+      facts: [unitFact({
+        completeness: "partial", exactScaledUsd: undefined,
+        knownExactScaledUsd: 5_000_000_000n,
+      })],
+    }), { kind: "ok", asOfMs: NOW });
+    assert.equal(partialOnly.data?.eras.completeness, "partial");
+  });
+
+  test("F3 semantic conflicts: rate-only vs multiplier, disjoint overrides, same-key clash, replacement timing", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        const rule = (
+          id: string, modelId: string, value: unknown, extra: Record<string, unknown> = {},
+        ) => opened.store.insertRuleAssertion(tx, {
+          id: id as never, category: "multiplier",
+          scopeJson: JSON.stringify({ providerId: "opencode-go", modelId }),
+          valueJson: JSON.stringify(value),
+          effectiveFromMs: T0, recordedAtMs: T0, acceptedAtMs: T0 + 10,
+          ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+          evidenceJson: "[]", status: "active",
+          ...extra,
+        } as never);
+        opened.store.setDeviceId(tx, DEVICE);
+        // Pair 1: multiplier vs rate-only (core combines both).
+        rule("rule-m1-factor", "model-m1", { factorScaled: 10_000 });
+        rule("rule-m1-rate", "model-m1", {
+          rateOverrides: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "5", tierMinContextTokens: 0 }],
+        });
+        // Pair 2: disjoint override keys.
+        rule("rule-m2-a", "model-m2", {
+          rateOverrides: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "5", tierMinContextTokens: 0 }],
+        });
+        rule("rule-m2-b", "model-m2", {
+          rateOverrides: [{ kind: "output", unit: "tokens", usdMicrosPerMillionTokens: "7", tierMinContextTokens: 0 }],
+        });
+        // Pair 3: same override key, different price.
+        rule("rule-m3-a", "model-m3", {
+          rateOverrides: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "5", tierMinContextTokens: 0 }],
+        });
+        rule("rule-m3-b", "model-m3", {
+          rateOverrides: [{ kind: "input", unit: "tokens", usdMicrosPerMillionTokens: "7", tierMinContextTokens: 0 }],
+        });
+        // Pair 4: replacement accepted later than the first asOf.
+        rule("rule-m4-old", "model-m4", { factorScaled: 10_000 });
+        rule("rule-m4-new", "model-m4", { factorScaled: 20_000 }, {
+          supersedes: "rule-m4-old", acceptedAtMs: T0 + 10 * DAY,
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const at = async (asOfMs: number) => {
+        const r = await getJson(started.origin,
+          `/api/v1/rules?asOf=${new Date(asOfMs).toISOString()}`);
+        return new Map<string, any>(r.env.data.items.data.map((i: any) => [i.id, i.derived]));
+      };
+      const early = await at(T0 + DAY);
+      assert.equal(early.get("rule-m1-factor")?.conflict, false);
+      assert.equal(early.get("rule-m1-rate")?.conflict, false);
+      assert.equal(early.get("rule-m2-a")?.conflict, false);
+      assert.equal(early.get("rule-m3-a")?.conflict, true);
+      assert.equal(early.get("rule-m3-b")?.conflict, true);
+      assert.equal(early.get("rule-m4-old")?.superseded, false);
+      assert.equal(early.get("rule-m4-old")?.conflict, false);
+      const late = await at(T0 + 20 * DAY);
+      assert.equal(late.get("rule-m4-old")?.superseded, true);
+      assert.equal(late.get("rule-m4-old")?.conflict, false);
+      assert.equal(late.get("rule-m4-new")?.conflict, false);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("facade unpriced population: latest-per-message, fork guard, truncation, device", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");
@@ -731,4 +909,3 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     }
   });
 });
-

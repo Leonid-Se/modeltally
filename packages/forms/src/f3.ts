@@ -75,12 +75,35 @@ function parseScopeView(rule: RuleAssertionInput): RuleScopeView | undefined {
   return out;
 }
 
+/**
+ * Predicate display allowlist: only the fields the core actually
+ * supplies (canonical identity + contextTokens from pricing) may
+ * be shown, with values validated per field. Anything else makes
+ * the whole value view invalid (safe unknown), never echoed —
+ * the core predicate accepts arbitrary field names and strings.
+ */
+const PREDICATE_FIELDS = new Set(["providerId", "modelId", "sourceKind", "contextTokens"]);
+const SECRET_SHAPED_RE = /secret|password|passwd|api[_-]?key|cookie|bearer/i;
+
+function predicateStringValue(field: string, value: string): string | undefined {
+  if (!PREDICATE_FIELDS.has(field)) return undefined;
+  if (field === "contextTokens") return undefined;
+  if (SECRET_SHAPED_RE.test(value)) return undefined;
+  return safeToken(value);
+}
+
 function predicateView(p: TariffPredicate): RulePredicateView | undefined {
   if (p.op === "eq") {
     // eq values may be null in the core predicate; the DTO admits
     // only string | number | boolean, so a null invalidates the view.
-    if (p.value === null) return undefined;
-    return { op: "eq", field: p.field, value: p.value };
+    if (p.value === null || !PREDICATE_FIELDS.has(p.field)) return undefined;
+    if (p.field === "contextTokens") {
+      return typeof p.value === "number" && Number.isSafeInteger(p.value) && p.value >= 0
+        ? { op: "eq", field: p.field, value: p.value } : undefined;
+    }
+    if (typeof p.value !== "string") return undefined;
+    const shown = predicateStringValue(p.field, p.value);
+    return shown === undefined ? undefined : { op: "eq", field: p.field, value: shown };
   }
   if (p.op === "all" || p.op === "any") {
     const args = p.args.flatMap((a) => {
@@ -199,12 +222,6 @@ function canonicalScopeKey(rule: RuleAssertionInput): string {
   }
   return `raw:${rule.scopeJson ?? ""}`;
 }
-function canonicalValueKey(rule: RuleAssertionInput): string {
-  const parsed = parseValueView(rule);
-  if (parsed !== undefined) return `value:${JSON.stringify(parsed.view)}`;
-  return `raw:${rule.valueJson ?? ""}`;
-}
-
 function inEffectAt(rule: RuleAssertionInput, asOfMs: number): boolean | null {
   const from = rule.effectiveFromMs;
   const to = rule.effectiveToMs;
@@ -213,6 +230,31 @@ function inEffectAt(rule: RuleAssertionInput, asOfMs: number): boolean | null {
   if (from !== undefined && asOfMs < from) return false;
   if (to !== undefined && asOfMs >= to) return false;
   return true;
+}
+
+/** Semantic conflict between two valid supported values (core rules):
+ * explicit multipliers disagree, or the same rate-override dimension
+ * (kind/unit/tier) carries different prices. Rate-only rules never
+ * conflict with multiplier rules, disjoint override keys never
+ * conflict, and equal values agree. */
+function valuesConflict(
+  a: RuleValueView,
+  b: RuleValueView,
+): boolean {
+  if (a.factorScaled !== undefined && b.factorScaled !== undefined &&
+      a.factorScaled !== b.factorScaled) {
+    return true;
+  }
+  const bByKey = new Map(
+    (b.rateOverrides ?? []).map((o) => [`${o.kind}\u0000${o.unit}\u0000${o.tierMinContextTokens}`, o]),
+  );
+  for (const o of a.rateOverrides ?? []) {
+    const other = bByKey.get(`${o.kind}\u0000${o.unit}\u0000${o.tierMinContextTokens}`);
+    if (other !== undefined && other.usdMicrosPerMillionTokens !== o.usdMicrosPerMillionTokens) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function derivedStatesOf(
@@ -224,30 +266,51 @@ export function derivedStatesOf(
     return { asOfMs, superseded: null, inEffect: null, conflict: null };
   }
   const inEffect = inEffectAt(rule, asOfMs);
-  let superseded: boolean | null = false;
+  const supersededByAsOf = (id: string): boolean =>
+    all.some((o) => o.supersedes === id && safeMs(o.acceptedAtMs) && o.acceptedAtMs <= asOfMs);
+  const superseded = supersededByAsOf(rule.id);
   let conflict: boolean | null = false;
-  const myScope = canonicalScopeKey(rule);
-  const myValue = canonicalValueKey(rule);
-  const myStored = storedStatusOf(rule);
-  for (const other of all) {
-    if (other.id === rule.id) continue;
-    if (other.supersedes === rule.id && safeMs(other.acceptedAtMs) && other.acceptedAtMs <= asOfMs) {
-      superseded = true;
-    }
-    if (conflict === true) continue;
-    if (other.category !== rule.category) continue;
-    if (inEffect !== true) continue;
-    if (inEffectAt(other, asOfMs) !== true) continue;
-    if (canonicalScopeKey(other) !== myScope) continue;
-    if (canonicalValueKey(other) === myValue) continue;
-    // A conflicting value at equal authority makes the resolution
-    // unknown; a differently-authoritative assertion does not.
-    if (storedStatusOf(other) !== myStored) continue;
-    const otherValid = ruleFormatOf(other) === "modeltally.tariff-rule.v1";
+  if (inEffect !== true) {
+    conflict = inEffect === false ? false : null;
+  } else if (!superseded) {
+    const myScope = canonicalScopeKey(rule);
+    const myStored = storedStatusOf(rule);
     const mineValid = ruleFormatOf(rule) === "modeltally.tariff-rule.v1";
-    conflict = otherValid && mineValid ? true : null;
+    const myParsed = mineValid ? parseValueView(rule) : undefined;
+    for (const other of all) {
+      if (other.id === rule.id) continue;
+      if (other.category !== rule.category) continue;
+      // Assertions accepted after asOf are not in the graph yet,
+      // and already-superseded assertions no longer compete.
+      if (!safeMs(other.acceptedAtMs) || other.acceptedAtMs > asOfMs) continue;
+      if (supersededByAsOf(other.id)) continue;
+      if (inEffectAt(other, asOfMs) !== true) continue;
+      if (canonicalScopeKey(other) !== myScope) continue;
+      // A conflicting value at equal authority makes the resolution
+      // unknown; a differently-authoritative assertion does not.
+      if (storedStatusOf(other) !== myStored) continue;
+      const otherValid = ruleFormatOf(other) === "modeltally.tariff-rule.v1";
+      if (!mineValid || !otherValid) {
+        conflict = null;
+        continue;
+      }
+      const otherParsed = parseValueView(other);
+      if (myParsed === undefined || otherParsed === undefined) {
+        conflict = null;
+        continue;
+      }
+      // Predicates cannot be evaluated without pricing inputs in
+      // this projection: applicability (hence conflict) is unknown.
+      if (myParsed.view.when !== undefined || otherParsed.view.when !== undefined) {
+        conflict = null;
+        continue;
+      }
+      if (valuesConflict(myParsed.view, otherParsed.view)) {
+        conflict = true;
+        break;
+      }
+    }
   }
-  if (inEffect !== true) conflict = inEffect === false ? false : null;
   return { asOfMs, superseded, inEffect, conflict };
 }
 

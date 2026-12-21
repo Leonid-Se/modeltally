@@ -20,7 +20,7 @@ import {
   unknownSection, type EnvelopeOptions,
 } from "./envelope.js";
 import {
-  computedModelShares, flooredPercentOf, totalComputedShare,
+  computedModelShares, factQuotaShareScaled, flooredPercentOf, totalComputedShare,
   windowPercentFromMonthlyShare, FULL_PERCENT_SCALED_VALUE,
 } from "../../../src/core/reconcile.js";
 import {
@@ -254,25 +254,38 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       hasProviderSnapshot: inputs.residuals.length > 0,
       nowMs,
     });
-    const computedByKey = new Map<string, { percentScaled: bigint; contributors: number }>();
-    for (const spec of specs) {
-      const interval = basis === "all_history_no_plan"
-        ? { startMs: 0, endMs: Number.MAX_SAFE_INTEGER }
-        : windowInterval(spec, nowMs);
+    const computedByKey = new Map<string, { percentScaled: bigint; contributors: number; missing: number }>();
+    const computeWindow = (
+      spec: (typeof specs)[number],
+      interval: { startMs: number; endMs: number },
+      cutoffMs: number,
+    ): { percentScaled: bigint; contributors: number; missing: number } => {
       const windowFacts = inputs.facts.filter(
-        (f) => f.timestampMs >= interval.startMs && f.timestampMs < interval.endMs);
+        (f) => f.timestampMs >= interval.startMs && f.timestampMs < interval.endMs &&
+          f.timestampMs <= cutoffMs);
       const shares = computedModelShares({
         facts: windowFacts, snapshots: inputs.snapshots,
         tierKey: tierInfo.tier, plans: inputs.plans,
       });
-      computedByKey.set(spec.key, {
+      const missing = windowFacts.filter((f) =>
+        f.providerId === "opencode-go" &&
+        factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans) === undefined).length;
+      return {
         percentScaled: windowPercentFromMonthlyShare(totalComputedShare(shares), spec.capPercent),
         contributors: shares.length,
-      });
+        missing,
+      };
+    };
+    for (const spec of specs) {
+      const interval = basis === "all_history_no_plan"
+        ? { startMs: 0, endMs: Number.MAX_SAFE_INTEGER }
+        : windowInterval(spec, nowMs);
+      computedByKey.set(spec.key, computeWindow(spec, interval, nowMs));
     }
-    const specKeys = new Set(specs.map((s) => s.key));
+    const specByKey = new Map(specs.map((s) => [s.key, s]));
     const rows: ReconciliationRowView[] = [];
     let incomparable = false;
+    let anyMissing = false;
     const residualKeys = new Set<string>();
     for (const row of inputs.residuals) {
       const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
@@ -281,9 +294,25 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       residualKeys.add(key);
       const reported = row.percentScaled !== undefined && row.percentScaled >= 0n && row.percentScaled <= FULL_SCALED
         ? row.percentScaled : undefined;
-      const computedInfo = computedByKey.get(key);
-      const hasComputed = computedInfo !== undefined && computedInfo.contributors > 0;
-      const comparable = scope === "opencode-go" && specKeys.has(key);
+      const spec = specByKey.get(key);
+      // Comparable only when the same account scope, the same
+      // window grid, and a matching reset all line up; the computed
+      // side then uses the window containing the OBSERVATION time
+      // and only facts recorded by then (never spend after it).
+      const intervalAtObserved = spec !== undefined && isSafeMs(row.observedAtMs)
+        ? windowInterval(spec, row.observedAtMs) : undefined;
+      const resetMatches = intervalAtObserved === undefined ||
+        row.resetsAtMs === undefined || row.resetsAtMs === intervalAtObserved.endMs;
+      const comparable = scope === "opencode-go" && spec !== undefined &&
+        basis !== "all_history_no_plan" && intervalAtObserved !== undefined && resetMatches;
+      let computedInfo: { percentScaled: bigint; contributors: number; missing: number } | undefined;
+      if (comparable && spec !== undefined && intervalAtObserved !== undefined) {
+        computedInfo = computeWindow(spec, intervalAtObserved, row.observedAtMs);
+        if (computedInfo.missing > 0) anyMissing = true;
+      }
+      const hasComputed = comparable && computedInfo !== undefined && computedInfo.contributors > 0;
+      const deltaReady = hasComputed && computedInfo !== undefined &&
+        computedInfo.missing === 0 && reported !== undefined;
       const interval = floorIntervalOf(row);
       rows.push({
         accountScope: scope,
@@ -295,7 +324,7 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
         ...(interval !== undefined && comparable
           ? { reportedInterval: { lower: percent(interval.lower), upperExclusive: percent(interval.upperExclusive) } }
           : {}),
-        ...(comparable && hasComputed && computedInfo !== undefined && reported !== undefined
+        ...(deltaReady && computedInfo !== undefined && reported !== undefined
           ? { delta: percentDelta(computedInfo.percentScaled - reported) } : {}),
       });
       if (!comparable) incomparable = true;
@@ -304,6 +333,7 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       if (residualKeys.has(spec.key)) continue;
       const info = computedByKey.get(spec.key);
       if (info === undefined || info.contributors === 0) continue;
+      if (info.missing > 0) anyMissing = true;
       rows.push({
         accountScope: "opencode-go",
         windowKey: spec.key,
@@ -324,8 +354,12 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
         freshness: "unknown",
       }),
     };
-    reconciliationSection = incomparable
-      ? partialSection(rows, [makeUnknown("reconciliation", "incomparable_scope")], reconOpts)
+    const reconUnknowns = [
+      ...(incomparable ? [makeUnknown("reconciliation", "incomparable_scope")] : []),
+      ...(anyMissing ? [makeUnknown("share", "insufficient_evidence")] : []),
+    ];
+    reconciliationSection = reconUnknowns.length > 0
+      ? partialSection(rows, reconUnknowns, reconOpts)
       : knownSection(rows, reconOpts);
   } catch {
     reconciliationSection = unknownSection(
@@ -477,7 +511,32 @@ export function buildSpendList(
   const unresolvedSnapshots = filtered.some(
     (f) => f.snapshotId !== undefined && f.snapshotId !== "" && !snapshotIds.has(f.snapshotId));
 
-  const devices = devicesInfo(filtered.map((f) => f.deviceId), inputs.deviceId);
+  // Unpriced revisions in the selected period are missing
+  // contributors, never an apparently empty known period.
+  // A basis filter selects priced facts by pricing basis; unpriced
+  // revisions have no basis and are outside that selection.
+  const filteredUnpriced = sel.basis !== undefined
+    ? []
+    : (inputs.unpricedFacts ?? []).filter((u) =>
+        (sel.fromMs === undefined || u.timestampMs >= sel.fromMs) &&
+        u.timestampMs < sel.toMs &&
+        (sel.provider === undefined || u.providerId === sel.provider) &&
+        (sel.model === undefined || u.modelId === sel.model) &&
+        (sel.device === undefined || u.deviceId === sel.device));
+  // Full facts whose quota share could not be computed (missing
+  // denominator/snapshot) are disclosed, not silently share-less.
+  const shareMissing = filtered.some((f) => {
+    if (f.completeness !== "full") return false;
+    const provider = safeProviderToken(f.providerId);
+    const model = safeDisplayToken(f.modelId);
+    if (provider === undefined || model === undefined) return false;
+    return !shareByModel.has(`${provider}\u0000${model}`);
+  });
+
+  const devices = devicesInfo(
+    [...filtered.map((f) => f.deviceId), ...filteredUnpriced.map((u) => u.deviceId)],
+    inputs.deviceId,
+  );
   const provenance = provenanceForFacts(filtered, inputs.snapshots, inputs.deviceId);
   const data: SpendListData = {
     period: {
@@ -492,9 +551,12 @@ export function buildSpendList(
     models,
   };
   const unknowns = [];
-  if (partialFacts > 0) unknowns.push(makeUnknown("facts", "insufficient_evidence"));
+  if (partialFacts > 0 || filteredUnpriced.length > 0 || inputs.unpricedTruncated) {
+    unknowns.push(makeUnknown("facts", "insufficient_evidence"));
+  }
   if (invalidFacts) unknowns.push(makeUnknown("facts", "invalid_data"));
   if (unresolvedSnapshots) unknowns.push(makeUnknown("rate", "insufficient_evidence"));
+  if (shareMissing) unknowns.push(makeUnknown("share", "insufficient_evidence"));
   const listOpts: EnvelopeOptions = {
     ...sectionOpts(nowMs, {
       provenance,
@@ -502,7 +564,8 @@ export function buildSpendList(
         scope: "selection",
         devicesIncluded: devices.devicesIncluded,
         unattributed: devices.unattributed,
-        complete: !devices.unattributed,
+        complete: !devices.unattributed && filteredUnpriced.length === 0 &&
+          !inputs.unpricedTruncated,
       },
       freshness: "not_applicable",
       notices: partialFacts > 0
@@ -669,11 +732,16 @@ export function buildFactDetail(
     ...(isSafeMs(row.recordedAtMs) ? { recordedAtMs: row.recordedAtMs } : {}),
     ...(isSafeMs(row.acceptedAtMs) ? { acceptedAtMs: row.acceptedAtMs } : {}),
   };
+  // Rates are shown only when the pricing snapshot itself is
+  // available; the recorded exact amount stays known either way
+  // (G3), with the missing snapshot disclosed as a rate unknown.
+  const snapshotResolved = snap.length > 0;
   const lines: FactLineView[] = row.lines.map((l) => ({
     kind: l.kind,
     quantityUnit: l.unit,
     count: countOf(l.count),
-    rate: listRate(l.rateUsdMicrosPerMillionTokens, l.unit),
+    ...(snapshotResolved
+      ? { rate: listRate(l.rateUsdMicrosPerMillionTokens, l.unit) } : {}),
     amount: exactCost(l.exactScaledUsd),
   }));
   const data: SpendFactDetailData = {
@@ -686,9 +754,12 @@ export function buildFactDetail(
     pricingBasis: row.pricingBasis as PricingBasis,
     completeness: row.completeness,
     ...(row.completeness === "partial" ? { knownSubtotal: exactCost(row.exactScaledUsd) } : {}),
-    unknownDimensions: row.completeness === "partial"
-      ? [...new Set(row.unknownLines.map((u) => unknownLineDimension(u.reason)))]
-      : [],
+    unknownDimensions: [...new Set<DimensionCode>([
+      ...(row.completeness === "partial"
+        ? row.unknownLines.map((u) => unknownLineDimension(u.reason))
+        : []),
+      ...(!snapshotResolved && row.lines.length > 0 ? ["rate" as DimensionCode] : []),
+    ])],
     lines,
     tariffReport: tariff,
     auditCommand: `modeltally tariff report --revision ${row.revisionId} --sidecar <sidecar> --db <db>`,
@@ -698,6 +769,8 @@ export function buildFactDetail(
       ? [...new Set(row.unknownLines.map((u) => unknownLineDimension(u.reason)))]
           .map((code) => makeUnknown(code, "insufficient_evidence"))
       : []),
+    ...(!snapshotResolved && row.lines.length > 0
+      ? [makeUnknown("rate", "insufficient_evidence")] : []),
     ...mergeTariffUnknown(tariff).newcomers,
   ];
   const detailOpts: EnvelopeOptions = {

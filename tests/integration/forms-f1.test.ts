@@ -209,8 +209,10 @@ describe("forms F1 quota", () => {
       assert.equal(monthlyRow.status, "provisional");
       assert.equal(monthlyRow.computed.value, "10000000");
       assert.equal(monthlyRow.reported.value, "42000000");
-      assert.equal(monthlyRow.delta.value, "-32000000");
-      assert.equal(monthlyRow.delta.unit, "percentage_points_scaled");
+      // A partial fact in the window is a missing contributor: the
+      // computed side is a subtotal, so no delta is claimed.
+      assert.equal("delta" in monthlyRow, false);
+      assert.ok(recon.unknown.some((u: any) => u.code === "share"));
       assert.deepEqual(monthlyRow.reportedInterval, {
         lower: { unit: "percent_scaled", value: "42000000" },
         upperExclusive: { unit: "percent_scaled", value: "43000000" },

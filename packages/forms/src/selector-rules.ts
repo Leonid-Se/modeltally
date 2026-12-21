@@ -99,3 +99,18 @@ export function decodePageCursorValue(value: string): number | undefined {
 export function isValidPageCursor(value: string): boolean {
   return decodePageCursorValue(value) !== undefined;
 }
+
+/**
+ * Strict form-query component decoding: `+` becomes space, then
+ * percent-decoding must be well-formed UTF-8. URLSearchParams and
+ * decodeURI silently replace invalid sequences with U+FFFD, which
+ * would let client and server disagree on the value; both parsers
+ * use this instead and reject the whole component on failure.
+ */
+export function decodeFormComponent(value: string): string | undefined {
+  try {
+    return decodeURIComponent(value.replaceAll("+", " "));
+  } catch {
+    return undefined;
+  }
+}

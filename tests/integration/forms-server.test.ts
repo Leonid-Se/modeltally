@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { request } from "node:http";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -539,5 +540,38 @@ describe("forms transport details", () => {
         Symbol.for("undici.globalDispatcher.1")] as { close(): Promise<void> } | undefined;
       if (dispatcher !== undefined) await dispatcher.close().catch(() => undefined);
     }
+  });
+});
+
+describe("forms CLI group rejects before opening any database (blocker)", () => {
+  const cliPath = join(process.cwd(), "dist", "src", "cli", "main.js");
+  const runCli = (args: string[]) => spawnSync(process.execPath, [cliPath, ...args], {
+    encoding: "utf8", timeout: 30_000,
+  });
+
+  test("missing subcommand creates nothing", () => {
+    const root = tmpRoot();
+    const missingDir = join(root, "nope", "deeper");
+    const r = runCli([
+      "forms", "--sidecar", join(missingDir, "sidecar.db"), "--db", join(missingDir, "opencode.db"),
+    ]);
+    assert.equal(r.status, 1);
+    assert.equal(existsSync(missingDir), false);
+  });
+
+  test("typo subcommand creates nothing and leaves an existing WAL sidecar untouched", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const sourcePath = join(root, "opencode.db");
+    makeSidecar(sidecarPath);
+    makeSource(sourcePath);
+    const before = fileDigest(sidecarPath);
+    const beforeSource = fileDigest(sourcePath);
+    const r = runCli([
+      "forms", "serbe", "--sidecar", sidecarPath, "--db", sourcePath,
+    ]);
+    assert.equal(r.status, 1);
+    assert.deepEqual(fileDigest(sidecarPath), before);
+    assert.deepEqual(fileDigest(sourcePath), beforeSource);
   });
 });

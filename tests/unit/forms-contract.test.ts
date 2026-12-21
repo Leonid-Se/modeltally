@@ -154,6 +154,45 @@ describe("forms message table", () => {
     ]);
   });
 
+  test("negative DTO shapes: known+unknown[], negative counts, rate/unit mismatch, error without request_failed, nested invalid", () => {
+    const known = knownSection({ a: 1 }, OPTS);
+    // known must omit unknown entirely, even as an empty array.
+    assert.equal(validateViewEnvelope({ ...known, unknown: [] }), false);
+    // Negative or non-string counts anywhere in data.
+    assert.equal(validateViewEnvelope(knownSection({ revisions: "-1" }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ total: -3 }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ revisions: "3" }, OPTS)), true);
+    // Fact-line rate denominated in a different unit than the line.
+    assert.equal(validateViewEnvelope(knownSection({
+      lines: [{
+        kind: "input", quantityUnit: "tokens", count: "1",
+        rate: { unit: "list_USD_micros_per_million", perUnit: "seconds", value: "1" },
+      }],
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      lines: [{
+        kind: "input", quantityUnit: "tokens", count: "1",
+        rate: { unit: "list_USD_micros_per_million", perUnit: "tokens", value: "1" },
+      }],
+    }, OPTS)), true);
+    // An error must be paired with a request_failed unknown reason.
+    const wrongReason = {
+      ...unknownSection([makeUnknown("view", "no_source")], OPTS),
+      error: makeError("io_failed"),
+    };
+    assert.equal(validateViewEnvelope(wrongReason), false);
+    const rightReason = unknownSection(
+      [makeUnknown("view", "request_failed")],
+      { ...OPTS, error: makeError("io_failed") },
+    );
+    assert.equal(validateViewEnvelope(rightReason), true);
+    // Nested section envelopes are validated recursively.
+    const innerBad = { ...knownSection({ a: 1 }, OPTS), unknown: [] };
+    assert.equal(validateViewEnvelope(knownSection({ inner: innerBad }, OPTS)), false);
+    const innerGood = knownSection({ a: 1 }, OPTS);
+    assert.equal(validateViewEnvelope(knownSection({ inner: innerGood }, OPTS)), true);
+  });
+
   test("builders refuse unregistered code/param combinations", () => {
     assert.throws(() => makeError("sidecar_missing", { field: "section" }));
     assert.throws(() => makeNotice("coverage_provisional", "warning", { count: "1" }));

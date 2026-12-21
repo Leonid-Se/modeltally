@@ -220,6 +220,7 @@ modeltally forms serve --sidecar <sidecar-db> --db <opencode-db> [--port N]
   `--transfer <id>=<path>` (a v2/v3 export envelope `.json`) and
   `--report <id>=<path>` (a CLI import success report `.json`). Ids are
   unique across both flags and match `^[a-z][a-z0-9_-]{0,31}$`. Files
+  must be existing regular readable `.json` files up to 64 MiB and
   are read once at startup (restart the server to pick up changed
   files); the UI never uploads, downloads or writes files.
 
