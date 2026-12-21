@@ -758,16 +758,25 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         // its limit while invalid rows keep the kept list shorter.
         const tableCount = (table: string): number =>
           safeCount(queryAll(tx, `SELECT COUNT(*) AS c FROM ${table}`)[0]?.["c"]);
-        const truncated = guarded(["observations", "retention", "launches"], () => ({
-          catalogObservations: tableCount("observation") > 200,
-          interpretations: tableCount("interpretation") > 200,
-          residualObservations: tableCount("residual_observation") > 50,
-          payloadBlobs: tableCount("payload_blob") > 200,
-          launches: tableCount("launch") > 200,
-        }), {
-          catalogObservations: false, interpretations: false,
-          residualObservations: false, payloadBlobs: false, launches: false,
-        });
+        // Each truncation count is guarded by the section(s) that
+        // depend on it only: a broken interpretation table must not
+        // fail retention/launches.
+        const truncated = {
+          ...guarded("observations", () => ({
+            catalogObservations: tableCount("observation") > 200,
+            interpretations: tableCount("interpretation") > 200,
+            residualObservations: tableCount("residual_observation") > 50,
+          }), {
+            catalogObservations: false, interpretations: false,
+            residualObservations: false,
+          }),
+          payloadBlobs: guarded(
+            "retention", () => tableCount("payload_blob") > 200, false,
+          ),
+          launches: guarded(
+            "launches", () => tableCount("launch") > 200, false,
+          ),
+        };
         return {
           deviceId: deviceId ?? undefined,
           plans,

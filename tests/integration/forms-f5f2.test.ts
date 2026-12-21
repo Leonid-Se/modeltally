@@ -698,6 +698,69 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
     }
   });
 
+  test("interpretation truncation failure does not fail retention/launches (Terra minor)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath, {
+      retention: { payloadMaxBytes: 4096, payloadTtlDays: 7 },
+    });
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute("DROP TABLE interpretation", []);
+      });
+    } finally {
+      opened.database.close();
+    }
+    try {
+      const observations = await getJson(started.origin, "/api/v1/status?section=observations");
+      assert.equal(observations.status, 200);
+      assert.equal(observations.env.completeness, "unknown");
+      const retention = await getJson(started.origin, "/api/v1/status?section=retention");
+      assert.equal(retention.status, 200);
+      assert.equal(retention.env.data.result.completeness, "known");
+      const launches = await getJson(started.origin, "/api/v1/status?section=launches");
+      assert.equal(launches.status, 200);
+      assert.equal(launches.env.data.result.completeness, "known");
+      const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
+      assert.equal(catalog.env.data.result.completeness, "known");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("launch table failure does not fail observations/retention (Sol major 7)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath, {
+      retention: { payloadMaxBytes: 4096, payloadTtlDays: 7 },
+    });
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute("DROP TABLE launch", []);
+      });
+    } finally {
+      opened.database.close();
+    }
+    try {
+      const observations = await getJson(started.origin, "/api/v1/status?section=observations");
+      assert.equal(observations.status, 200);
+      assert.ok(observations.env.data.result.data !== undefined);
+      const retention = await getJson(started.origin, "/api/v1/status?section=retention");
+      assert.equal(retention.status, 200);
+      assert.equal(retention.env.data.result.completeness, "known");
+      const launches = await getJson(started.origin, "/api/v1/status?section=launches");
+      assert.equal(launches.env.completeness, "unknown");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("blob availability comes from the join, not the bounded recent list", async () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

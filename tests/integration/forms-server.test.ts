@@ -609,6 +609,33 @@ describe("forms CLI group rejects before opening any database (blocker)", () => 
     assert.deepEqual(fileDigest(sidecarPath), before);
   });
 
+  test("empty separate values rejected; artifact selections parsed before config (Sol major 1)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const sourcePath = join(root, "opencode.db");
+    makeSidecar(sidecarPath);
+    makeSource(sourcePath);
+    const before = fileDigest(sidecarPath);
+    // --db "" (separate empty) is rejected just like --db=.
+    let r = runCli([
+      "forms", "serve", "--sidecar", sidecarPath, "--db", "", "--port=0",
+    ]);
+    assert.equal(r.status, 1);
+    assert.match(`${r.stdout}${r.stderr}`, /requires a value/);
+    r = runCli([
+      "forms", "serve", "--sidecar", sidecarPath, "--db=", "--port=0",
+    ]);
+    assert.equal(r.status, 1);
+    // Bad --transfer with a missing config: artifact error first.
+    r = runCli([
+      "forms", "serve", "--sidecar", sidecarPath, "--db", sourcePath,
+      "--config", join(root, "missing.jsonc"), "--transfer", "invalid",
+    ]);
+    assert.equal(r.status, 1);
+    assert.match(`${r.stdout}${r.stderr}`, /artifact selection/);
+    assert.deepEqual(fileDigest(sidecarPath), before);
+  });
+
   test("typo subcommand creates nothing and leaves an existing WAL sidecar untouched", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

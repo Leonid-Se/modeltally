@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -607,10 +607,12 @@ describe("F6 transfer preview and report", () => {
     assert.equal(existsSync(path), true);
   });
 
-  // Sol minor 9: a FIFO must not hang startup. POSIX-only (Windows
-  // has no FIFOs; there the non-blocking open is verified statically
-  // and non-regular files classify via fstat as unreadable).
-  test("FIFO artifact does not hang and classifies unreadable (POSIX)", { skip: process.platform === "win32" }, () => {
+  // Sol minor: a FIFO must not hang startup. The load runs in a
+  // CHILD process with a timeout, so a blocking open fails this
+  // test instead of hanging the suite. POSIX-only (Windows has no
+  // FIFOs; there the non-blocking open is verified statically and
+  // non-regular files classify via fstat as unreadable — below).
+  test("FIFO artifact does not hang and classifies unreadable (POSIX, subprocess)", { skip: process.platform === "win32" }, () => {
     const root = tmpRoot();
     const fifoPath = join(root, "pipe.json");
     try {
@@ -618,9 +620,40 @@ describe("F6 transfer preview and report", () => {
     } catch {
       return; // mkfifo unavailable in this environment: covered on POSIX CI.
     }
-    const startedAt = Date.now();
-    const loaded = loadArtifacts([{ id: "fifo1", kind: "envelope", path: fifoPath }]);
-    assert.ok(Date.now() - startedAt < 10_000, "must not block on FIFO open");
-    assert.equal(loaded[0]?.errorCode, "artifact_unreadable");
+    const transferUrl = new URL(
+      "../../packages/forms/src/transfer.js",
+      import.meta.url,
+    ).href;
+    const script = `
+      (async () => {
+        const { loadArtifacts } = await import(process.env["TFR_URL"]);
+        const loaded = loadArtifacts([{ id: "fifo1", kind: "envelope", path: process.env["FIFO_PATH"] }]);
+        console.log(JSON.stringify(loaded[0]?.errorCode ?? null));
+      })();
+    `;
+    const child = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      {
+        encoding: "utf8",
+        timeout: 15_000,
+        env: { ...process.env, TFR_URL: transferUrl, FIFO_PATH: fifoPath },
+      },
+    );
+    assert.equal(child.error, undefined, "child must finish within the timeout (no blocking open)");
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(child.stdout, /artifact_unreadable/);
+  });
+
+  // Open/fstat/read failures on an already-opened descriptor are
+  // I/O errors (unreadable); content failures are invalid. A
+  // directory exercises the fstat branch deterministically.
+  test("directory artifact is unreadable, garbage JSON is invalid", () => {
+    const root = tmpRoot();
+    const dirLoaded = loadArtifacts([{ id: "dir1", kind: "envelope", path: root }]);
+    assert.equal(dirLoaded[0]?.errorCode, "artifact_unreadable");
+    const garbagePath = writeArtifact(root, "garbage.json", "not json at all");
+    const garbageLoaded = loadArtifacts([{ id: "garbage1", kind: "envelope", path: garbagePath }]);
+    assert.equal(garbageLoaded[0]?.errorCode, "artifact_invalid");
   });
 });

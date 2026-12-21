@@ -21,12 +21,10 @@ import type { PlanSelectors } from "./selectors.js";
 import {
   buildReportWindowSpecs, resolveReportTier,
 } from "../../../src/core/report-read.js";
-import { resolveCatalogModel } from "../../../src/core/catalog.js";
-import { catalogProviderIdFor } from "../../../src/core/policy.js";
 import { windowPace, type UsagePoint } from "../../../src/core/plan.js";
 import {
   comparePlanEras, computedModelShares, factQuotaShareScaled,
-  totalComputedShare,
+  resolveFactDenominator, totalComputedShare,
 } from "../../../src/core/reconcile.js";
 import {
   planVersionAt, planVersionKind,
@@ -39,10 +37,17 @@ function safeToken(value: string | undefined): string | undefined {
   return value !== undefined && SAFE_TOKEN_RE.test(value) ? value : undefined;
 }
 /** Display token for provider/model ids: like safeToken but '/'
- * (present in real model ids and aliases) is allowed. */
+ * (present in real model ids and aliases) is allowed. Slash ids
+ * are validated SEGMENT by segment: empty, '.' and '..' segments
+ * are rejected so a path like private/../../fixture.json can never
+ * pose as a model id (the regex already excludes '\' and controls). */
 const SAFE_MODEL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 function safeModelToken(value: string | undefined): string | undefined {
-  return value !== undefined && SAFE_MODEL_TOKEN_RE.test(value) ? value : undefined;
+  if (value === undefined || !SAFE_MODEL_TOKEN_RE.test(value)) return undefined;
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === "." || segment === "..") return undefined;
+  }
+  return value;
 }
 function safeMs(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
@@ -493,9 +498,6 @@ export function buildPlan(
   };
   const denominatorRows: DenominatorRowView[] = [];
   {
-    const snapshotsById = new Map<string, (typeof inputs.snapshots)[number]>(
-      inputs.snapshots.map((s) => [String(s.id), s]),
-    );
     const rowByKey = new Map<string, DenominatorRowView>();
     const addRow = (row: DenominatorRowView) => {
       const key = [
@@ -504,63 +506,53 @@ export function buildPlan(
       ].join("\u0000");
       if (!rowByKey.has(key)) rowByKey.set(key, row);
     };
-    // One resolver, mirrored 1:1 from factQuotaShareScaled so the
-    // displayed denominator is always the one the core share used:
-    // applicability (partial/fallback excluded, own Go snapshot
-    // required for ANY denominator), value (episode override by the
-    // RAW model id, else catalog usage for the episode tier via
-    // alias resolution), provenance (which snapshot/version).
-    const resolveFactDenominator = (
-      f: (typeof inputs.facts)[number],
-    ): DenominatorRowView | undefined => {
-      if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) return undefined;
-      // Fallback estimates and partial facts never enter quota
-      // share (core excludes them before denominator resolution):
-      // no denominator was ever applied for them, so no row claims one.
-      if (f.completeness === "partial" || f.pricingBasis === "fallback_assumption") return undefined;
+    for (const f of inputs.facts) {
+      if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) continue;
       // Display tokens allow '/' (real model ids/aliases contain
-      // it); lookups always use the RAW ids, exactly like the core.
+      // it); resolution itself always uses the RAW ids (core).
       const provider = safeModelToken(f.providerId);
       const model = safeModelToken(f.modelId);
-      if (provider === undefined || model === undefined) return undefined;
-      if (sel.provider !== undefined && f.providerId !== sel.provider) return undefined;
-      const version = planVersionForFactF4(f);
-      const tier = version?.tierKey ?? tierInfo.tier;
-      const assumedTier = version === undefined && tierInfo.tierAssumed;
-      const snap = f.snapshotId !== undefined
-        ? snapshotsById.get(String(f.snapshotId)) : undefined;
-      const snapshotUsable = snap !== undefined && snap.sourceKind === "go";
-      const override = f.modelId !== undefined
-        ? version?.denominatorsByModelUsdMicros?.[f.modelId] : undefined;
-      if (override !== undefined && override > 0n && snapshotUsable) {
-        return {
+      if (provider === undefined || model === undefined) continue;
+      if (sel.provider !== undefined && f.providerId !== sel.provider) continue;
+      // ONE resolver shared with factQuotaShareScaled: a recorded
+      // but unusable (0) override is "missing", never the catalog
+      // denominator the share did not use.
+      const resolution = resolveFactDenominator(
+        f as never, inputs.snapshots, tierInfo.tier, inputs.plans,
+      );
+      if (resolution.kind === "excluded") continue;
+      const tier = resolution.tierKey;
+      const assumedTier = resolution.version === undefined && tierInfo.tierAssumed;
+      if (resolution.kind === "episode_override") {
+        addRow({
           provider, tier, model,
-          denominator: { unit: "go_denominator_USD_micros", value: override.toString() },
+          denominator: {
+            unit: "go_denominator_USD_micros",
+            value: resolution.denominatorUsdMicros.toString(),
+          },
           source: "episode_override",
-          ...(version !== undefined && isOpaqueId(version.id) ? { planVersionId: version.id } : {}),
-        };
-      }
-      const catalogModel = snapshotUsable && f.providerId !== undefined && f.modelId !== undefined
-        ? resolveCatalogModel(snap, catalogProviderIdFor(f.providerId), f.modelId) : undefined;
-      const usage = catalogModel?.goMonthlyUsageUsdMicros?.[tier];
-      if (usage !== undefined && usage > 0n && snap !== undefined) {
-        return {
+          ...(isOpaqueId(resolution.version.id)
+            ? { planVersionId: resolution.version.id } : {}),
+        });
+      } else if (resolution.kind === "catalog_snapshot") {
+        addRow({
           provider, tier, model,
-          denominator: { unit: "go_denominator_USD_micros", value: usage.toString() },
+          denominator: {
+            unit: "go_denominator_USD_micros",
+            value: resolution.denominatorUsdMicros.toString(),
+          },
           source: "catalog_snapshot",
-          ...(isOpaqueId(snap.id) ? { snapshotId: snap.id } : {}),
+          ...(isOpaqueId(resolution.snapshot.id)
+            ? { snapshotId: resolution.snapshot.id } : {}),
           ...(assumedTier ? { assumedTier: true } : {}),
-        };
+        });
+      } else {
+        addRow({
+          provider, tier, model,
+          source: "missing",
+          ...(assumedTier ? { assumedTier: true } : {}),
+        });
       }
-      return {
-        provider, tier, model,
-        source: "missing",
-        ...(assumedTier ? { assumedTier: true } : {}),
-      };
-    };
-    for (const f of inputs.facts) {
-      const row = resolveFactDenominator(f);
-      if (row !== undefined) addRow(row);
     }
     denominatorRows.push(
       ...[...rowByKey.values()].sort((a, b) =>

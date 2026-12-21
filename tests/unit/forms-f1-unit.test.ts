@@ -134,6 +134,10 @@ describe("reconciliation failure shape", () => {
     assert.ok(recon?.coverage?.devicesIncluded.includes("device-unit-2"));
     assert.ok(recon?.provenance.devices?.some(
       (d) => d.deviceId === "device-unit-2" && d.origin === "imported"));
+    // Outer Quota level: same devices set in coverage AND provenance.
+    assert.ok(env.coverage?.devicesIncluded.includes("device-unit-2"));
+    assert.ok(env.provenance.devices?.some(
+      (d) => d.deviceId === "device-unit-2" && d.origin === "imported"));
   });
 });
 

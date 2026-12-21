@@ -5,6 +5,7 @@ import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import { T0, DAY, NOW, DEVICE, DEVICE2, PLAN_ID, PV1, PV2, SNAPSHOT_ID, RULE_IMPORTED, RULE_UNSUPPORTED, RULE_INVALID, RULE_CONFLICT_B, OBS_ID, tmpRoot, seedMain, seedDerived, seedAllHistory, seedInvalidWindows, snapshot as seedSnapshot, pricedLine, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 import { buildPlan } from "../../packages/forms/src/f4.js";
+import { factQuotaShareScaled } from "../../src/core/reconcile.js";
 import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
 import { PRICE_GENERATION, serializeCostLines } from "../../src/core/pricing.js";
 
@@ -798,6 +799,45 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     const rows = env.data?.denominators.data ?? [];
     assert.equal(rows.some((r) => r.source === "episode_override"), false);
     assert.equal(rows.some((r) => r.denominator !== undefined), false);
+  });
+
+  test("path-shaped model ids never reach denominator rows (Sol blocker)", () => {
+    for (const hostile of [
+      "private/../../fixture.json", "../model-a", "a//b", "a/./b", "/abs/model", "trailing/",
+    ]) {
+      const env = buildPlan(NOW, unitInputs({
+        facts: [unitFact({ modelId: hostile })],
+        snapshots: [],
+        plans: [],
+      }), { kind: "ok", asOfMs: NOW });
+      const rows = env.data?.denominators.data ?? [];
+      assert.equal(rows.some((r) => r.model === hostile), false, hostile);
+      assert.equal(JSON.stringify(env).includes("fixture.json"), false, hostile);
+    }
+  });
+
+  test("zero override never falls through to the catalog denominator (Terra major)", () => {
+    const plansZero = [{
+      id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: PV1, version: 1, monthlyPriceUsdMicros: 1_000_000n as never,
+        effectiveFromMs: T0, kind: "subscription", tierKey: "go", windows: [],
+        denominatorsByModelUsdMicros: { "model-a": 0n },
+      }],
+    }] as never;
+    const fact = unitFact({ planVersionId: PV1 });
+    // Core: recorded override 0 wins, share is unknown.
+    assert.equal(factQuotaShareScaled(
+      fact as never, [goSnapshot] as never, "go", plansZero as never,
+    ), undefined);
+    const env = buildPlan(NOW, unitInputs({
+      facts: [fact],
+      plans: plansZero,
+    }), { kind: "ok", asOfMs: NOW });
+    const rows = env.data?.denominators.data ?? [];
+    assert.equal(rows.some((r) => r.source === "catalog_snapshot"), false);
+    assert.equal(rows.some((r) => r.source === "episode_override"), false);
+    assert.ok(rows.some((r) => r.source === "missing" && r.model === "model-a"));
   });
 
   test("slash alias denominator row resolves like the core; unpriced makes eras partial (Sol majors 4-5)", () => {

@@ -284,13 +284,29 @@ function validAmount(v: unknown): boolean {
   return false;
 }
 
-const COUNT_KEYS = new Set([
-  "count", "rows", "models", "rates", "multipliers", "revisions", "facts",
-  "outcomes", "launches", "fullFacts", "partialFacts", "unpricedRevisions",
-  "pricingAttempts", "successes", "failures", "total", "manual", "automatic",
-  "untaggedFailures", "outcomesSeen", "tierMinContextTokens", "sizeBytes",
-  "payloadMaxBytes", "payloadTtlMs", "payloadBudgetBytes", "rawDataDays",
-  "observerCommittedMarkerCap", "cursorRowid",
+/**
+ * Count-typed keys that are ALWAYS scalar Count strings in every DTO
+ * (never collections): any present value — number, boolean, null,
+ * object or array — must be a non-negative integer string.
+ */
+const SCALAR_COUNT_KEYS = new Set([
+  "count", "rows", "revisions", "outcomes", "fullFacts", "partialFacts",
+  "unpricedRevisions", "pricingAttempts", "successes", "failures", "total",
+  "manual", "automatic", "untaggedFailures", "outcomesSeen",
+  "tierMinContextTokens", "sizeBytes", "payloadMaxBytes", "payloadTtlMs",
+  "payloadBudgetBytes", "rawDataDays", "observerCommittedMarkerCap",
+  "cursorRowid",
+]);
+
+/**
+ * Keys that are Count in some DTOs and collections (or a nested
+ * section envelope) in others, by context: an array value is the
+ * collection reading and is left alone; any other present value
+ * must be a scalar Count string (envelope-shaped records are
+ * validated recursively as sections, not as counts).
+ */
+const AMBIGUOUS_COUNT_KEYS = new Set([
+  "models", "rates", "multipliers", "facts", "launches",
 ]);
 
 /** Field name -> the single amount unit that field may carry. */
@@ -309,6 +325,7 @@ const FIELD_UNIT_EXPECTATIONS: Readonly<Record<string, string>> = {
   capUsedPercent: "percent_scaled",
   successRate: "percent_scaled",
   capPercent: "percent_scaled",
+  delta: "percentage_points_scaled",
   rate: "list_USD_micros_per_million",
   denominator: "go_denominator_USD_micros",
   price: "subscription_USD_micros_per_month",
@@ -323,11 +340,16 @@ function scanAmounts(v: unknown, out: boolean[]): void {
   // (any envelope-shaped object, including a wrong major version).
   if ("v" in v && "completeness" in v) out.push(validateViewEnvelope(v));
   // Count-typed fields are non-negative integer strings, never
-  // negative numbers, signed strings, or null.
+  // negative numbers, signed strings, null, objects or arrays.
+  // Scalar-only keys are always checked; ambiguous keys only in
+  // their scalar reading (arrays are collections, envelope-shaped
+  // records are nested sections validated above).
   for (const [key, value] of Object.entries(v)) {
-    if (COUNT_KEYS.has(key) && value !== undefined &&
-        (typeof value === "string" || typeof value === "number" ||
-         typeof value === "boolean" || value === null)) {
+    if (value === undefined) continue;
+    if (SCALAR_COUNT_KEYS.has(key)) {
+      out.push(typeof value === "string" && SCALED_INT_RE.test(value));
+    } else if (AMBIGUOUS_COUNT_KEYS.has(key) && !Array.isArray(value) &&
+        !(isRecord(value) && "completeness" in value)) {
       out.push(typeof value === "string" && SCALED_INT_RE.test(value));
     }
   }

@@ -401,6 +401,9 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       generatedAtMs: nowMs,
       provenance: {
         ...provenanceForFacts(inputs.facts, inputs.snapshots, inputs.deviceId),
+        // Same priced+unpriced devices as the outer coverage below
+        // (and as the reconciliation section): one set, both levels.
+        devices: devices.entries,
         sourceKinds: ["provider_usage", "sidecar", "go"],
       },
       coverage: accountCoverage,

@@ -691,7 +691,7 @@ async function main(): Promise<void> {
       };
       for (const token of process.argv.slice(2)) {
         if (expecting !== undefined) {
-          if (token.startsWith("--")) {
+          if (token === "" || token.startsWith("--")) {
             fail(`forms serve: --${expecting} requires a value`);
           }
           if (expecting === "port") checkPort(token);
@@ -731,6 +731,15 @@ async function main(): Promise<void> {
         fail(`forms serve: --${expecting} requires a value`);
       }
     }
+    // Artifact selections are parsed BEFORE any config I/O, like
+    // every other argv validation above: a bad --transfer value
+    // must not hide behind a config error (or vice versa).
+    let artifactSelections: ReturnType<typeof collectArtifactSelections>;
+    try {
+      artifactSelections = collectArtifactSelections(process.argv.slice(2));
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
+    }
     // Config errors on this launch path stay generic: inner
     // messages can embed config values and must not reach logs.
     let formsConfig: ReturnType<typeof loadConfig>;
@@ -760,15 +769,8 @@ async function main(): Promise<void> {
       fail("forms serve: --port must be an integer in [0, 65535]");
     }
     const sourcePath = explicitDb ?? resolvedForms.sourceDbPath;
-    // Repeatable --transfer/--report flags come from argv only
-    // (parseArgs keeps only the last occurrence); paths stay in
-    // launch configuration only (never in DTOs/logs/commands).
-    let artifactSelections: ReturnType<typeof collectArtifactSelections>;
-    try {
-      artifactSelections = collectArtifactSelections(process.argv.slice(2));
-    } catch (err) {
-      fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
-    }
+    // (artifactSelections parsed above, before config I/O; paths
+    // stay in launch configuration only — never in DTOs/logs.)
     await serveFormsCommand({
       sidecarPath: resolvedForms.sidecarDbPath,
       ...(sourcePath !== undefined ? { sourcePath } : {}),

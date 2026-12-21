@@ -220,6 +220,26 @@ describe("forms message table", () => {
     assert.equal(validateViewEnvelope(knownSection({
       rate: { unit: "list_USD_micros_per_million", perUnit: "tokens", value: "100" },
     }, OPTS)), true);
+    // Misshapen counts: objects/arrays where a scalar Count belongs.
+    assert.equal(validateViewEnvelope(knownSection({ count: {} }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ count: [] }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ total: {} }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ successes: [] }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      successes: "3",
+    }, OPTS)), true);
+    // Ambiguous keys keep their collection reading.
+    assert.equal(validateViewEnvelope(knownSection({
+      models: [{ providerId: "p", modelId: "m" }],
+    }, OPTS)), true);
+    assert.equal(validateViewEnvelope(knownSection({ models: {} }, OPTS)), false);
+    // delta is a PercentDelta, never a plain Percent.
+    assert.equal(validateViewEnvelope(knownSection({
+      delta: { unit: "percent_scaled", value: "100" },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      delta: { unit: "percentage_points_scaled", value: "-100" },
+    }, OPTS)), true);
   });
 
   test("builders refuse unregistered code/param combinations", () => {
