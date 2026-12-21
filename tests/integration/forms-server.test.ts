@@ -94,6 +94,33 @@ async function stop(started: StartedFormsServer, readPort: ReturnType<typeof ope
   readPort.close();
 }
 
+describe("raw path grammar before normalization (Sol minor)", () => {
+  test("empty/dot segments in the raw path are 404, never normalized away", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const sourcePath = join(root, "opencode.db");
+    makeSidecar(sidecarPath);
+    makeSource(sourcePath);
+    const { started, readPort } = await startWith(sidecarPath, sourcePath, true);
+    try {
+      const port = started.port;
+      for (const path of [
+        "/api/v1//spend",
+        "/api/v1/models/../spend",
+        "/api/v1/./spend",
+        "/api/v1/models/%2e%2e/spend",
+      ]) {
+        const res = await rawRequest(port, { path });
+        assert.equal(res.status, 404, path);
+      }
+      const ok = await rawRequest(port, { path: "/api/v1/spend" });
+      assert.equal(ok.status, 200);
+    } finally {
+      await stop(started, readPort);
+    }
+  });
+});
+
 describe("forms server shell and status", () => {
   test("serves shell and status source/sidecar sections; no-store, framing denied, no CORS", async () => {
     const root = tmpRoot();
@@ -634,6 +661,23 @@ describe("forms CLI group rejects before opening any database (blocker)", () => 
     assert.equal(r.status, 1);
     assert.match(`${r.stdout}${r.stderr}`, /artifact selection/);
     assert.deepEqual(fileDigest(sidecarPath), before);
+  });
+
+  test("typo'd and unknown commands create nothing (Sol major 9)", () => {
+    const root = tmpRoot();
+    const missingDir = join(root, "nope", "deeper");
+    const sidecarPath = join(missingDir, "sidecar.db");
+    const sourcePath = join(missingDir, "opencode.db");
+    let r = runCli([
+      "form", "serve", "--sidecar", sidecarPath, "--db", sourcePath,
+    ]);
+    assert.equal(r.status, 1);
+    assert.equal(existsSync(missingDir), false);
+    r = runCli([
+      "boguscmd", "--sidecar", sidecarPath, "--db", sourcePath,
+    ]);
+    assert.equal(r.status, 1);
+    assert.equal(existsSync(missingDir), false);
   });
 
   test("typo subcommand creates nothing and leaves an existing WAL sidecar untouched", () => {

@@ -29,6 +29,18 @@ const MAX_RULE_JSON = 64 * 1024;
 function safeToken(value: string | undefined): string | undefined {
   return value !== undefined && SAFE_TOKEN_RE.test(value) ? value : undefined;
 }
+/** Slash-safe identifier for scope/predicate model+provider ids:
+ * '/' is allowed (vendor/model-a is a legitimate model id the
+ * core applies), but empty, '.' and '..' segments are rejected
+ * so path-shaped values can never pose as ids. */
+const SAFE_SLASH_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+function safeSlashToken(value: string | undefined): string | undefined {
+  if (value === undefined || !SAFE_SLASH_TOKEN_RE.test(value)) return undefined;
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === "." || segment === "..") return undefined;
+  }
+  return value;
+}
 function safeMs(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
@@ -72,7 +84,9 @@ function parseScopeView(rule: RuleAssertionInput): RuleScopeView | undefined {
     // appears (scope as well as predicates): token-shaped unknowns
     // like secret_password_abc are rejected, never echoed.
     if (field === "sourceKind" && !SOURCE_KINDS.has(value)) return undefined;
-    const tok = safeToken(value);
+    // provider/model ids may contain '/' segments (vendor/model-a
+    // is applied by the core); validate segment-wise like F4.
+    const tok = field === "sourceKind" ? safeToken(value) : safeSlashToken(value);
     if (tok === undefined) return undefined;
     out[field] = tok;
   }
@@ -98,7 +112,7 @@ function predicateStringValue(field: string, value: string): string | undefined 
   // token-shaped unknowns (secret_password_abc) must not pass.
   if (field === "sourceKind") return SOURCE_KINDS.has(value) ? value : undefined;
   if (SECRET_SHAPED_RE.test(value)) return undefined;
-  return safeToken(value);
+  return safeSlashToken(value);
 }
 
 function predicateView(p: TariffPredicate): RulePredicateView | undefined {
@@ -288,8 +302,14 @@ export function derivedStatesOf(
     return { asOfMs, superseded: null, inEffect: null, conflict: null };
   }
   const inEffect = inEffectAt(rule, asOfMs);
+  // Mirror the core applicability graph: a replacement supersedes
+  // the old rule only once the replacement itself is applicable at
+  // asOf (accepted AND effective). A future-effective replacement
+  // leaves the old rule in effect until its effectiveFrom.
   const supersededByAsOf = (id: string): boolean =>
-    all.some((o) => o.supersedes === id && safeMs(o.acceptedAtMs) && o.acceptedAtMs <= asOfMs);
+    all.some((o) => o.supersedes === id && safeMs(o.acceptedAtMs) &&
+      o.acceptedAtMs <= asOfMs && safeMs(o.effectiveFromMs) &&
+      o.effectiveFromMs <= asOfMs);
   const superseded = supersededByAsOf(rule.id);
   let conflict: boolean | null = false;
   if (inEffect !== true) {
@@ -402,8 +422,8 @@ function scopeMatches(
     if (!isRecord(raw)) return false;
     const p = raw["providerId"] ?? raw["provider_id"] ?? raw["provider"];
     const m = raw["modelId"] ?? raw["model_id"] ?? raw["model"];
-    if (provider !== undefined && (typeof p !== "string" || safeToken(p) !== provider)) return false;
-    if (model !== undefined && (typeof m !== "string" || safeToken(m) !== model)) return false;
+    if (provider !== undefined && (typeof p !== "string" || safeSlashToken(p) !== provider)) return false;
+    if (model !== undefined && (typeof m !== "string" || safeSlashToken(m) !== model)) return false;
     return true;
   } catch {
     return false;

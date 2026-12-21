@@ -125,6 +125,11 @@ export function modelCardExists(
     outcomeMatches(o, provider, model, catalogProviderId, inputs.latestSnapshots))) {
     return true;
   }
+  // Existence must not depend on the bounded ranking sample: the
+  // facade supplies distinct outcome (provider, model) pairs from
+  // the whole table, so a model whose outcomes fell beyond the
+  // ranking limit still exists (never a false 404).
+  if ((inputs.outcomeModelKeys ?? []).includes(`${provider}\u0000${model}`)) return true;
   return inputs.facts.some((f) => f.providerId === provider && f.modelId === model);
 }
 
@@ -309,8 +314,11 @@ function buildTerms(
     if (!Number.isSafeInteger(t.factorScaled) || t.factorScaled < 0) { invalid = true; continue; }
     const days = t.utcDays.filter((d) => Number.isSafeInteger(d) && d >= 0 && d <= 6);
     if (days.length !== t.utcDays.length) invalid = true;
-    const windows = t.utcWindows.filter((w) =>
-      MULTIPLIER_WINDOW_RE.test(w.start) && MULTIPLIER_WINDOW_RE.test(w.end));
+    // Project ONLY the validated fields: raw stored window objects
+    // may carry arbitrary extra members that must never reach a DTO.
+    const windows = t.utcWindows.flatMap((w) =>
+      MULTIPLIER_WINDOW_RE.test(w.start) && MULTIPLIER_WINDOW_RE.test(w.end)
+        ? [{ start: w.start, end: w.end }] : []);
     if (windows.length !== t.utcWindows.length) invalid = true;
     multipliers.push({
       ruleKind: "time",
@@ -364,15 +372,20 @@ function buildPrivacy(
     privacyAttributesConsensus(selected, provider, model);
   let population: PrivacyClassification[] = [classification];
   if (inputs.privacyLayers.length > 0) {
+    // ONE population for today's policy: the outcomes the
+    // recommendation ranks over (same population the core host
+    // evaluator uses). The catalog-wide population made privacy
+    // and recommendation disagree on one card (deny vs shadow).
+    // Historical cards classify the same outcome population over
+    // the snapshots in effect at asOf (`selected`).
     const seen = new Set<string>();
     population = [];
-    for (const snap of inputs.latestSnapshots) {
-      for (const m of snap.models) {
-        const key = `${m.providerId}\u0000${m.modelId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        population.push(privacyAttributesConsensus(inputs.latestSnapshots, m.providerId, m.modelId));
-      }
+    for (const o of inputs.outcomes) {
+      const catalogProviderId = policyForProvider(o.providerId).catalogProviderId;
+      const key = `${catalogProviderId}\u0000${o.modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      population.push(privacyAttributesConsensus(selected, catalogProviderId, o.modelId));
     }
     if (population.length === 0) population = [classification];
   }
@@ -612,13 +625,19 @@ function buildPlanCoverage(
   if (covering === undefined) {
     return unknownSection([makeUnknown("plan", "not_recorded")], opts(nowMs, asOfMs));
   }
-  const episodeId = covering.id;
   const tier = covering.tierKey;
   const override = covering.denominatorsByModelUsdMicros?.[model];
   let denominator: QuotaDenominator | undefined;
+  let denominatorSource: PlanCoverageView["denominatorSource"] | undefined;
+  let catalogSnap: CatalogSnapshot | undefined;
+  // Same resolver semantics as the core: a RECORDED override wins
+  // even when unusable (0) — it is shown as recorded-unusable,
+  // never silently replaced by the catalog value (Major 4).
+  const recordedUnusable = override !== undefined && override <= 0n;
   if (override !== undefined && override > 0n) {
     denominator = { unit: "go_denominator_USD_micros", value: override.toString() };
-  } else if (tier !== undefined) {
+    denominatorSource = "episode_override";
+  } else if (!recordedUnusable && tier !== undefined) {
     const policy = policyForProvider(provider);
     const snap = snapshotInEffectAt(
       inputs.trustedSnapshots.filter((s) => s.sourceKind === policy.sourceKind),
@@ -630,13 +649,29 @@ function buildPlanCoverage(
       ? resolved.goMonthlyUsageUsdMicros?.[tier] : undefined;
     if (usage !== undefined && usage > 0n) {
       denominator = { unit: "go_denominator_USD_micros", value: usage.toString() };
+      denominatorSource = "catalog_snapshot";
+      catalogSnap = snap;
     }
   }
   return knownSection<PlanCoverageView>({
     provider,
-    episodeId,
+    ...(isOpaqueId(covering.id) ? { episodeId: covering.id } : {}),
+    ...(safeMs(covering.effectiveFromMs) ? { episodeFromMs: covering.effectiveFromMs } : {}),
     ...(denominator !== undefined ? { denominator } : {}),
-  }, opts(nowMs, nowMs));
+    ...(denominatorSource !== undefined ? { denominatorSource } : {}),
+    ...(recordedUnusable ? { denominatorRecordedUnusable: true } : {}),
+  }, opts(nowMs, asOfMs, {
+    provenance: {
+      sourceKinds: ["sidecar"],
+      ...(isOpaqueId(covering.id) ? { planVersionIds: [covering.id] } : {}),
+      ...(catalogSnap !== undefined ? {
+        snapshots: [{
+          id: catalogSnap.id, sourceKind: catalogSnap.sourceKind,
+          fetchedAtMs: catalogSnap.fetchedAtMs,
+        }],
+      } : {}),
+    },
+  }));
 }
 
 export function buildModelCard(
@@ -738,7 +773,10 @@ export function buildModelCard(
       scope: "selection",
       devicesIncluded,
       unattributed: outerUnattributed,
-      complete: !outerUnattributed && !inputs.outcomesTruncated,
+      // Outer completeness never exceeds the sections': a card
+      // whose spend coverage is incomplete is not complete here.
+      complete: !outerUnattributed && !inputs.outcomesTruncated &&
+        spend.coverage?.complete === true,
     },
   });
 }

@@ -841,6 +841,66 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     assert.equal(serialized.includes("private/"), false);
   });
 
+  test("non-opaque planVersionId omitted from window rows and eraIds (blocker G4)", () => {
+    const plansBadId = [{
+      id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: "bad/../../id", version: 1, monthlyPriceUsdMicros: 1_000_000n as never,
+        effectiveFromMs: T0, kind: "subscription", tierKey: "go",
+        windows: [{ key: "monthly", kind: "fixed", lengthMs: 30 * DAY, anchorMs: T0, capPercent: 100 }],
+      }],
+    }] as never;
+    const env = buildPlan(NOW, unitInputs({
+      facts: [unitFact({ planVersionId: "bad/../../id" })],
+      plans: plansBadId,
+    }), { kind: "ok", asOfMs: NOW });
+    const serialized = JSON.stringify(env);
+    assert.equal(serialized.includes("bad/"), false);
+    const windows = env.data?.windows.data ?? [];
+    for (const w of windows) {
+      if (w.basis === "plan") assert.equal("planVersionId" in w, false);
+    }
+    for (const era of env.data?.eras.data ?? []) {
+      assert.equal(era.eraId.includes("bad"), false);
+    }
+  });
+
+  test("all-history bounds over 145k facts do not overflow (Sol major 6)", () => {
+    const many = Array.from({ length: 145_000 }, (_, i) => unitFact({
+      revisionId: `rev-many-${i}`, factId: `fact-many-${i}`, messageId: `msg-many-${i}`,
+      timestampMs: T0 + (145_000 - i) * 1000,
+    }));
+    const env = buildPlan(NOW, unitInputs({ facts: many, plans: [] }),
+      { kind: "ok", asOfMs: NOW });
+    const view = env.data?.windows.data?.[0];
+    assert.equal(view?.basis, "all_history_no_plan");
+    if (view?.basis === "all_history_no_plan") {
+      assert.equal(view.fromMs, T0 + 1000);
+    }
+  });
+
+  test("slash model ids survive in era rows (Sol minor)", () => {
+    const snapSlashEra = {
+      id: "snap-go-0001", sourceKind: "go", sourceUrl: "https://example.invalid/x",
+      fetchedAtMs: T0, contentHash: "h",
+      models: [{
+        providerId: "opencode-go", modelId: "model-a", aliases: ["vendor/model-a"],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 1_000_000n, tierMinContextTokens: 0,
+        }],
+        goMonthlyUsageUsdMicros: { go: 10_000_000n },
+        timeMultipliers: [],
+      }],
+    } as never;
+    const env = buildPlan(NOW, unitInputs({
+      facts: [unitFact({ modelId: "vendor/model-a" })],
+      snapshots: [snapSlashEra],
+    }), { kind: "ok", asOfMs: NOW });
+    const era = env.data?.eras.data?.[0];
+    assert.ok(era?.eraId.includes("vendor/model-a"), era?.eraId);
+  });
+
   test("zero override never falls through to the catalog denominator (Terra major)", () => {
     const plansZero = [{
       id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
@@ -904,12 +964,13 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     assert.equal(env.data?.eras.completeness, "partial");
   });
 
-  test("eras: rounded micros are never repackaged as exact; partial facts make eras partial", () => {
+  test("eras: exact scaled totals carried unrounded (UI rounds); partial facts make eras partial", () => {
     const fractional = buildPlan(NOW, unitInputs({
       facts: [unitFact({ exactScaledUsd: 15_000_000_000n })],
     }), { kind: "ok", asOfMs: NOW });
     const fracRow = fractional.data?.eras.data?.[0];
-    assert.equal("listUsdEquivalent" in (fracRow ?? {}), false);
+    // Sub-micro fractions stay present as exact scaled values.
+    assert.equal(fracRow?.listUsdEquivalent?.value, "15000000000");
 
     const whole = buildPlan(NOW, unitInputs({
       facts: [unitFact({ exactScaledUsd: 20_000_000_000n })],
@@ -990,6 +1051,17 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
           factorScaled: 10_000,
           when: { op: "eq", field: "contextTokens", value: 100_000 },
         });
+        // Slash model id pair (Sol major 5): the core applies both;
+        // forms must see the conflict too, not null.
+        rule("rule-m9-a", "vendor/model-a", { factorScaled: 10_000 });
+        rule("rule-m9-b", "vendor/model-a", { factorScaled: 20_000 });
+        // Future-effective replacement (Sol major 5): accepted now,
+        // effective T0+10d — the old rule stays in effect until then.
+        rule("rule-m10-old", "model-m10", { factorScaled: 10_000 });
+        rule("rule-m10-new", "model-m10", { factorScaled: 20_000 }, {
+          supersedes: "rule-m10-old", acceptedAtMs: T0 + 10,
+          effectiveFromMs: T0 + 10 * DAY,
+        });
         // Conditional target against a conflicting unconditional rule:
         // the target's applicability is unknown, so conflict stays
         // unknown for both (never a certain true).
@@ -1022,6 +1094,9 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       assert.equal(early.get("rule-m6-a")?.conflict, false);
       assert.equal(early.get("rule-m6-b")?.conflict, false);
       assert.equal(early.get("rule-m8-lone")?.conflict, null);
+      assert.equal(early.get("rule-m9-a")?.conflict, true);
+      assert.equal(early.get("rule-m9-b")?.conflict, true);
+      assert.equal(early.get("rule-m10-old")?.superseded, false);
       assert.equal(early.get("rule-m9-cond")?.conflict, null);
       assert.equal(early.get("rule-m9-plain")?.conflict, null);
       assert.equal(early.get("rule-m7-a")?.conflict, true);
@@ -1030,6 +1105,45 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       assert.equal(late.get("rule-m4-old")?.superseded, true);
       assert.equal(late.get("rule-m4-old")?.conflict, false);
       assert.equal(late.get("rule-m4-new")?.conflict, false);
+      assert.equal(late.get("rule-m10-old")?.superseded, true);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("per-key latest residual survives the global recent bound (Sol major 6)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedDerived(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        // Three NEWER observations for an unrelated key push the
+        // monthly-bearing observation beyond the recent bound.
+        for (let i = 0; i < 3; i++) {
+          opened.store.saveResidualObservation(tx, {
+            id: `obs-weekly-new-${i}` as never, accountScope: "opencode-go",
+            kind: "observed", observedAtMs: NOW - 1000 + i * 1000,
+            payloadJson: JSON.stringify({
+              windows: [{ key: "weekly", percent: 9, resetsAtMs: NOW + DAY, status: "ok" }],
+            }),
+          } as never);
+        }
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath, {
+      limits: { residuals: 2 },
+    } as never);
+    try {
+      const plan = await getJson(started.origin,
+        `/api/v1/plan?asOf=${new Date(NOW).toISOString()}`);
+      assert.equal(plan.status, 200);
+      const windows = plan.env.data.windows.data ?? [];
+      assert.ok(windows.some((w: any) =>
+        w.basis === "derived_from_provider_resetsAt" && w.spec.key === "monthly"));
     } finally {
       await started.close();
       readPort.close();
@@ -1136,10 +1250,11 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       residualsTruncated: true,
       deviceId: DEVICE,
     }, { kind: "ok", asOfMs: NOW });
-    // A usable reset exists, but truncation means another may be missing:
-    // no derived grid is claimed and the section says what is unknown.
+    // A usable reset exists: the derived grid IS claimed from it,
+    // but truncation is disclosed (another key's reset may be
+    // missing) instead of blanking the grid.
     assert.equal(env.data?.windows.completeness, "partial");
     assert.ok(env.data?.windows.unknown?.some((u) => u.code === "observations"));
-    assert.equal(env.data?.windows.data?.[0]?.basis, "all_history_no_plan");
+    assert.equal(env.data?.windows.data?.[0]?.basis, "derived_from_provider_resetsAt");
   });
 });

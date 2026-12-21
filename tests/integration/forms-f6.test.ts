@@ -10,7 +10,7 @@ import { openFormsReadPort } from "../../packages/forms/src/read-facade.js";
 import { startFormsServer, type StartedFormsServer } from "../../packages/forms/src/server.js";
 import {
   collectArtifactSelections, loadArtifacts, parseArtifactFlagValue,
-  validateArtifactSelections,
+  validateArtifactSelections, validateReportText,
   type LoadedArtifact,
 } from "../../packages/forms/src/transfer.js";
 import { buildExportEnvelope } from "../../src/core/export.js";
@@ -648,6 +648,59 @@ describe("F6 transfer preview and report", () => {
   // Open/fstat/read failures on an already-opened descriptor are
   // I/O errors (unreadable); content failures are invalid. A
   // directory exercises the fstat branch deterministically.
+  test("non-object payload rows are invalid even with a valid checksum (Sol major 10)", () => {
+    const root = tmpRoot();
+    const path = writeArtifact(root, "nullrows.json", JSON.stringify(
+      envelopeObject({ payload: { msg_cost: [null] } }),
+    ));
+    const loaded = loadArtifacts([{ id: "nullrows1", kind: "envelope", path }]);
+    assert.equal(loaded[0]?.errorCode, "artifact_invalid");
+    const strPath = writeArtifact(root, "strrows.json", JSON.stringify(
+      envelopeObject({ payload: { msg_cost: ["x"] } }),
+    ));
+    assert.equal(
+      loadArtifacts([{ id: "strrows1", kind: "envelope", path: strPath }])[0]?.errorCode,
+      "artifact_invalid",
+    );
+  });
+
+  test("report allowlist mirrors real import counters: meta is dropped (Sol major 10)", () => {
+    const result = validateReportText(JSON.stringify({
+      sourceDeviceId: DEVICE, cursor: "42",
+      imported: { meta: 3, msg_cost: 2, price_rate_dropped_existing_snapshot: 1 },
+    }));
+    assert.equal(result.ok, true);
+    if (result.ok) {
+      const tables = (result.view.imported ?? []).map((r) => r.table);
+      assert.equal(tables.includes("meta"), false);
+      assert.ok(tables.includes("msg_cost"));
+      assert.ok(tables.includes("price_rate_dropped_existing_snapshot"));
+      assert.ok(result.droppedFields >= 1);
+    }
+  });
+
+  test("outer transfer envelope preserves transfer source kinds (Sol major 10)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const path = writeArtifact(root, "prov.json", JSON.stringify(envelopeObject()));
+    const artifacts = loadArtifacts([{ id: "prov1", kind: "envelope", path }]);
+    const { started, readPort } = await startWithArtifacts(sidecarPath, artifacts);
+    try {
+      const summary = await getJson(started.origin, "/api/v1/transfer");
+      assert.ok(summary.env.provenance.sourceKinds.includes("transfer_artifact"));
+      assert.ok(summary.env.provenance.sourceKinds.includes("transfer_preview"));
+      const preview = await getJson(started.origin,
+        "/api/v1/transfer?section=import&id=prov1");
+      assert.ok(preview.env.provenance.sourceKinds.includes("transfer_artifact"));
+      const exportRes = await getJson(started.origin, "/api/v1/transfer?section=export");
+      assert.ok(exportRes.env.provenance.sourceKinds.includes("transfer_preview"));
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("directory artifact is unreadable, garbage JSON is invalid", () => {
     const root = tmpRoot();
     const dirLoaded = loadArtifacts([{ id: "dir1", kind: "envelope", path: root }]);

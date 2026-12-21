@@ -10,6 +10,7 @@ import {
   buildFactDetail, buildQuota, buildSpendList, buildTariffSection,
   FACT_IDS_PROVENANCE_CAP, unknownLineDimension,
 } from "../../packages/forms/src/f1.js";
+import { buildModelCard, modelCardExists } from "../../packages/forms/src/f2.js";
 import type { ReportInputs } from "../../packages/forms/src/read-facade.js";
 
 const NOW = Date.UTC(2026, 0, 15, 12);
@@ -367,5 +368,234 @@ describe("reconciliation window binding (Sol major)", () => {
     assert.equal(detail.data?.lines[0]?.rate, undefined);
     assert.equal(detail.data?.knownSubtotal?.value, "500");
     assert.ok(detail.data?.unknownDimensions.includes("rate"));
+  });
+});
+
+describe("reconciliation usable observations (Sol major 1)", () => {
+  const MONTH = 30 * 24 * 3_600_000;
+  const snap = {
+    id: "snap-unit-1", sourceKind: "go", sourceUrl: "https://example.invalid/x",
+    fetchedAtMs: T0, contentHash: "h",
+    models: [{
+      providerId: "opencode-go", modelId: "model-a", aliases: [], rates: [],
+      goMonthlyUsageUsdMicros: { go: 10_000_000n }, timeMultipliers: [],
+    }],
+  } as never;
+  const plans: Plan[] = [{
+    id: "plan-unit-3" as never,
+    providerId: "opencode-go",
+    tierKey: "go",
+    versions: [{
+      id: "pv-unit-3" as never,
+      version: 1,
+      monthlyPriceUsdMicros: 1_000_000n as never,
+      effectiveFromMs: 0,
+      windows: [{ key: "monthly", kind: "fixed", lengthMs: MONTH, anchorMs: 0, capPercent: 100 }],
+      tierKey: "go",
+    }],
+  }];
+  const fact = {
+    revisionId: "rev-rec-1", factId: "factrec00001", deviceId: "device-unit-1",
+    messageId: "msg-rec", providerId: "opencode-go", modelId: "model-a",
+    timestampMs: NOW - 1000, snapshotId: "snap-unit-1",
+    pricingBasis: "at_time", completeness: "full",
+    exactScaledUsd: 1_000_000n, unknownLines: [],
+  } as never;
+  const observedAt = NOW - 500;
+  const windowEnd = windowInterval(
+    { key: "monthly", kind: "fixed", lengthMs: MONTH, anchorMs: 0, capPercent: 100 } as never,
+    observedAt,
+  ).endMs;
+  const residual = (overrides: Record<string, unknown>) => ({
+    accountScope: "opencode-go",
+    windowKey: "monthly",
+    observationId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    observedAtMs: observedAt,
+    kind: "observed",
+    status: "ok",
+    percentScaled: 42_000_000n,
+    resetsAtMs: windowEnd,
+    payloadPercent: 42,
+    ...overrides,
+  });
+
+  test("estimated/unknown-status row is incomparable: no provisional, no delta, computed_only kept", () => {
+    const inputs: ReportInputs = {
+      facts: [fact], snapshots: [snap], plans,
+      residuals: [residual({ kind: "estimated", status: "unknown" }) as never],
+      deviceId: "device-unit-1", unpricedFacts: [], unpricedTruncated: false,
+    };
+    const recon = buildQuota(NOW, inputs).data?.reconciliation;
+    const rows = recon?.data ?? [];
+    const incomparable = rows.find((r) => r.status === "incomparable");
+    assert.ok(incomparable !== undefined);
+    assert.equal(incomparable.delta, undefined);
+    assert.equal(incomparable.computed, undefined);
+    assert.ok(rows.some((r) => r.status === "computed_only" && r.computed !== undefined));
+  });
+
+  test("reset-mismatched observed row does not suppress computed_only", () => {
+    const inputs: ReportInputs = {
+      facts: [fact], snapshots: [snap], plans,
+      residuals: [residual({ resetsAtMs: windowEnd + 1000 }) as never],
+      deviceId: "device-unit-1", unpricedFacts: [], unpricedTruncated: false,
+    };
+    const recon = buildQuota(NOW, inputs).data?.reconciliation;
+    const rows = recon?.data ?? [];
+    assert.ok(rows.some((r) => r.status === "incomparable"));
+    assert.ok(rows.some((r) => r.status === "computed_only" && r.computed !== undefined));
+    assert.equal(rows.some((r) => r.delta !== undefined), false);
+  });
+
+  test("usable observed row with matching reset reconciles with delta", () => {
+    const inputs: ReportInputs = {
+      facts: [fact], snapshots: [snap], plans,
+      residuals: [residual({}) as never],
+      deviceId: "device-unit-1", unpricedFacts: [], unpricedTruncated: false,
+    };
+    const recon = buildQuota(NOW, inputs).data?.reconciliation;
+    const rows = recon?.data ?? [];
+    const row = rows.find((r) => r.windowKey === "monthly");
+    assert.equal(row?.status, "provisional");
+    assert.ok(row?.delta !== undefined);
+    assert.equal(rows.some((r) => r.status === "computed_only"), false);
+  });
+});
+
+describe("spend basis split (Sol major 2)", () => {
+  const mkFact = (overrides: Record<string, unknown>) => ({
+    revisionId: `rev-b-${String(overrides["factId"])}`,
+    deviceId: "device-unit-1", messageId: `msg-b-${String(overrides["factId"])}`,
+    providerId: "opencode-go", modelId: "model-a", timestampMs: T0,
+    pricingBasis: "at_time", completeness: "full",
+    exactScaledUsd: 100n, unknownLines: [], snapshotId: undefined,
+    ...overrides,
+  }) as never;
+  test("knownSubtotal and window/model groups are at_time-only; estimates disclose instead of mixing", () => {
+    const env = buildSpendList(NOW, {
+      facts: [
+        mkFact({ factId: "fact-basis-a", exactScaledUsd: 100n }),
+        mkFact({
+          revisionId: "rev-b-2", factId: "fact-basis-b", messageId: "msg-b-2",
+          pricingBasis: "fallback_assumption", exactScaledUsd: 50n,
+        }),
+        mkFact({
+          revisionId: "rev-b-3", factId: "fact-basis-c", messageId: "msg-b-3",
+          pricingBasis: "retroactive_estimate", completeness: "partial",
+          exactScaledUsd: undefined, knownExactScaledUsd: 30n,
+        }),
+      ],
+      snapshots: [], plans: [], residuals: [], deviceId: undefined,
+      unpricedFacts: [], unpricedTruncated: false,
+    }, { kind: "list", toMs: NOW });
+    const list = env.data !== undefined && "list" in env.data ? env.data.list : undefined;
+    assert.equal(list?.data?.knownSubtotal?.value, "100");
+    const windowGroup = list?.data?.groups.find((g) => g.groupBy === "window");
+    assert.equal(windowGroup?.amount?.value, "100");
+    assert.equal(windowGroup?.completeness, "partial");
+    const modelGroup = list?.data?.groups.find((g) => g.groupBy === "model");
+    assert.equal(modelGroup?.amount?.value, "100");
+    const basisGroups = list?.data?.groups.filter((g) => g.groupBy === "basis") ?? [];
+    assert.equal(basisGroups.find((g) => g.key === "fallback_assumption")?.amount?.value, "50");
+    assert.equal(basisGroups.find((g) => g.key === "at_time")?.amount?.value, "100");
+  });
+});
+
+describe("model card existence, coverage and plan denominator (Sol majors 3-4)", () => {
+  const snapModels = (extra: unknown[] = []) => [{
+    id: "snap-unit-9", sourceKind: "go", sourceUrl: "https://example.invalid/x",
+    fetchedAtMs: T0, contentHash: "h",
+    models: [
+      {
+        providerId: "opencode-go", modelId: "model-t", aliases: [], rates: [],
+        goMonthlyUsageUsdMicros: { go: 10_000_000n }, timeMultipliers: [],
+        privacy: { training: false, zdr: false },
+      },
+      {
+        providerId: "opencode-go", modelId: "model-z", aliases: [], rates: [],
+        goMonthlyUsageUsdMicros: { go: 10_000_000n }, timeMultipliers: [],
+        privacy: { training: false, zdr: true },
+      },
+      ...extra,
+    ],
+  }] as never;
+  const unkModel = (id: string) => ({
+    providerId: "opencode-go", modelId: id, aliases: [], rates: [],
+    goMonthlyUsageUsdMicros: {}, timeMultipliers: [],
+  });
+  const outcome = (modelId: string) => ({
+    providerId: "opencode-go", modelId, deviceId: "device-unit-1",
+    recordedAtMs: NOW - 1000, success: true, taskClass: "coding",
+  } as never);
+
+  test("existence via distinct outcome pairs beyond the ranking sample", () => {
+    const inputs = {
+      trustedSnapshots: [], archivedSnapshots: [], latestSnapshots: [],
+      facts: [], plans: [], invalidPlanVersionIds: [],
+      outcomes: [], outcomesTruncated: true,
+      outcomeModelKeys: ["opencode-go\u0000model-x"],
+      residuals: [], deviceId: undefined, privacyLayers: [],
+      unpricedFacts: [], unpricedTruncated: false,
+    } as never;
+    assert.equal(modelCardExists(inputs, "opencode-go", "model-x"), true);
+    assert.equal(modelCardExists(inputs, "opencode-go", "model-y"), false);
+  });
+
+  test("zero episode override is recorded-unusable, never the catalog value", () => {
+    const plans = [{
+      id: "plan-unit-9", providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: "pv-unit-9", version: 1, monthlyPriceUsdMicros: 1_000_000n,
+        effectiveFromMs: 0, kind: "subscription", tierKey: "go", windows: [],
+        denominatorsByModelUsdMicros: { "model-t": 0n },
+      }],
+    }] as never;
+    const inputs = {
+      trustedSnapshots: snapModels(), archivedSnapshots: [], latestSnapshots: snapModels(),
+      facts: [], plans, invalidPlanVersionIds: [],
+      outcomes: [outcome("model-t")], outcomesTruncated: false,
+      outcomeModelKeys: [], residuals: [], deviceId: "device-unit-1",
+      privacyLayers: [], unpricedFacts: [], unpricedTruncated: false,
+    } as never;
+    const env = buildModelCard(NOW, inputs, "opencode-go", "model-t",
+      { kind: "ok", asOfMs: NOW } as never);
+    const coverage = env.data?.planCoverage.data;
+    assert.equal(coverage?.denominator, undefined);
+    assert.equal(coverage?.denominatorSource, undefined);
+    assert.equal(coverage?.denominatorRecordedUnusable, true);
+  });
+
+  test("privacy and recommendation share the outcomes population; outer coverage never exceeds spend", () => {
+    const plans = [{
+      id: "plan-unit-9", providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: "pv-unit-9", version: 1, monthlyPriceUsdMicros: 1_000_000n,
+        effectiveFromMs: 0, kind: "subscription", tierKey: "go", windows: [],
+      }],
+    }] as never;
+    const inputs = {
+      trustedSnapshots: snapModels([unkModel("model-u1"), unkModel("model-u2"), unkModel("model-u3")]),
+      archivedSnapshots: [],
+      latestSnapshots: snapModels([unkModel("model-u1"), unkModel("model-u2"), unkModel("model-u3")]),
+      facts: [], plans, invalidPlanVersionIds: [],
+      outcomes: [outcome("model-z"), outcome("model-z"), outcome("model-t")],
+      outcomesTruncated: false, outcomeModelKeys: [], residuals: [],
+      deviceId: "device-unit-1",
+      privacyLayers: [{ groups: { "ZDR+": "shadow", UNK: "deny" } }],
+      unpricedFacts: [{
+        revisionId: "rev-u-1", deviceId: "device-unit-2",
+        providerId: "opencode-go", modelId: "model-t", timestampMs: NOW - 1000,
+      }],
+      unpricedTruncated: false,
+    } as never;
+    const env = buildModelCard(NOW, inputs, "opencode-go", "model-t",
+      { kind: "ok", asOfMs: NOW } as never);
+    // Outcomes population: inference from ZDR+ (shadow). The old
+    // catalog population (3 UNK models) inferred deny instead.
+    assert.equal(env.data?.privacy.data?.appliedLevel, "shadow");
+    assert.notEqual(env.data?.recommendation.data?.status, "denied");
+    // Spend is incomplete (unpriced revision in scope): outer too.
+    assert.equal(env.data?.spend.coverage?.complete, false);
+    assert.equal(env.coverage?.complete, false);
   });
 });

@@ -27,6 +27,13 @@ describe("hash route parser", () => {
       assert.equal(card.route.name, "modelCard");
       assert.equal(card.route.pathParams["model"], "deepseek/flash");
     }
+    // Dot segments are not model/provider ids (shared grammar):
+    // '..' as a model is invalid before any view is built, while a
+    // legitimate slash model (vendor/model-a) stays valid.
+    assert.equal(parseHash("#/models/opencode-go/..").kind, "invalid");
+    assert.equal(parseHash("#/models/../model-a").kind, "invalid");
+    assert.equal(parseHash("#/models/opencode-go/%2E%2E").kind, "invalid");
+    assert.equal(parseHash("#/models/opencode-go/vendor%2Fmodel-a").kind, "route");
     const rule = parseHash("#/rules/01ARZ3NDEKTSV4RRFFQ69G5FAV");
     assert.equal(rule.kind === "route" && rule.route.name, "ruleDetail");
   });

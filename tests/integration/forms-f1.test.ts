@@ -539,4 +539,107 @@ describe("forms F1 spend", () => {
       readPort.close();
     }
   });
+
+  test("path-shaped model id never reaches spend list or fact detail (blocker G4)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.saveSnapshot(tx, snapshot());
+        tx.execute(
+          `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+             session_id, source_type, seq, time_created, time_updated, provider_id, model_id,
+             variant, stored_cost_text, raw_data, raw_hash, created_at)
+           VALUES ('rev-hostile-model', ?, 'msg-hostile-model', 1, 'sess-a', 'assistant', 1, ?, ?, 'opencode-go',
+             'private/../../fixture.json', NULL, NULL, '{}', 'hash-hm', ?)`,
+          [DEVICE, T0, T0, T0],
+        );
+        opened.store.insertCostRow(tx, {
+          revisionId: "rev-hostile-model" as never,
+          normVersion: "normgen-test1", algoVersion: PRICE_GENERATION,
+          snapshotId: SNAPSHOT_ID, exactScaledUsd: FULL_EXACT,
+          linesJson: serializeCostLines({
+            completeness: "full", lines: [pricedLine(1_000_000n, FULL_EXACT)], unknownLines: [],
+          }),
+          pricingBasis: "at_time", factId: "facthostile01",
+          recordedAtMs: T0 + 1000, acceptedAtMs: T0 + 2000,
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const list = await getJson(started.origin, "/api/v1/spend");
+      assert.equal(list.status, 200);
+      assert.equal(list.body.includes("fixture.json"), false);
+      assert.equal(list.body.includes("private/"), false);
+      const modelGroup = list.env.data.list.data.groups
+        .find((g: any) => g.groupBy === "model");
+      assert.equal(modelGroup.key, "unknown");
+      const detail = await getJson(started.origin,
+        "/api/v1/spend?section=fact&id=facthostile01");
+      assert.equal(detail.status, 200);
+      assert.equal(detail.body.includes("fixture.json"), false);
+      assert.equal(detail.env.data.detail.completeness, "partial");
+      assert.ok(detail.env.data.detail.unknown.some(
+        (u: any) => u.code === "facts" && u.reason === "invalid_data"));
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("superseded-by-new-revision fact and revision are 404 everywhere (Major 2)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        opened.store.saveSnapshot(tx, snapshot());
+        const insertDup = (revisionId: string, atMs: number, factId: string) => {
+          tx.execute(
+            `INSERT INTO src_message_revision(revision_id, device_id, message_id, src_rowid,
+               session_id, source_type, seq, time_created, time_updated, provider_id, model_id,
+               variant, stored_cost_text, raw_data, raw_hash, created_at)
+             VALUES (?, ?, 'msg-dup', 1, 'sess-a', 'assistant', 1, ?, ?, 'opencode-go',
+               'model-a', NULL, NULL, '{}', ?, ?)`,
+            [revisionId, DEVICE, atMs, atMs, `hash-${revisionId}`, atMs],
+          );
+          opened.store.insertCostRow(tx, {
+            revisionId: revisionId as never,
+            normVersion: "normgen-test1", algoVersion: PRICE_GENERATION,
+            snapshotId: SNAPSHOT_ID, exactScaledUsd: FULL_EXACT,
+            linesJson: serializeCostLines({
+              completeness: "full", lines: [pricedLine(1_000_000n, FULL_EXACT)], unknownLines: [],
+            }),
+            pricingBasis: "at_time", factId,
+            recordedAtMs: atMs + 1000, acceptedAtMs: atMs + 2000,
+          });
+        };
+        insertDup("rev-old-dup", T0, "factolddup001");
+        insertDup("rev-new-dup", T0 + 5000, "factnewdup001");
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const oldFact = await getJson(started.origin,
+        "/api/v1/spend?section=fact&id=factolddup001");
+      assert.equal(oldFact.status, 404);
+      const newFact = await getJson(started.origin,
+        "/api/v1/spend?section=fact&id=factnewdup001");
+      assert.equal(newFact.status, 200);
+      const oldRevision = await getJson(started.origin,
+        "/api/v1/spend?section=revision&id=rev-old-dup");
+      assert.equal(oldRevision.status, 404);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
 });

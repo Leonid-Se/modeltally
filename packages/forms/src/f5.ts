@@ -62,11 +62,18 @@ function opts(nowMs: number, extra: Partial<EnvelopeOptions> = {}): EnvelopeOpti
   };
 }
 
+const CATALOG_SOURCE_KINDS: ReadonlySet<string> = new Set(["go", "zen", "modelsdev"]);
+
 function snapshotView(
   snap: CatalogSnapshot,
   trustState: CatalogSnapshotView["trustState"],
   nowMs: number,
-): CatalogSnapshotView {
+): CatalogSnapshotView | undefined {
+  // Closed catalog-source enum: an arbitrary stored source_kind is
+  // skipped (counted as skipped/invalid by callers), never projected
+  // as if it were a known source (blocker G4). The sidecar store
+  // casts the raw DB string into the enum type, so validate here.
+  if (!CATALOG_SOURCE_KINDS.has(snap.sourceKind)) return undefined;
   let rates = 0;
   let multipliers = 0;
   for (const m of snap.models) {
@@ -107,6 +114,7 @@ function buildCatalogSection(
   for (const { snap, trust } of all) {
     if (!isOpaqueId(snap.id)) continue;
     const view = snapshotView(snap, trust, nowMs);
+    if (view === undefined) continue;
     views.push(view);
     if (view.freshness === "stale") {
       anyStale = true;
@@ -146,6 +154,7 @@ export function buildCatalogDetailSection(
   const snap = trusted ?? archived;
   if (snap === undefined) return undefined;
   const view = snapshotView(snap, trusted !== undefined ? "trusted" : "archived", nowMs);
+  if (view === undefined) return undefined;
   const notices = [
     ...(view.trustState === "archived"
       ? [makeNotice("snapshot_archived", "warning", { snapshotId: id })] : []),
@@ -372,12 +381,9 @@ function buildObservationsSection(
     });
   }
   const data: ObservationsStatusData = { catalogObservations, interpretations, residualObservations };
-  const evictedCount = inputs.payloadBlobs.filter((b) => !b.present).length;
-  const sectionOpts = opts(nowMs, {
-    notices: evictedCount > 0
-      ? [makeNotice("payload_evicted", "warning", { count: String(evictedCount) })]
-      : [],
-  });
+  // Blobs without bytes (data IS NULL, e.g. imported metadata)
+  // prove unavailability, not eviction: claim no eviction here.
+  const sectionOpts = opts(nowMs, { notices: [] });
   const unknowns = [
     ...(skipped > 0 || inputs.residualPercentInvalid
       ? [makeUnknown("observations", "invalid_data")] : []),
@@ -419,12 +425,9 @@ function buildRetentionSection(
   if (!hasSettings && expiries.length === 0) {
     return unknownSection([makeUnknown("retention", "not_recorded")], opts(nowMs));
   }
-  const evictedCount = inputs.payloadBlobs.filter((b) => !b.present).length;
-  const sectionOpts = opts(nowMs, {
-    notices: evictedCount > 0
-      ? [makeNotice("payload_evicted", "warning", { count: String(evictedCount) })]
-      : [],
-  });
+  // Blobs without bytes (data IS NULL, e.g. imported metadata)
+  // prove unavailability, not eviction: claim no eviction here.
+  const sectionOpts = opts(nowMs, { notices: [] });
   // Missing settings stay omitted (never zero) and are named unknown.
   // A truncated payload-expiry list is likewise partial, named here.
   const unknowns = [

@@ -22,6 +22,10 @@ describe("local identity labels", () => {
       "AKIA" + "A".repeat(16),
       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig",
       "0123456789abcdef0123456789abcdef",
+      "password=hunter2",
+      "Password: hunter2",
+      "api_key=abc123",
+      "secret-token=xyz",
     ]) {
       assert.equal(validLocalLabel(label), undefined, label);
     }

@@ -355,11 +355,22 @@ function scanAmounts(v: unknown, out: boolean[]): void {
   //   an envelope and fails the scalar check).
   const isCountsShape = "models" in v && "rates" in v && "multipliers" in v;
   const isDeviceActivityShape = "revisions" in v && "outcomes" in v;
+  // PercentInterval objects carry both bounds or neither field at
+  // all is not an interval; a lone bound is malformed.
+  if ("lower" in v || "upperExclusive" in v) {
+    out.push("lower" in v && "upperExclusive" in v);
+  }
   for (const [key, value] of Object.entries(v)) {
     if (value === undefined) continue;
     if (SCALAR_COUNT_KEYS.has(key)) {
       out.push(typeof value === "string" && SCALED_INT_RE.test(value));
     } else if (AMBIGUOUS_COUNT_KEYS.has(key)) {
+      // Spend-list shape {groups, models}: models is the share
+      // collection there — a scalar string is malformed.
+      if (key === "models" && "groups" in v) {
+        out.push(Array.isArray(value));
+        continue;
+      }
       const contextualScalar =
         (isCountsShape && (key === "models" || key === "rates" || key === "multipliers")) ||
         (isDeviceActivityShape && (key === "facts" || key === "launches"));
@@ -391,11 +402,19 @@ function scanAmounts(v: unknown, out: boolean[]): void {
   for (const x of Object.values(v)) scanAmounts(x, out);
 }
 
+const FRESHNESS_VALUES: ReadonlySet<string> = new Set([
+  "fresh", "may_be_stale", "stale", "unknown", "not_applicable",
+]);
+
 /** Structural §4.1/§4.2 invariants for one envelope (outer or section). */
 export function validateViewEnvelope(env: unknown): boolean {
   if (!isRecord(env) || env["v"] !== 1) return false;
   const completeness = env["completeness"];
   if (completeness !== "known" && completeness !== "partial" && completeness !== "unknown") return false;
+  // freshness is a closed enum and always present on envelopes
+  // this codebase builds (base() defaults it) — arbitrary strings
+  // or a missing field are invalid.
+  if (typeof env["freshness"] !== "string" || !FRESHNESS_VALUES.has(env["freshness"])) return false;
   for (const k of ["asOfMs", "generatedAtMs"] as const) {
     const val = env[k];
     if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) return false;

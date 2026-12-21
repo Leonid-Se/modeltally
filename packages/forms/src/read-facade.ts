@@ -210,6 +210,10 @@ export interface ModelReadInputs {
   /** The outcome list was cut at the read bound; counts and ranking
    *  over it may miss older evidence. */
   readonly outcomesTruncated: boolean;
+  /** Distinct `provider\0model` pairs over ALL outcomes (unbounded
+   *  by the ranking limit): card existence must not depend on the
+   *  ranking sample. Optional for synthetic test inputs. */
+  readonly outcomeModelKeys?: readonly string[];
   readonly residuals: readonly LatestResidualWindowRow[];
   readonly deviceId: string | undefined;
   readonly privacyLayers: readonly PrivacyPolicyConfig[];
@@ -530,7 +534,17 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           { ...opts, error: makeError(sidecarError ?? "io_failed") },
         );
       }
-      const deviceId = opened.database.transaction((tx) => opened.store.deviceId(tx));
+      // A corrupt meta.device_id fails ONLY the sidecar section:
+      // source/catalog/transfer must stay readable (Major 7).
+      let deviceId: string | undefined;
+      try {
+        deviceId = opened.database.transaction((tx) => opened.store.deviceId(tx));
+      } catch {
+        return unknownSection(
+          [makeUnknown("sidecar", "request_failed")],
+          { ...opts, error: makeError("internal_error") },
+        );
+      }
       let sizeBytes: string | undefined;
       try {
         sizeBytes = String(statSync(options.sidecarPath).size);
@@ -566,12 +580,32 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
     factDetail(factId) {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
       const current = opened;
-      return current.database.transaction((tx) => current.store.factDetailByFactId(tx, factId));
+      return current.database.transaction((tx) => {
+        const row = current.store.factDetailByFactId(tx, factId);
+        if (row === undefined) return undefined;
+        // ONE selection with the list guards: a fact the spend
+        // list excludes (superseded, not the latest revision of its
+        // message, fork-guarded, non-representative generation)
+        // must not open by id either.
+        const selected = new Set(
+          current.store.listPricedFacts(tx).map((f) => String(f.factId)),
+        );
+        return selected.has(row.factId) ? row : undefined;
+      });
     },
     revisionDetail(revisionId) {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
       const current = opened;
-      return current.database.transaction((tx) => current.store.revisionDetail(tx, revisionId));
+      return current.database.transaction((tx) => {
+        // Same selection as the unpriced population in the list:
+        // only a currently-unpriced latest revision opens here. An
+        // older revision of the same message (whose fact the list
+        // excluded or replaced) is 404, never "unpriced".
+        const facts = current.store.listPricedFacts(tx);
+        const unpriced = unpricedCandidates(tx, facts, options.unpricedLimit);
+        if (!unpriced.facts.some((u) => u.revisionId === revisionId)) return undefined;
+        return current.store.revisionDetail(tx, revisionId);
+      });
     },
     hasSelectedFact(revisionId) {
       if (opened === undefined) throw new Error("forms read: sidecar unavailable");
@@ -903,6 +937,14 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         const outcomeLimit = Number.isSafeInteger(options.outcomesLimit) && (options.outcomesLimit ?? 0) > 0
           ? options.outcomesLimit! : 100_000;
         const outcomeRows = current.store.listOutcomes(tx, outcomeLimit + 1);
+        const outcomeModelKeys = queryAll(
+          tx,
+          "SELECT DISTINCT provider_id, model_id FROM model_outcome",
+        ).flatMap((r) => {
+          const p = r["provider_id"], m = r["model_id"];
+          return typeof p === "string" && typeof m === "string" && p !== "" && m !== ""
+            ? [`${p}\u0000${m}`] : [];
+        });
         return {
           trustedSnapshots: current.store.listSnapshots(tx),
           archivedSnapshots: current.store.listArchivedSnapshots(tx),
@@ -912,6 +954,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           invalidPlanVersionIds,
           outcomes: outcomeRows.slice(0, outcomeLimit),
           outcomesTruncated: outcomeRows.length > outcomeLimit,
+          outcomeModelKeys,
           residuals: current.store.listLatestResidualWindows(tx),
           deviceId: current.store.deviceId(tx) ?? undefined,
           privacyLayers: options.privacy !== undefined ? [options.privacy] : [],
@@ -979,6 +1022,60 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             kind: String(o["kind"]),
           }));
         });
+        // Latest row per (scope, window key) regardless of the
+        // global recent bound: a fresh usable reset must survive
+        // even when 200+ newer observations for other keys exist.
+        // Truncation is then disclosed only when a key's latest
+        // row is genuinely absent, not for an unrelated overflow.
+        const latestPerKey = new Map<string, LatestResidualWindowRow>();
+        let residualsCoverAllKeys = false;
+        {
+          const seenObsWindow = new Set(
+            residuals.map((r) => `${String(r.observationId)}\u0000${r.windowKey}`),
+          );
+          const allWindowRows = queryAll(
+            tx,
+            `SELECT o.id, o.account_scope, o.kind, o.observed_at,
+                    w.window_key, w.percent_scaled, w.resets_at, w.status
+             FROM residual_window w JOIN residual_observation o ON o.id = w.observation_id
+             ORDER BY o.observed_at DESC, o.id DESC`,
+          );
+          const totalKeys = new Set<string>();
+          for (const r of allWindowRows) {
+            totalKeys.add(`${String(r["account_scope"])}\u0000${String(r["window_key"])}`);
+          }
+          const picked = new Map<string, (typeof allWindowRows)[number]>();
+          for (const r of allWindowRows) {
+            const k = `${String(r["account_scope"])}\u0000${String(r["window_key"])}`;
+            if (!picked.has(k)) picked.set(k, r);
+          }
+          for (const r of picked.values()) {
+            const observedAtMs = safeMs(r["observed_at"]);
+            if (observedAtMs === undefined) continue;
+            const dedupeKey = `${String(r["id"])}\u0000${String(r["window_key"])}`;
+            if (seenObsWindow.has(dedupeKey)) continue;
+            let percentScaled: bigint | undefined;
+            if (r["percent_scaled"] !== null && r["percent_scaled"] !== undefined) {
+              try { percentScaled = BigInt(String(r["percent_scaled"])); } catch { percentScaled = undefined; }
+            }
+            residuals.push({
+              accountScope: String(r["account_scope"]),
+              windowKey: String(r["window_key"]),
+              observationId: String(r["id"]),
+              observedAtMs,
+              kind: String(r["kind"]),
+              status: String(r["status"] ?? ""),
+              payloadPercent: undefined,
+              ...(percentScaled !== undefined ? { percentScaled } : {}),
+              ...(safeMs(r["resets_at"]) !== undefined ? { resetsAtMs: safeMs(r["resets_at"]) } : { resetsAtMs: undefined }),
+            } as LatestResidualWindowRow);
+            seenObsWindow.add(dedupeKey);
+          }
+          for (const r of residuals) {
+            latestPerKey.set(`${r.accountScope}\u0000${r.windowKey}`, r);
+          }
+          residualsCoverAllKeys = latestPerKey.size >= totalKeys.size;
+        }
         return {
           facts: selectedFacts,
           snapshots: current.store.listSnapshots(tx),
@@ -987,7 +1084,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           invalidPriceVersionIds,
           invalidKindVersionIds,
           residuals,
-          residualsTruncated: observations.length > residualLimit,
+          residualsTruncated: observations.length > residualLimit && !residualsCoverAllKeys,
           unpricedFacts,
           unpricedTruncated,
           deviceId: current.store.deviceId(tx) ?? undefined,

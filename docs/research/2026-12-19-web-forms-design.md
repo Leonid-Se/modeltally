@@ -104,7 +104,7 @@ aggregate. `src/core/privacy.ts` wraps groups with privacy classification
 attribute today; missing attributes are listed,
 training true yields `TRN` even without a retention value, other unknown
 axes yield `UNK`), the
-applied level (advise/shadow/deny), the policy source, demotion reasons, the
+applied level (advise/shadow/deny), the policy source, the
 snapshot used, `limitedRegions`, and `hostAllowed` when a host catalog was
 supplied. Models outside the host catalog move to `deniedGroups` with
 `status: "denied"` and `hostRestriction: "not_in_host_catalog"`. This is a
@@ -487,7 +487,8 @@ alongside clearly marked current host status and recommendation evidence.
   passing the set to consensus (the core's current view ranks by
   `last_seen_at`, not an as-of cutoff). Show group, missing attributes,
   limited-region flag, provenance, the applied level (`advise`/`shadow`/
-  `deny`), its policy source and any demotion reasons. Any applied level
+  `deny`) and its policy source (demotion reasons live only on the
+current recommendation, never in this dated section). Any applied level
   uses today's policy, labelled as such; built-in `UNK` is `deny`, though
   owner policy may differ. Explicit and default owner layers both
   surface as `policySource: "owner"`; a `most_numerous` inference is
@@ -1233,6 +1234,14 @@ combinations return top-level `unknown` with `error.code = "invalid_selector"`
 A syntactically valid ID/selector naming no entity or allowed artifact is
 `not_found`; an empty filter result is a known empty collection. No
 endpoint accepts filesystem paths, SQL, flags or upload bytes.
+Read bounds (facade defaults, disclosed via partial/truncated flags
+when they cut): outcomes 100_000 rows for ranking/per-device counts
+(distinct outcome model pairs for existence are unbounded by that
+limit), unpriced revisions 100_000 candidates, residual observations
+200 recent plus the latest row per (scope, window key), status lists
+200 rows per section (50 residual observations). Model/provider/
+tier tokens reject empty, `.` and `..` slash segments on both the
+client hash parser and the server (shared grammar).
 
 `asOf` is an ISO 8601 timestamp with an explicit offset (`Z` or `±HH:MM`),
 converted to a safe UTC millisecond integer; default is the read time;
@@ -1451,7 +1460,10 @@ interface DeviceOutcomeCountView {
 interface PlanCoverageView {
   readonly provider: string;
   readonly episodeId?: OpaqueId;
+  readonly episodeFromMs?: number;
   readonly denominator?: QuotaDenominator;
+  readonly denominatorSource?: "episode_override" | "catalog_snapshot";
+  readonly denominatorRecordedUnusable?: boolean;
 }
 interface ModelCardData {
   readonly identity: Section<ModelIdentityView>;
@@ -1481,7 +1493,7 @@ interface WindowPaceView {
   readonly exhaustionEstimateMs?: number; // only bounded window + sufficient complete data
 }
 type PlanWindowView =
-  | { readonly basis: "plan"; readonly planVersionId: OpaqueId;
+  | { readonly basis: "plan"; readonly planVersionId?: OpaqueId;
       readonly spec: WindowSpecView; readonly pace: Section<WindowPaceView> }
   | { readonly basis: "derived_from_provider_resetsAt";
       readonly observationId: OpaqueId; readonly observedAtMs: number;
@@ -1780,6 +1792,7 @@ interface ImportPreviewView {
   readonly schemaVersion: 2 | 3;
   readonly sourceDeviceId: OpaqueId;
   readonly cursor?: string;
+  readonly exportedAtMs?: number;
   readonly counts: readonly { readonly entity: string; readonly count: Count }[];
   readonly importCommand: string;
 }
@@ -1988,7 +2001,8 @@ Per form:
 - F2: free/paid/unknown is evaluated at the as-of date from the snapshot in
   effect; missing privacy attributes are listed and the classifier's group
   (including the reserved `ZDR<n>`) is rendered with the applied level
-  (`UNK` denied by default), policy source and demotion reasons; an ambiguous
+  (`UNK` denied by default) and policy source (demotion reasons are
+shown only with the current recommendation); an ambiguous
   alias is shown ambiguous. Multipliers expose `factor_scaled` at scale
   10 000 (0 = explicit free) with their UTC days/windows or `date_from`
   condition; per-device outcome counts stay in expansion and use origin and

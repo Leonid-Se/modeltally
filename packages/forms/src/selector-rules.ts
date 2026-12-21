@@ -10,10 +10,18 @@ export const OPAQUE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 export const ARTIFACT_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 export const PAGE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** Bounded decoded token: no edge whitespace, controls or backslash. */
+/** Bounded decoded token: no edge whitespace, controls or backslash.
+ * Slash values are validated SEGMENT by segment (shared client/
+ * server grammar): empty, '.' and '..' segments reject, so paths
+ * can never pose as ids and URL normalization cannot smuggle them;
+ * vendor/model-a stays valid. */
 export function validTokenValue(value: string): boolean {
-  return value.length > 0 && value.length <= 256 && value === value.trim() &&
-    !CONTROL_RE.test(value) && !value.includes("\\");
+  if (value.length === 0 || value.length > 256 || value !== value.trim() ||
+      CONTROL_RE.test(value) || value.includes("\\")) return false;
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === "." || segment === "..") return false;
+  }
+  return true;
 }
 
 const ISO_TIMESTAMP_RE =

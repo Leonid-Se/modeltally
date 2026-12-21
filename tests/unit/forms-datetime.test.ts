@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
-  formatLocalWithZone, formatUtcOffset, isoToWallInput, wallTimeToIso,
+  formatLocalWithZone, formatUtcOffset, isoToWallInput, localOffsetEastMinutes,
+  wallTimeToIso,
 } from "../../packages/forms/src/datetime.js";
 import { parseIsoTimestampMs } from "../../packages/forms/src/selectors.js";
 
@@ -65,6 +66,20 @@ describe("spend filter datetime conversion", () => {
     );
     // Out-of-Date-range values never throw in the formatter.
     assert.equal(formatLocalWithZone(9_000_000_000_000_000), "9000000000000000");
+  });
+
+  test("DST spring-gap wall times are rejected, ambiguous fall-back times pass", (t) => {
+    // Runtime-zone probes: only zones with DST have a gap on these
+    // dates (US 2026-03-08, EU 2026-03-29, both 02:30 local).
+    const gap = ["2026-03-08T02:30", "2026-03-29T02:30"]
+      .find((w) => Number.isNaN(localOffsetEastMinutes(w)));
+    if (gap === undefined) {
+      t.skip("runtime zone has no DST gap on the probe dates");
+      return;
+    }
+    assert.throws(() => wallTimeToIso(gap, localOffsetEastMinutes(gap)), RangeError);
+    // Regular wall times in the same zone still convert.
+    assert.ok(Number.isFinite(Date.parse(wallTimeToIso("2026-01-15T12:00", localOffsetEastMinutes("2026-01-15T12:00")))));
   });
 
   test("formatLocalWithZone never throws in V8 and keeps date, time and zone", () => {

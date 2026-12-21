@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { openSidecar } from "../../src/adapters/sidecar/sidecar.js";
 import { knownSection, validateViewEnvelope } from "../../packages/forms/src/envelope.js";
-import { T0, DAY, NOW, DEVICE, DEVICE2, ARCHIVED_ID, PV1, PV2, tmpRoot, seedMain, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
+import { T0, DAY, NOW, DEVICE, DEVICE2, ARCHIVED_ID, PV1, PV2, SNAPSHOT_ID, tmpRoot, seedMain, startForms, getJson, assertNoSecrets } from "../helpers/formsSeed.js";
 
 describe("F5 data status", () => {
   test("summary has all ten sections; section request returns only it; catalog detail", async () => {
@@ -755,6 +755,107 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       assert.equal(retention.env.data.result.completeness, "known");
       const launches = await getJson(started.origin, "/api/v1/status?section=launches");
       assert.equal(launches.env.completeness, "unknown");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("utcWindows project only validated start/end fields (blocker G4)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const { snapshot: makeSnapshot } = await import("../helpers/formsSeed.js");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        const snap = makeSnapshot(SNAPSHOT_ID, T0, "hash-utcwin") as any;
+        snap.models = snap.models.map((m: any) => m.modelId === "model-b"
+          ? {
+              ...m,
+              timeMultipliers: [{
+                factorScaled: 0, utcDays: [1],
+                utcWindows: [{ start: "00:00", end: "06:00", evil: "SECRET_WINDOW_FIELD" }],
+              }],
+            }
+          : m);
+        opened.store.saveSnapshot(tx, snap);
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const card = await getJson(started.origin,
+        `/api/v1/models/opencode-go/model-b?asOf=${new Date(T0 + DAY).toISOString()}`);
+      assert.equal(card.status, 200);
+      assert.equal(card.body.includes("SECRET_WINDOW_FIELD"), false);
+      const multipliers = card.env.data.terms.data.multipliers;
+      const timed = multipliers.find((m: any) => m.ruleKind === "time");
+      assert.deepEqual(Object.keys(timed.utcWindows[0]).sort(), ["end", "start"]);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("arbitrary stored source_kind is skipped, never projected as a known source (blocker G4)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute(
+          `INSERT INTO price_snapshot(id, source_kind, source_url, fetched_at, last_seen_at, content_hash)
+           VALUES ('snap-evil-001', 'evil-kind-secret', 'https://example.invalid/x', ?, ?, 'hash-evil')`,
+          [T0, T0],
+        );
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
+      assert.equal(catalog.status, 200);
+      assert.equal(catalog.body.includes("evil-kind-secret"), false);
+      assert.equal(catalog.body.includes("snap-evil-001"), false);
+      const detail = await getJson(started.origin,
+        "/api/v1/status?section=catalog&id=snap-evil-001");
+      assert.equal(detail.status, 404);
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("invalid meta.device_id fails only the sidecar section (Sol major 7)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute("UPDATE meta SET value = 'bad device!!' WHERE key = 'device_id'", []);
+      });
+    } finally {
+      opened.database.close();
+    }
+    try {
+      const source = await getJson(started.origin, "/api/v1/status?section=source");
+      assert.equal(source.status, 200);
+      assert.notEqual(source.env.error?.code, "internal_error");
+      const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
+      assert.equal(catalog.status, 200);
+      assert.equal(catalog.env.data.result.completeness, "known");
+      const sidecar = await getJson(started.origin, "/api/v1/status?section=sidecar");
+      assert.equal(sidecar.status, 200);
+      assert.equal(sidecar.env.completeness, "unknown");
+      const transfer = await getJson(started.origin, "/api/v1/transfer");
+      assert.equal(transfer.status, 200);
+      assert.equal(transfer.env.data.artifacts.completeness, "known");
     } finally {
       await started.close();
       readPort.close();

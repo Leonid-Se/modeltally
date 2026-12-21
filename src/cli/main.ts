@@ -73,7 +73,10 @@ import type {
   UserMessageFactInput,
 } from "../core/ports.js";
 import { serveFormsCommand } from "../../packages/forms/src/serve.js";
-import { collectArtifactSelections } from "../../packages/forms/src/transfer.js";
+import {
+  parseArtifactFlagValue, validateArtifactSelections,
+  type ArtifactSelection,
+} from "../../packages/forms/src/transfer.js";
 
 interface Args {
   readonly positionals: string[];
@@ -677,11 +680,14 @@ async function main(): Promise<void> {
   if (command === "forms" && sub === "serve") {
     // Validate the whole launch argv before opening anything:
     // unknown flags, missing values and non-decimal ports are
-    // rejected up front and never start the server.
+    // rejected up front and never start the server. Artifact
+    // values are collected in this SAME pass (one strict parse).
+    let artifactSelections: readonly ArtifactSelection[] = [];
     {
       const allowed = new Set(["config", "sidecar", "db", "port", "transfer", "report"]);
       const singletons = new Set(["config", "sidecar", "db", "port"]);
       const seen = new Set<string>();
+      const rawArtifacts: { kind: "envelope" | "report"; value: string }[] = [];
       let expecting: string | undefined;
       let positionalCount = 0;
       const checkPort = (value: string) => {
@@ -695,6 +701,8 @@ async function main(): Promise<void> {
             fail(`forms serve: --${expecting} requires a value`);
           }
           if (expecting === "port") checkPort(token);
+          if (expecting === "transfer") rawArtifacts.push({ kind: "envelope", value: token });
+          if (expecting === "report") rawArtifacts.push({ kind: "report", value: token });
           expecting = undefined;
           continue;
         }
@@ -711,6 +719,8 @@ async function main(): Promise<void> {
             const value = body.slice(eq + 1);
             if (value === "") fail(`forms serve: --${name} requires a value`);
             if (name === "port") checkPort(value);
+            if (name === "transfer") rawArtifacts.push({ kind: "envelope", value });
+            if (name === "report") rawArtifacts.push({ kind: "report", value });
           } else {
             expecting = name;
           }
@@ -730,15 +740,16 @@ async function main(): Promise<void> {
       if (expecting !== undefined) {
         fail(`forms serve: --${expecting} requires a value`);
       }
-    }
-    // Artifact selections are parsed BEFORE any config I/O, like
-    // every other argv validation above: a bad --transfer value
-    // must not hide behind a config error (or vice versa).
-    let artifactSelections: ReturnType<typeof collectArtifactSelections>;
-    try {
-      artifactSelections = collectArtifactSelections(process.argv.slice(2));
-    } catch (err) {
-      fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
+      // Artifact selections from the SAME pass, parsed BEFORE any
+      // config I/O: a bad --transfer value must not hide behind a
+      // config error (or vice versa).
+      try {
+        artifactSelections = validateArtifactSelections(
+          rawArtifacts.map((a) => parseArtifactFlagValue(a.kind, a.value)),
+        );
+      } catch (err) {
+        fail(err instanceof Error ? err.message : "forms serve: invalid artifact selection");
+      }
     }
     // Config errors on this launch path stay generic: inner
     // messages can embed config values and must not reach logs.
@@ -782,6 +793,17 @@ async function main(): Promise<void> {
       ...(artifactSelections.length > 0 ? { artifactSelections } : {}),
     });
     return;
+  }
+
+  // Unknown commands are rejected BEFORE openCli: a typo must
+  // never create/open a sidecar as a side effect of failing.
+  const KNOWN_COMMANDS = new Set([
+    "doctor", "ingest", "catalog", "price", "tariff", "plan", "sync",
+    "reconcile", "report", "compare", "signals", "journal", "outcome",
+    "recommend", "backup", "delete-all", "import", "export",
+  ]);
+  if (!KNOWN_COMMANDS.has(command)) {
+    fail("unknown command");
   }
 
   const { opened, deviceId, sourceDbPath, config, staleMs } = openCli(args);

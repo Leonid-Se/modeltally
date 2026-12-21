@@ -30,7 +30,17 @@ export function wallTimeToIso(wall: string, offsetEastMinutes: number): string {
   if (m === null) throw new RangeError("datetime: invalid wall time");
   const seconds = m[6] ?? "00";
   const frac = m[7] ?? "";
-  return `${wall.slice(0, 16)}:${seconds}${frac}${formatUtcOffset(offsetEastMinutes)}`;
+  const iso = `${wall.slice(0, 16)}:${seconds}${frac}${formatUtcOffset(offsetEastMinutes)}`;
+  // Reject NONEXISTENT wall times (DST spring-forward gap): the
+  // instant must render back to the same wall time at this offset.
+  // Date parsing silently shifts gap times by an hour — the
+  // round-trip comparison catches exactly that shift. Ambiguous
+  // fall-back times round-trip under either offset and pass.
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) throw new RangeError("datetime: invalid wall time");
+  const backMs = Date.parse(`${isoToWallInput(iso, offsetEastMinutes)}${formatUtcOffset(offsetEastMinutes)}`);
+  if (backMs !== ms) throw new RangeError("datetime: nonexistent wall time");
+  return iso;
 }
 
 /**
@@ -79,8 +89,16 @@ export function formatLocalWithZone(ms: number): string {
   }
 }
 
-/** Runtime-local offset (east of UTC, minutes) for a wall time. */
+/** Runtime-local offset (east of UTC, minutes) for a wall time.
+ * Returns NaN for wall times that do not exist in the runtime
+ * zone (DST spring-forward gap): Date parsing silently shifts
+ * them by an hour, which the local-fields round trip detects.
+ * Ambiguous fall-back times exist (twice) and pass. */
 export function localOffsetEastMinutes(wall: string): number {
   const parsed = new Date(wall.length === 16 ? `${wall}:00` : wall);
+  if (!Number.isFinite(parsed.getTime())) return Number.NaN;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const rendered = `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+  if (rendered !== wall.slice(0, 16)) return Number.NaN;
   return -parsed.getTimezoneOffset();
 }

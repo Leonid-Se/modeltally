@@ -155,8 +155,13 @@ export const EXPORT_ENTITIES: ReadonlySet<string> = new Set([
 const DROPPED_SNAPSHOT_TABLES = [
   "price_rate", "model_alias", "go_monthly_usage", "peak_multiplier", "model_privacy",
 ] as const;
+// Derived from the REAL import counters (sidecar importTables):
+// every table it counts (insertAll assignments) plus the five
+// dropped-existing-snapshot counters. `meta` is an export-payload
+// entity but the CLI import never emits a `meta` counter, so a
+// report naming it is dropped as unrecognized, not accepted.
 export const REPORT_TABLES: ReadonlySet<string> = new Set([
-  ...EXPORT_ENTITIES,
+  ...[...EXPORT_ENTITIES].filter((t) => t !== "meta"),
   ...DROPPED_SNAPSHOT_TABLES.map((t) => `${t}_dropped_existing_snapshot`),
 ]);
 /** Real cursors are rowid strings or opaque ids — never paths. */
@@ -210,7 +215,10 @@ export function validateEnvelopeText(text: string): EnvelopeValidation {
   }
   const counts: { entity: string; count: string }[] = [];
   for (const [entity, rows] of Object.entries(payload)) {
-    if (!EXPORT_ENTITIES.has(entity) || !Array.isArray(rows)) {
+    if (!EXPORT_ENTITIES.has(entity) || !Array.isArray(rows) ||
+        rows.some((row) => !isRecord(row))) {
+      // Table rows are objects: [null] (or any non-record row) is
+      // a malformed payload even with a valid checksum shape.
       return { ok: false, code: "artifact_invalid" };
     }
     counts.push({ entity, count: String(rows.length) });

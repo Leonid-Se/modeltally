@@ -289,6 +289,29 @@ describe("forms message table", () => {
         upperExclusive: { unit: "percent_scaled", value: "2" },
       },
     }, OPTS)), true);
+    // An interval missing a bound is malformed.
+    assert.equal(validateViewEnvelope(knownSection({
+      reportedInterval: { lower: { unit: "percent_scaled", value: "1" } },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      reportedInterval: { upperExclusive: { unit: "percent_scaled", value: "2" } },
+    }, OPTS)), false);
+    // Spend-list shape: models is a collection there, not a Count.
+    assert.equal(validateViewEnvelope(knownSection({
+      groups: [], models: "1",
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      groups: [], models: [{ provider: "p", model: "m" }],
+    }, OPTS)), true);
+    // freshness is a closed enum and required on built envelopes.
+    const badFreshness = { ...knownSection({ a: 1 }, OPTS), freshness: "bogus" };
+    assert.equal(validateViewEnvelope(badFreshness), false);
+    const noFreshness = { ...knownSection({ a: 1 }, OPTS) } as Record<string, unknown>;
+    delete noFreshness["freshness"];
+    assert.equal(validateViewEnvelope(noFreshness), false);
+    for (const ok of ["fresh", "may_be_stale", "stale", "unknown", "not_applicable"]) {
+      assert.equal(validateViewEnvelope({ ...knownSection({ a: 1 }, OPTS), freshness: ok }), true);
+    }
   });
 
   test("builders refuse unregistered code/param combinations", () => {

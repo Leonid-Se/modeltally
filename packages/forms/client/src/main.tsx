@@ -836,13 +836,23 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
       <section aria-label="Plan coverage">
         <h2>Plan coverage</h2>
         <EnvelopeMessages env={data()?.planCoverage ?? props.env} />
-        <Show when={data()?.planCoverage.data !== undefined} fallback={<p>No recorded plan episode covers the selected date.</p>}>
+        <Show when={data()?.planCoverage.data !== undefined} fallback={<p>Unknown — no plan-coverage data (see messages above).</p>}>
           <dl>
             <dt>Provider</dt><dd>{data()?.planCoverage.data?.provider}</dd>
             <dt>Episode (plan version)</dt>
             <dd>{data()?.planCoverage.data?.episodeId !== undefined ? <code>{data()?.planCoverage.data?.episodeId}</code> : "unknown"}</dd>
             <dt>Denominator</dt>
-            <dd>{data()?.planCoverage.data?.denominator !== undefined ? <code>{data()?.planCoverage.data?.denominator?.value} go_denominator_USD_micros</code> : "unknown (does not prove exclusion)"}</dd>
+            <dd>{data()?.planCoverage.data?.denominator !== undefined
+              ? <><code>{data()?.planCoverage.data?.denominator?.value} go_denominator_USD_micros</code>
+                  {data()?.planCoverage.data?.denominatorSource !== undefined
+                    ? <span>{` (${data()?.planCoverage.data?.denominatorSource}`}</span> : null}
+                  {data()?.planCoverage.data?.episodeFromMs !== undefined
+                    ? <span>{", episode from "}<TimeText ms={data()?.planCoverage.data?.episodeFromMs as number} /></span> : null}
+                  {data()?.planCoverage.data?.denominatorSource !== undefined ? ")" : null}
+                </>
+              : data()?.planCoverage.data?.denominatorRecordedUnusable === true
+                ? "recorded episode override is unusable (core resolver: missing)"
+                : "unknown (does not prove exclusion)"}</dd>
           </dl>
           <p>
             <a href={buildHash(["plan"], {
@@ -891,7 +901,11 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
       <section aria-label="Episodes">
         <h2>Plan episodes</h2>
         <EnvelopeMessages env={data()?.episodes ?? props.env} />
-        <Show when={(data()?.episodes.data ?? []).length > 0} fallback={<p>No recorded plan episode.</p>}>
+        <Show when={(data()?.episodes.data ?? []).length > 0} fallback={
+          data()?.episodes.data === undefined
+            ? <p>Unknown — see messages above.</p>
+            : <p>No recorded plan episode.</p>
+        }>
           <ol>
             {(data()?.episodes.data ?? []).map((e) => (
               <li>
@@ -1015,7 +1029,11 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
       <section aria-label="Eras">
         <h2>Era comparison</h2>
         <EnvelopeMessages env={data()?.eras ?? props.env} />
-        <Show when={(data()?.eras.data ?? []).length > 0} fallback={<p>No era comparison available.</p>}>
+        <Show when={(data()?.eras.data ?? []).length > 0} fallback={
+          data()?.eras.data === undefined
+            ? <p>Unknown — see messages above.</p>
+            : <p>No era comparison available.</p>
+        }>
           <table>
             <caption>Eras (counterfactual shares are labelled assumptions, never quota)</caption>
             <thead><tr>
@@ -1297,6 +1315,11 @@ type FetchState =
   | { readonly kind: "envelope"; readonly env: ViewEnvelope<unknown> }
   | { readonly kind: "network_error" };
 
+/** Percentage-point formatting for PercentDelta values (never %). */
+function formatScaledDelta(scaled: string): string {
+  return `${formatScaledPercent(scaled).replace(/%$/, "")} pp`;
+}
+
 function formatScaledPercent(scaled: string): string {
   let value: bigint;
   try { value = BigInt(scaled); } catch { return scaled; }
@@ -1496,7 +1519,7 @@ function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
                   <th scope="col">Computed</th>
                   <th scope="col">Reported</th>
                   <th scope="col">Reported range</th>
-                  <th scope="col">Difference (computed − reported)</th>
+                  <th scope="col">Difference (computed − reported, percentage points)</th>
                 </tr>
               </thead>
               <tbody>
@@ -1520,7 +1543,7 @@ function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
                     <td>{r.reportedInterval !== undefined
                       ? `[${formatScaledPercent(r.reportedInterval.lower.value)}, ${formatScaledPercent(r.reportedInterval.upperExclusive.value)})`
                       : "unknown"}</td>
-                    <td>{r.delta !== undefined ? formatScaledPercent((r.delta as PercentDelta).value) : "unknown"}</td>
+                    <td>{r.delta !== undefined ? formatScaledDelta((r.delta as PercentDelta).value) : "unknown"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1720,7 +1743,14 @@ function isoToLocalInput(value: string | undefined): string {
 }
 
 function localInputToIso(value: string): string {
-  return wallTimeToIso(value, localOffsetEastMinutes(value));
+  try {
+    return wallTimeToIso(value, localOffsetEastMinutes(value));
+  } catch {
+    // Nonexistent DST-gap wall time (or malformed): never submit a
+    // silently shifted instant — empty makes the server reject the
+    // selector generically instead of filtering by a wrong period.
+    return "";
+  }
 }
 
 /**

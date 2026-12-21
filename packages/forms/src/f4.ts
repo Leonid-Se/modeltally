@@ -349,9 +349,13 @@ export function buildPlan(
   // A truncated residual history cannot prove which reset is missing:
   // never claim a derived grid from it, fall back to all-history and
   // disclose the unknown observation dimension there.
-  const residualsForScope = inputs.residualsTruncated
-    ? []
-    : inputs.residuals.filter((r) => r.accountScope === selectedProvider);
+  // The facade selects the latest row per (scope, window key), so
+  // a truncated RECENT list no longer discards usable resets: the
+  // flag (newest key missing) only downgrades derived windows to
+  // partial below, it never blanks the grid.
+  const residualsForScope = inputs.residuals.filter(
+    (r) => r.accountScope === selectedProvider,
+  );
   const usableResetByKey = new Map<string, (typeof residualsForScope)[number]>();
   for (const r of residualsForScope) {
     if (r.status !== "ok") continue;
@@ -374,7 +378,8 @@ export function buildPlan(
       })
     : [];
   const planSpecsInvalid = coveringVersion !== undefined &&
-    (planVersionInvalid || validPlanSpecs.length !== (coveringVersion.windows?.length ?? 0));
+    (planVersionInvalid || !isOpaqueId(coveringVersion.id) ||
+      validPlanSpecs.length !== (coveringVersion.windows?.length ?? 0));
 
   if (coveringVersion !== undefined && planVersionInvalid) {
     // Invalid windows JSON is an invalid block, never an empty plan
@@ -387,7 +392,10 @@ export function buildPlan(
       validPlanSpecs.length > 0) {
     const views: PlanWindowView[] = validPlanSpecs.map(({ spec, view }) => ({
       basis: "plan" as const,
-      planVersionId: coveringVersion.id,
+      // Stored ids are validated before projection: a non-opaque
+      // planVersionId is omitted (section partial invalid_data
+      // above), never echoed into the DTO (blocker G4).
+      ...(isOpaqueId(coveringVersion.id) ? { planVersionId: coveringVersion.id } : {}),
       spec: view,
       pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed, inputs.deviceId, inputs.unpricedTruncated),
     }));
@@ -426,9 +434,11 @@ export function buildPlan(
       ? unknownSection([makeUnknown("plan", "invalid_data")], sectionOpts())
       : anyInvalid
         ? partialSection(views, [makeUnknown("plan", "invalid_data")], sectionOpts())
-        : knownSection(views, sectionOpts({
-          notices: [makeNotice("assumption_used", "warning")],
-        }));
+        : inputs.residualsTruncated
+          ? partialSection(views, [makeUnknown("observations", "insufficient_evidence")], sectionOpts())
+          : knownSection(views, sectionOpts({
+            notices: [makeNotice("assumption_used", "warning")],
+          }));
   } else {
     // all_history_no_plan: aggregation bounds + known computed sums
     // only. No spec, reset, countdown or pace is shown.
@@ -439,11 +449,12 @@ export function buildPlan(
     // outside the window the completeness check then ignores).
     const unpricedInScope = inputs.unpricedFacts.filter((u) =>
       u.providerId === selectedProvider && u.timestampMs <= asOfMs);
-    const boundCandidates = [
-      ...providerFacts.map((f) => f.timestampMs),
-      ...unpricedInScope.map((u) => u.timestampMs),
-    ];
-    const fromMs = boundCandidates.length > 0 ? Math.max(0, Math.min(...boundCandidates)) : 0;
+    // Loop minimum: spreading 100k+ timestamps into Math.min throws
+    // RangeError on long histories.
+    let minBound = Number.MAX_SAFE_INTEGER;
+    for (const f of providerFacts) if (f.timestampMs < minBound) minBound = f.timestampMs;
+    for (const u of unpricedInScope) if (u.timestampMs < minBound) minBound = u.timestampMs;
+    const fromMs = minBound === Number.MAX_SAFE_INTEGER ? 0 : Math.max(0, minBound);
     const shares = computedModelShares({
       facts: providerFacts, snapshots: inputs.snapshots,
       tierKey: tierInfo.tier, plans: inputs.plans,
@@ -633,8 +644,8 @@ export function buildPlan(
       exactTotals.set(key, (exactTotals.get(key) ?? 0n) + exact);
     }
     for (const row of rows) {
-      const providerTok = safeToken(row.providerId) ?? "unknown";
-      const modelTok = safeToken(row.modelId) ?? "unknown";
+      const providerTok = safeModelToken(row.providerId) ?? "unknown";
+      const modelTok = safeModelToken(row.modelId) ?? "unknown";
       if (row.counterfactual?.sharePercentScaled !== undefined) hasCounterfactual = true;
       const eraPrice: SubscriptionMonthlyPrice | undefined =
         row.monthlyPriceUsdMicros !== undefined && row.monthlyPriceUsdMicros >= 0n &&
@@ -646,7 +657,9 @@ export function buildPlan(
         `${row.providerId}\u0000${row.modelId}\u0000${row.planVersionId ?? ""}`,
       );
       eraViews.push({
-        eraId: `${providerTok}/${modelTok}/${row.planVersionId ?? "unattributed"}`,
+        eraId: `${providerTok}/${modelTok}/${
+          row.planVersionId !== undefined && isOpaqueId(row.planVersionId)
+            ? row.planVersionId : "unattributed"}`,
         kind: row.planVersionId !== undefined && invalidKindVersions.has(row.planVersionId)
           ? "unknown"
           : row.kind === "unknown" ? "unknown" : row.kind,
@@ -654,9 +667,10 @@ export function buildPlan(
           ? { ownShare: percent(row.quotaSharePercentScaled) } : {}),
         ...(row.counterfactual?.sharePercentScaled !== undefined
           ? { counterfactualShare: percent(row.counterfactual.sharePercentScaled) } : {}),
-        // Only a lossless whole-micro total may be presented as an
-        // exact amount; rounded micros are omitted, never repackaged.
-        ...(exactTotal !== undefined && exactTotal % 10_000_000_000n === 0n
+        // The exact scaled total is carried as-is (even below one
+        // USD micro); rounding to whole micros is a UI concern,
+        // never a reason to drop a known sum silently.
+        ...(exactTotal !== undefined
           ? { listUsdEquivalent: exactCost(exactTotal) } : {}),
         ...(eraPrice !== undefined ? { eraPrice } : {}),
         devicesIncluded: row.devicesIncluded.filter((d) => isOpaqueId(d)),

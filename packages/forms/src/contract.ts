@@ -514,7 +514,16 @@ export interface DeviceOutcomeCountView {
 export interface PlanCoverageView {
   readonly provider: string;
   readonly episodeId?: OpaqueId;
+  readonly episodeFromMs?: number;
   readonly denominator?: QuotaDenominator;
+  /** Where the shown denominator comes from. This is an
+   *  EPISODE-level potential condition, not proof a denominator
+   *  was applied to any specific fact. */
+  readonly denominatorSource?: "episode_override" | "catalog_snapshot";
+  /** An episode override is recorded but unusable (e.g. 0): the
+   *  core resolver treats it as missing — never falls through to
+   *  the catalog denominator. */
+  readonly denominatorRecordedUnusable?: boolean;
 }
 export interface ModelCardData {
   readonly identity: Section<ModelIdentityView>;
@@ -542,7 +551,7 @@ export interface WindowPaceView {
   readonly exhaustionEstimateMs?: number;
 }
 export type PlanWindowView =
-  | { readonly basis: "plan"; readonly planVersionId: OpaqueId; readonly spec: WindowSpecView; readonly pace: Section<WindowPaceView> }
+  | { readonly basis: "plan"; readonly planVersionId?: OpaqueId; readonly spec: WindowSpecView; readonly pace: Section<WindowPaceView> }
   | {
       readonly basis: "derived_from_provider_resetsAt";
       readonly observationId: OpaqueId;

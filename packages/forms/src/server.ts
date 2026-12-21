@@ -199,8 +199,25 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
     ) };
   }
   const readPort = ctx.options.readPort;
-  const source: Section<SourceStatusData> = readPort.sourceSection(nowMs);
-  const sidecar: Section<SidecarStatusData> = readPort.sidecarSection(nowMs);
+  // Lazy, isolated: a source/sidecar read failure must never take
+  // down an unrelated requested section (only the requested data
+  // is read at all).
+  const lazySection = <T,>(dimension: DimensionCode, build: () => Section<T>): Section<T> => {
+    try {
+      return build();
+    } catch {
+      return unknownSection([makeUnknown(dimension, "request_failed")], {
+        ...opts,
+        error: makeError("internal_error"),
+      });
+    }
+  };
+  let sourceCache: Section<SourceStatusData> | undefined;
+  let sidecarCache: Section<SidecarStatusData> | undefined;
+  const source = (): Section<SourceStatusData> =>
+    (sourceCache ??= lazySection("source", () => readPort.sourceSection(nowMs)));
+  const sidecar = (): Section<SidecarStatusData> =>
+    (sidecarCache ??= lazySection("sidecar", () => readPort.sidecarSection(nowMs)));
   const diagnosticSection = <T,>(dimension: DimensionCode): Section<T> =>
     unknownSection([makeUnknown(dimension, "request_failed")], {
       ...opts,
@@ -228,8 +245,8 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
     return inputsCache;
   };
   const sectionFor = (name: StatusSectionName): Section<unknown> => {
-    if (name === "source") return source;
-    if (name === "sidecar") return sidecar;
+    if (name === "source") return source();
+    if (name === "sidecar") return sidecar();
     if (readPort.sidecarError !== undefined) {
       return diagnosticSection(SECTION_DIMENSIONS[name] ?? "view");
     }
@@ -240,7 +257,7 @@ function handleStatus(ctx: HandlerContext, rawSearch: string): { status: number;
         error: makeError("internal_error"),
       });
     }
-    return buildStatusSection(name, nowMs, safe.inputs, source, sidecar);
+    return buildStatusSection(name, nowMs, safe.inputs, source(), sidecar());
   };
   const allSections = (): StatusSummaryData => {
     const built = {} as Record<string, Section<unknown>>;
@@ -581,18 +598,32 @@ function handleTransfer(
         error: makeError(readPort.sidecarError),
       });
     }
-    return buildExportPreviewSection(nowMs, readPort.transferCandidateInputs());
+    // Export preview reads are isolated: a candidate-inputs failure
+    // fails only this section — the artifact list stays available.
+    try {
+      return buildExportPreviewSection(nowMs, readPort.transferCandidateInputs());
+    } catch {
+      return unknownSection([makeUnknown("artifact", "request_failed")], {
+        ...opts,
+        error: makeError("internal_error"),
+      });
+    }
   };
   const artifactOpts = {
     ...opts,
     provenance: { sourceKinds: ["transfer_artifact"] as const },
   };
   // Outer transfer envelopes carry the section's coverage/devices
-  // (export preview aggregates device-scoped payload rows, G13).
-  const withCoverage = (result: Section<unknown>) => ({
+  // (export preview aggregates device-scoped payload rows, G13)
+  // and preserve the transfer source kinds of the sections inside
+  // (never collapsed to plain "sidecar").
+  const withCoverage = (
+    result: Section<unknown>,
+    extraKinds: readonly ("transfer_artifact" | "transfer_preview")[] = [],
+  ) => ({
     ...opts,
     provenance: {
-      ...opts.provenance,
+      sourceKinds: [...new Set([...opts.provenance.sourceKinds, ...extraKinds])],
       ...(result.provenance.devices !== undefined
         ? { devices: result.provenance.devices } : {}),
     },
@@ -607,12 +638,12 @@ function handleTransfer(
     );
     const preview = exportPreview();
     const data = { artifacts: artifactsSection, exportPreview: preview };
-    return { status: 200, env: aggregateEnvelope(data, [artifactsSection, preview], withCoverage(preview)) };
+    return { status: 200, env: aggregateEnvelope(data, [artifactsSection, preview], withCoverage(preview, ["transfer_artifact", "transfer_preview"])) };
   }
   if (selectors.kind === "export") {
     const result = exportPreview();
     const data = { section: "export" as const, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_preview"])) };
   }
   const kind = selectors.kind === "import" ? "envelope" : "report";
   const artifact = artifacts.find((a) => a.id === selectors.id && a.kind === kind);
@@ -625,14 +656,14 @@ function handleTransfer(
   if (artifact.errorCode !== undefined) {
     const result = artifactErrorSection(nowMs, selectors.id, artifact.errorCode);
     const data = { section: selectors.kind, id: selectors.id, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_artifact"])) };
   }
   if (kind === "envelope") {
     const result = artifact.preview !== undefined
       ? knownSection(artifact.preview, artifactOpts)
       : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
     const data = { section: "import" as const, id: selectors.id, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_artifact"])) };
   }
   const dropped = artifact.reportDroppedFields ?? 0;
   const report = artifact.report;
@@ -647,7 +678,7 @@ function handleTransfer(
         ? partialSection(report, [makeUnknown("report", "invalid_data")], artifactOpts)
         : knownSection(report, artifactOpts);
   const data = { section: "report" as const, id: selectors.id, result };
-  return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
+  return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result, ["transfer_artifact"])) };
 }
 
 async function handleStatic(
@@ -731,6 +762,30 @@ export function createFormsServer(options: FormsServerOptions): Server {
           }
           sendJson(res, 405, failureEnvelope(ctx, "method", "invalid_selector", nowMs()));
           return;
+        }
+        // Grammar BEFORE URL normalization: the WHATWG parser
+        // resolves '.'/'..' segments and we must not silently
+        // strip empty ones — such paths are rejected outright
+        // (shared grammar with the client hash parser).
+        const rawPath = (req.url ?? "/").split("?")[0]?.split("#")[0] ?? "/";
+        if (rawPath !== "/" && rawPath !== "") {
+          const badSegment = rawPath.split("/").slice(1).some((seg) => {
+            if (seg === "" || seg === "." || seg === "..") return true;
+            try {
+              const decoded = decodeURIComponent(seg);
+              // Encoded slashes may legitimately carry slash model
+              // ids (vendor/model); dot/empty segments may not.
+              return decoded.split("/").some(
+                (part) => part === "" || part === "." || part === "..",
+              );
+            } catch {
+              return true;
+            }
+          });
+          if (badSegment) {
+            sendText(res, 404, "Not found\n");
+            return;
+          }
         }
         let url: URL;
         try {

@@ -62,6 +62,13 @@ function safeDisplayToken(value: string | undefined): string | undefined {
   if (value === undefined || !isBoundedToken(value)) return undefined;
   if (value.includes("\\") || value.includes("://")) return undefined;
   if (value.startsWith("/") || value.startsWith("~")) return undefined;
+  // Slash ids are validated SEGMENT by segment (as in F4): empty,
+  // '.' and '..' segments reject — a relative path like
+  // private/../../fixture.json can never pose as a model id,
+  // while vendor/model-a stays valid.
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === "." || segment === "..") return undefined;
+  }
   return value;
 }
 
@@ -230,10 +237,12 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
   const tierInfo = resolveReportTier(inputs.plans, undefined, nowMs);
   const resetsByKey: Record<string, number | undefined> = {};
   for (const row of inputs.residuals) {
-    // Derived Go window grids anchor only on the comparable Go
-    // account scope — a same-named windowKey from another scope
-    // must never supply the anchor.
-    if (row.accountScope !== "opencode-go") continue;
+    // Derived Go window grids anchor only on USABLE provider
+    // observations: Go scope, kind observed, status ok. An
+    // estimated/unknown-status row must never supply the anchor,
+    // and a same-named windowKey from another scope neither.
+    if (row.accountScope !== "opencode-go" || row.kind !== "observed" ||
+        row.status !== "ok") continue;
     const key = safeProviderToken(row.windowKey);
     if (key !== undefined && row.resetsAtMs !== undefined && resetsByKey[key] === undefined) {
       resetsByKey[key] = row.resetsAtMs;
@@ -301,9 +310,6 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
       const key = safeProviderToken(row.windowKey);
       if (key === undefined) continue;
-      // Only Go-scope residuals suppress the computed_only row for
-      // their key; another scope's same-named window must not hide it.
-      if (scope === "opencode-go") residualKeys.add(key);
       const reported = row.percentScaled !== undefined && row.percentScaled >= 0n && row.percentScaled <= FULL_SCALED
         ? row.percentScaled : undefined;
       const spec = specByKey.get(key);
@@ -317,8 +323,18 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       // the stored reset to equal the grid window's end.
       const resetMatches = intervalAtObserved !== undefined &&
         row.resetsAtMs !== undefined && row.resetsAtMs === intervalAtObserved.endMs;
-      const comparable = scope === "opencode-go" && spec !== undefined &&
+      // Only a usable provider observation (Go scope, observed
+      // kind, ok status) with a matching reset can be compared:
+      // estimated/unknown-status rows stay incomparable — shown
+      // separately, never provisional, never with a delta.
+      const usable = scope === "opencode-go" && row.kind === "observed" &&
+        row.status === "ok";
+      const comparable = usable && spec !== undefined &&
         basis !== "all_history_no_plan" && intervalAtObserved !== undefined && resetMatches;
+      // Only a COMPARABLE row suppresses the computed_only row for
+      // its key: an incomparable (e.g. reset-mismatched) Go row and
+      // the computed side are both shown, separately, no delta.
+      if (comparable) residualKeys.add(key);
       let computedInfo: { percentScaled: bigint; contributors: number; missing: number } | undefined;
       if (comparable && spec !== undefined && intervalAtObserved !== undefined) {
         computedInfo = computeWindow(spec, intervalAtObserved, row.observedAtMs);
@@ -424,20 +440,34 @@ interface GroupAgg {
   facts: PricedFact[];
   fullSum: bigint;
   partialKnownSum: bigint;
+  /** at_time-only subtotal (the "known" money): estimates
+   * (retroactive/fallback) never mix into known sums. */
+  atTimeFullSum: bigint;
+  atTimePartialSum: bigint;
+  atTimeCount: number;
+  nonAtTimeCount: number;
   partialCount: number;
   invalid: boolean;
 }
 
 function aggregateGroup(facts: readonly PricedFact[]): GroupAgg {
-  const agg: GroupAgg = { facts: [...facts], fullSum: 0n, partialKnownSum: 0n, partialCount: 0, invalid: false };
+  const agg: GroupAgg = {
+    facts: [...facts], fullSum: 0n, partialKnownSum: 0n,
+    atTimeFullSum: 0n, atTimePartialSum: 0n, atTimeCount: 0,
+    nonAtTimeCount: 0, partialCount: 0, invalid: false,
+  };
   for (const f of facts) {
     const exact = factExact(f);
     if (exact < 0n) { agg.invalid = true; continue; }
+    const atTime = f.pricingBasis === "at_time";
+    if (atTime) agg.atTimeCount++; else agg.nonAtTimeCount++;
     if (f.completeness === "partial") {
       agg.partialCount++;
       agg.partialKnownSum += exact;
+      if (atTime) agg.atTimePartialSum += exact;
     } else {
       agg.fullSum += exact;
+      if (atTime) agg.atTimeFullSum += exact;
     }
   }
   return agg;
@@ -472,13 +502,25 @@ export function buildSpendList(
   const groups: SpendGroupView[] = [];
   let partialFacts = 0;
   let invalidFacts = false;
-  let fullTotal = 0n;
-  let partialKnownTotal = 0n;
+  // Known subtotal is at_time money only: estimates never mix in.
+  let atTimeFullTotal = 0n;
+  let atTimePartialTotal = 0n;
+  let atTimeFactCount = 0;
   for (const f of filtered) {
     const exact = factExact(f);
     if (exact < 0n) { invalidFacts = true; continue; }
-    if (f.completeness === "partial") { partialFacts++; partialKnownTotal += exact; }
-    else fullTotal += exact;
+    // Present-but-unsafe model ids group under "unknown" and are
+    // disclosed as invalid, never echoed (blocker G4).
+    if (f.modelId !== undefined && safeDisplayToken(f.modelId) === undefined) {
+      invalidFacts = true;
+    }
+    if (f.pricingBasis === "at_time") {
+      atTimeFactCount++;
+      if (f.completeness === "partial") { partialFacts++; atTimePartialTotal += exact; }
+      else atTimeFullTotal += exact;
+    } else if (f.completeness === "partial") {
+      partialFacts++;
+    }
   }
   for (const def of groupDefs) {
     const byKey = new Map<string, PricedFact[]>();
@@ -490,12 +532,22 @@ export function buildSpendList(
     }
     for (const key of [...byKey.keys()].sort()) {
       const agg = aggregateGroup(byKey.get(key) as PricedFact[]);
+      // Basis groups are pure by construction (all-bases sum is
+      // labelled by the key); window/model/provider amounts are
+      // at_time-only known sums — estimates in those groups make
+      // the row partial instead of mixing into the amount.
+      const isBasisGroup = def.groupBy === "basis";
+      const amountSum = isBasisGroup
+        ? agg.fullSum + agg.partialKnownSum
+        : agg.atTimeFullSum + agg.atTimePartialSum;
+      const hasAmountFacts = isBasisGroup ? agg.facts.length > 0 : agg.atTimeCount > 0;
       groups.push({
         groupBy: def.groupBy,
         key,
-        ...(agg.invalid ? {} : { amount: exactCost(agg.fullSum + agg.partialKnownSum) }),
+        ...(agg.invalid || !hasAmountFacts ? {} : { amount: exactCost(amountSum) }),
         facts: countOf(agg.facts.length),
-        completeness: agg.partialCount > 0 ? "partial" : "full",
+        completeness: agg.partialCount > 0 || (!isBasisGroup && agg.nonAtTimeCount > 0)
+          ? "partial" : "full",
         provenance: provenanceForFacts(agg.facts, inputs.snapshots, inputs.deviceId),
       });
     }
@@ -514,7 +566,7 @@ export function buildSpendList(
     if (provider === undefined || model === undefined) continue;
     const key = `${provider}\u0000${model}`;
     const cur = modelAgg.get(key) ?? { provider, model, fullSum: 0n, hasFull: false };
-    if (f.completeness === "full" && factExact(f) >= 0n) {
+    if (f.completeness === "full" && f.pricingBasis === "at_time" && factExact(f) >= 0n) {
       cur.fullSum += factExact(f);
       cur.hasFull = true;
     }
@@ -570,8 +622,8 @@ export function buildSpendList(
       ...(sel.fromMs !== undefined ? { fromMs: sel.fromMs } : {}),
       toMs: sel.toMs,
     },
-    ...(filtered.length > 0 && !invalidFacts
-      ? { knownSubtotal: exactCost(fullTotal + partialKnownTotal) }
+    ...(atTimeFactCount > 0 && !invalidFacts
+      ? { knownSubtotal: exactCost(atTimeFullTotal + atTimePartialTotal) }
       : {}),
     groups,
     models,
@@ -800,6 +852,10 @@ export function buildFactDetail(
       : []),
     ...(!snapshotResolved && row.lines.length > 0
       ? [makeUnknown("rate", "insufficient_evidence")] : []),
+    // A present-but-unsafe model id is omitted AND disclosed:
+    // never silently dropped, never echoed (blocker G4).
+    ...(row.modelId !== undefined && safeDisplayToken(row.modelId) === undefined
+      ? [makeUnknown("facts", "invalid_data")] : []),
     ...mergeTariffUnknown(tariff).newcomers,
   ];
   const detailOpts: EnvelopeOptions = {

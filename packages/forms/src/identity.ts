@@ -43,6 +43,7 @@ const LABEL_REJECT: readonly RegExp[] = [
   /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./, // JWT
   /[A-Fa-f0-9]{32,}/, // long hex token
   /^[A-Za-z0-9_-]{40,}$/, // long opaque token
+  /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|credential)\s*[:=]/i, // secret key=value
 ];
 
 export function validLocalLabel(value: unknown): string | undefined {
