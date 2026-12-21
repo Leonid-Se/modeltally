@@ -68,6 +68,10 @@ function parseScopeView(rule: RuleAssertionInput): RuleScopeView | undefined {
     if (field === undefined || typeof value !== "string") return undefined;
     if (seen.has(field)) return undefined;
     seen.add(field);
+    // sourceKind is a closed catalog-source enum everywhere it
+    // appears (scope as well as predicates): token-shaped unknowns
+    // like secret_password_abc are rejected, never echoed.
+    if (field === "sourceKind" && !SOURCE_KINDS.has(value)) return undefined;
     const tok = safeToken(value);
     if (tok === undefined) return undefined;
     out[field] = tok;
@@ -295,6 +299,9 @@ export function derivedStatesOf(
     const myStored = storedStatusOf(rule);
     const mineValid = ruleFormatOf(rule) === "modeltally.tariff-rule.v1";
     const myParsed = mineValid ? parseValueView(rule) : undefined;
+    // A lone conditional rule cannot be proven conflict-free: its
+    // applicability needs pricing inputs this projection lacks.
+    if (myParsed?.view.when !== undefined) conflict = null;
     for (const other of all) {
       if (other.id === rule.id) continue;
       if (other.category !== rule.category) continue;

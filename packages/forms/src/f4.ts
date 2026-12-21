@@ -38,6 +38,12 @@ const SAFE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 function safeToken(value: string | undefined): string | undefined {
   return value !== undefined && SAFE_TOKEN_RE.test(value) ? value : undefined;
 }
+/** Display token for provider/model ids: like safeToken but '/'
+ * (present in real model ids and aliases) is allowed. */
+const SAFE_MODEL_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+function safeModelToken(value: string | undefined): string | undefined {
+  return value !== undefined && SAFE_MODEL_TOKEN_RE.test(value) ? value : undefined;
+}
 function safeMs(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
@@ -498,53 +504,63 @@ export function buildPlan(
       ].join("\u0000");
       if (!rowByKey.has(key)) rowByKey.set(key, row);
     };
-    for (const f of inputs.facts) {
-      if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) continue;
-      const provider = safeToken(f.providerId);
-      const model = safeToken(f.modelId);
-      if (provider === undefined || model === undefined) continue;
-      if (sel.provider !== undefined && provider !== sel.provider) continue;
+    // One resolver, mirrored 1:1 from factQuotaShareScaled so the
+    // displayed denominator is always the one the core share used:
+    // applicability (partial/fallback excluded, own Go snapshot
+    // required for ANY denominator), value (episode override by the
+    // RAW model id, else catalog usage for the episode tier via
+    // alias resolution), provenance (which snapshot/version).
+    const resolveFactDenominator = (
+      f: (typeof inputs.facts)[number],
+    ): DenominatorRowView | undefined => {
+      if (!safeMs(f.timestampMs) || f.timestampMs > asOfMs) return undefined;
+      // Fallback estimates and partial facts never enter quota
+      // share (core excludes them before denominator resolution):
+      // no denominator was ever applied for them, so no row claims one.
+      if (f.completeness === "partial" || f.pricingBasis === "fallback_assumption") return undefined;
+      // Display tokens allow '/' (real model ids/aliases contain
+      // it); lookups always use the RAW ids, exactly like the core.
+      const provider = safeModelToken(f.providerId);
+      const model = safeModelToken(f.modelId);
+      if (provider === undefined || model === undefined) return undefined;
+      if (sel.provider !== undefined && f.providerId !== sel.provider) return undefined;
       const version = planVersionForFactF4(f);
       const tier = version?.tierKey ?? tierInfo.tier;
       const assumedTier = version === undefined && tierInfo.tierAssumed;
-      const override = version?.denominatorsByModelUsdMicros?.[model];
-      // factQuotaShareScaled requires the fact's own Go snapshot
-      // before any denominator (override included) can apply: with
-      // the snapshot missing, the override is recorded but NOT
-      // applied, so the row must not claim episode_override.
-      const factSnap = f.snapshotId !== undefined
+      const snap = f.snapshotId !== undefined
         ? snapshotsById.get(String(f.snapshotId)) : undefined;
-      const snapshotUsable = factSnap !== undefined && factSnap.sourceKind === "go";
+      const snapshotUsable = snap !== undefined && snap.sourceKind === "go";
+      const override = f.modelId !== undefined
+        ? version?.denominatorsByModelUsdMicros?.[f.modelId] : undefined;
       if (override !== undefined && override > 0n && snapshotUsable) {
-        addRow({
+        return {
           provider, tier, model,
           denominator: { unit: "go_denominator_USD_micros", value: override.toString() },
           source: "episode_override",
           ...(version !== undefined && isOpaqueId(version.id) ? { planVersionId: version.id } : {}),
-        });
-        continue;
+        };
       }
-      const snap = factSnap;
-      // Same resolution as factQuotaShareScaled: alias/canonical ids
-      // resolve to the catalog model, never exact-match only.
-      const catalogModel = snap !== undefined
-        ? resolveCatalogModel(snap, catalogProviderIdFor(provider), model) : undefined;
+      const catalogModel = snapshotUsable && f.providerId !== undefined && f.modelId !== undefined
+        ? resolveCatalogModel(snap, catalogProviderIdFor(f.providerId), f.modelId) : undefined;
       const usage = catalogModel?.goMonthlyUsageUsdMicros?.[tier];
-      if (usage !== undefined && usage > 0n && snap !== undefined && snap.sourceKind === "go") {
-        addRow({
+      if (usage !== undefined && usage > 0n && snap !== undefined) {
+        return {
           provider, tier, model,
           denominator: { unit: "go_denominator_USD_micros", value: usage.toString() },
           source: "catalog_snapshot",
           ...(isOpaqueId(snap.id) ? { snapshotId: snap.id } : {}),
           ...(assumedTier ? { assumedTier: true } : {}),
-        });
-        continue;
+        };
       }
-      addRow({
+      return {
         provider, tier, model,
         source: "missing",
         ...(assumedTier ? { assumedTier: true } : {}),
-      });
+      };
+    };
+    for (const f of inputs.facts) {
+      const row = resolveFactDenominator(f);
+      if (row !== undefined) addRow(row);
     }
     denominatorRows.push(
       ...[...rowByKey.values()].sort((a, b) =>
@@ -569,7 +585,11 @@ export function buildPlan(
   // Eras: counterfactual shares are labelled comparison assumptions
   // and never feed the quota/window totals above.
   let hasCounterfactual = false;
-  let anyEraExcluded = inputs.unpricedTruncated;
+  // Unpriced revisions in the era population are missing era
+  // contributions even without any truncation (Sol major 5).
+  let anyEraExcluded = inputs.unpricedTruncated ||
+    inputs.unpricedFacts.some((u) =>
+      u.timestampMs <= asOfMs && (sel.provider === undefined || u.providerId === sel.provider));
   const eraViews: EraRowView[] = [];
   try {
     const eraFacts = inputs.facts.flatMap((f) => {

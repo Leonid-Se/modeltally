@@ -680,15 +680,21 @@ async function main(): Promise<void> {
     // rejected up front and never start the server.
     {
       const allowed = new Set(["config", "sidecar", "db", "port", "transfer", "report"]);
+      const singletons = new Set(["config", "sidecar", "db", "port"]);
+      const seen = new Set<string>();
       let expecting: string | undefined;
+      let positionalCount = 0;
+      const checkPort = (value: string) => {
+        if (!/^\d+$/.test(value) || Number(value) > 65535) {
+          fail("forms serve: --port must be a decimal integer in [0, 65535]");
+        }
+      };
       for (const token of process.argv.slice(2)) {
         if (expecting !== undefined) {
           if (token.startsWith("--")) {
             fail(`forms serve: --${expecting} requires a value`);
           }
-          if (expecting === "port" && !/^\d+$/.test(token)) {
-            fail("forms serve: --port must be a decimal integer in [0, 65535]");
-          }
+          if (expecting === "port") checkPort(token);
           expecting = undefined;
           continue;
         }
@@ -697,17 +703,28 @@ async function main(): Promise<void> {
           const eq = body.indexOf("=");
           const name = eq >= 0 ? body.slice(0, eq) : body;
           if (!allowed.has(name)) fail("forms serve: unknown flag");
+          if (singletons.has(name)) {
+            if (seen.has(name)) fail("forms serve: duplicate flag");
+            seen.add(name);
+          }
           if (eq >= 0) {
             const value = body.slice(eq + 1);
             if (value === "") fail(`forms serve: --${name} requires a value`);
-            if (name === "port" && !/^\d+$/.test(value)) {
-              fail("forms serve: --port must be a decimal integer in [0, 65535]");
-            }
+            if (name === "port") checkPort(value);
           } else {
             expecting = name;
           }
-        } else if (token !== "forms" && token !== "serve") {
-          fail("forms serve: unexpected argument");
+        } else {
+          positionalCount++;
+          if (positionalCount === 1 && token !== "forms") {
+            fail("forms serve: unexpected argument");
+          }
+          if (positionalCount === 2 && token !== "serve") {
+            fail("forms serve: unexpected argument");
+          }
+          if (positionalCount > 2) {
+            fail("forms serve: unexpected argument");
+          }
         }
       }
       if (expecting !== undefined) {

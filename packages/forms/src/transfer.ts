@@ -397,6 +397,7 @@ export interface ExportCandidateInputs {
   readonly devices?: readonly {
     readonly deviceId?: string | undefined;
     readonly origin: "local" | "imported" | "unknown";
+    readonly sourceDeviceId?: string | undefined;
   }[];
 }
 

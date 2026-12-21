@@ -609,8 +609,16 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             return fallback;
           }
         };
-        const deviceId = current.store.deviceId(tx);
-        const { plans, invalidPlanVersionIds } = lenientPlans(tx);
+        const deviceId = guarded(
+          ["identity", "ingest"],
+          () => current.store.deviceId(tx) ?? undefined,
+          undefined,
+        );
+        const { plans, invalidPlanVersionIds } = guarded(
+          "identity",
+          () => lenientPlans(tx),
+          { plans: [] as Plan[], invalidPlanVersionIds: [] as string[], invalidPriceVersionIds: [] as string[], invalidKindVersionIds: [] as string[] },
+        );
         const ingestRow = deviceId !== undefined
           ? guarded("ingest", () => tx.queryOne(
               `SELECT cursor_rowid, updated_watermark_ms, last_full_resync_at, updated_at
@@ -844,15 +852,15 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           priceGenerations: guarded("generations", () => queryAll(tx,
             "SELECT algo_version AS stamp, COUNT(*) AS c FROM msg_cost GROUP BY algo_version ORDER BY stamp",
           ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })), [] as StatusReadInputs["priceGenerations"]),
-          revisionsCount: safeCount(
-            queryAll(tx, "SELECT COUNT(*) AS c FROM src_message_revision")[0]?.["c"]),
+          revisionsCount: guarded("counts", () => safeCount(
+            queryAll(tx, "SELECT COUNT(*) AS c FROM src_message_revision")[0]?.["c"]), 0),
           facts: factsList,
           factsFailed,
           unpricedByProvider: [...unpricedAgg.entries()]
             .map(([providerId, count]) => ({ providerId, count }))
             .sort((a, b) => a.providerId.localeCompare(b.providerId)),
-          pricingAttempts: safeCount(
-            queryAll(tx, "SELECT COUNT(*) AS c FROM pricing_attempt")[0]?.["c"]),
+          pricingAttempts: guarded("counts", () => safeCount(
+            queryAll(tx, "SELECT COUNT(*) AS c FROM pricing_attempt")[0]?.["c"]), 0),
           devices: [...deviceMap.values()]
             .sort((a, b) => String(a.deviceId).localeCompare(String(b.deviceId))),
           unattributedActivity,
@@ -980,7 +988,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
              SELECT device_id FROM src_message_revision
              UNION SELECT device_id FROM model_outcome
              UNION SELECT device_id FROM launch
-           ) WHERE device_id IS NOT NULL AND device_id <> '' LIMIT 1000`,
+           ) WHERE device_id IS NOT NULL AND device_id <> ''`,
         ).flatMap((r) => {
           const id = r["device_id"];
           return typeof id === "string" && id !== "" ? [id] : [];
@@ -1000,6 +1008,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
               deviceId: id,
               origin: (deviceId !== undefined && id === deviceId
                 ? "local" : "imported") as "local" | "imported",
+              ...(deviceId === undefined || id !== deviceId ? { sourceDeviceId: id } : {}),
             })),
             ...(hasUnattributed ? [{ origin: "unknown" as const }] : []),
           ],

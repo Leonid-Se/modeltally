@@ -268,7 +268,7 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       // time), not inside the dated privacy classification.
       assert.deepEqual(card.env.data.recommendation.data.demotionReasons,
         ["untagged_requires_explicit_default"]);
-      assert.deepEqual(card.env.data.privacy.data.demotionReasons, []);
+      assert.equal(card.env.data.privacy.data.demotionReasons, undefined);
 
       const beforeAll = await getJson(plain.started.origin,
         `/api/v1/models/opencode-go/model-a?asOf=${new Date(T0 - DAY).toISOString()}`);
@@ -630,6 +630,68 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       const counts = await getJson(started.origin, "/api/v1/status?section=counts");
       assert.equal(counts.env.completeness, "unknown");
       assert.equal(counts.env.error.code, "internal_error");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("counts read failure does not hide catalog/observations/sidecar (Terra major 2)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    // Drop after opening (as in Terra's repro): the already-open
+    // read-only connection must isolate the failure to counts.
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute("DROP TABLE pricing_attempt", []);
+      });
+    } finally {
+      opened.database.close();
+    }
+    try {
+      const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
+      assert.equal(catalog.status, 200);
+      assert.equal(catalog.env.data.result.completeness, "known");
+      const observations = await getJson(started.origin, "/api/v1/status?section=observations");
+      assert.equal(observations.status, 200);
+      assert.ok(observations.env.data.result.data !== undefined);
+      const counts = await getJson(started.origin, "/api/v1/status?section=counts");
+      assert.equal(counts.env.completeness, "unknown");
+      assert.equal(counts.env.error.code, "internal_error");
+      const sidecar = await getJson(started.origin, "/api/v1/status?section=sidecar");
+      assert.equal(sidecar.env.data.result.completeness, "known");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("plan read failure does not hide catalog/observations (Sol major 6)", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    seedMain(sidecarPath);
+    const { started, readPort } = await startForms(sidecarPath);
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        tx.execute("DROP TABLE plan_version", []);
+      });
+    } finally {
+      opened.database.close();
+    }
+    try {
+      const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
+      assert.equal(catalog.status, 200);
+      assert.equal(catalog.env.data.result.completeness, "known");
+      const observations = await getJson(started.origin, "/api/v1/status?section=observations");
+      assert.equal(observations.status, 200);
+      assert.ok(observations.env.data.result.data !== undefined);
+      const identity = await getJson(started.origin, "/api/v1/status?section=identity");
+      assert.equal(identity.env.completeness, "unknown");
+      assert.equal(identity.env.error.code, "internal_error");
     } finally {
       await started.close();
       readPort.close();

@@ -581,6 +581,34 @@ describe("forms CLI group rejects before opening any database (blocker)", () => 
     }
   });
 
+  test("duplicate singleton flags, out-of-range port first wins, extra positionals rejected (Sol major 1)", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const sourcePath = join(root, "opencode.db");
+    makeSidecar(sidecarPath);
+    makeSource(sourcePath);
+    const before = fileDigest(sidecarPath);
+    const base = ["forms", "serve", "--sidecar", sidecarPath, "--db", sourcePath];
+    // Duplicate singleton (second --port=0 must not rescue the first).
+    let r = runCli([...base, "--port=65536", "--port=0"]);
+    assert.equal(r.status, 1);
+    assert.match(`${r.stdout}${r.stderr}`, /--port/);
+    r = runCli([...base, "--port=1", "--port=2"]);
+    assert.equal(r.status, 1);
+    assert.match(`${r.stdout}${r.stderr}`, /duplicate/);
+    // Extra positionals in any order are rejected up front.
+    r = runCli(["forms", "serve", "extra", "--sidecar", sidecarPath, "--db", sourcePath]);
+    assert.equal(r.status, 1);
+    r = runCli(["serve", "forms", "--sidecar", sidecarPath, "--db", sourcePath]);
+    assert.equal(r.status, 1);
+    // Port range is validated BEFORE config loading: an invalid
+    // port with a missing config reports the port, not the config.
+    r = runCli([...base, "--config", join(root, "missing.jsonc"), "--port=99999"]);
+    assert.equal(r.status, 1);
+    assert.match(`${r.stdout}${r.stderr}`, /--port/);
+    assert.deepEqual(fileDigest(sidecarPath), before);
+  });
+
   test("typo subcommand creates nothing and leaves an existing WAL sidecar untouched", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

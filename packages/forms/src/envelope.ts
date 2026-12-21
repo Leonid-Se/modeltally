@@ -308,6 +308,8 @@ const FIELD_UNIT_EXPECTATIONS: Readonly<Record<string, string>> = {
   usedSharePercent: "percent_scaled",
   capUsedPercent: "percent_scaled",
   successRate: "percent_scaled",
+  capPercent: "percent_scaled",
+  rate: "list_USD_micros_per_million",
   denominator: "go_denominator_USD_micros",
   price: "subscription_USD_micros_per_month",
   eraPrice: "subscription_USD_micros_per_month",
@@ -324,17 +326,20 @@ function scanAmounts(v: unknown, out: boolean[]): void {
   // negative numbers, signed strings, or null.
   for (const [key, value] of Object.entries(v)) {
     if (COUNT_KEYS.has(key) && value !== undefined &&
-        (typeof value === "string" || typeof value === "number" || value === null)) {
+        (typeof value === "string" || typeof value === "number" ||
+         typeof value === "boolean" || value === null)) {
       out.push(typeof value === "string" && SCALED_INT_RE.test(value));
     }
   }
   // Amount fields have exactly one expected unit each (G1): a
   // Percent in an ExactCost field (or vice versa) is invalid even
-  // though both are {unit,value} shapes.
+  // though both are {unit,value} shapes. Present-but-misshapen
+  // values (number, unit-less object, null) are invalid too —
+  // the check is not skipped just because the shape is wrong.
   for (const [key, value] of Object.entries(v)) {
     const expected = FIELD_UNIT_EXPECTATIONS[key];
-    if (expected !== undefined && isRecord(value) && "unit" in value) {
-      out.push(value["unit"] === expected);
+    if (expected !== undefined && value !== undefined) {
+      out.push(isRecord(value) && value["unit"] === expected && validAmount(value));
     }
   }
   // A fact line's rate must be denominated in the line's own unit.

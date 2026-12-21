@@ -206,6 +206,20 @@ describe("forms message table", () => {
     assert.equal(validateViewEnvelope(knownSection({
       amount: { unit: "exact_scaled_usd", value: "100" },
     }, OPTS)), true);
+    // Misshapen typed fields are rejected, not skipped.
+    assert.equal(validateViewEnvelope(knownSection({ amount: 7 }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ amount: { value: "4" } }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ count: true }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ total: true }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ share: null }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({ amount: null }, OPTS)), false);
+    // Percent shape in a ListRate field (and valid rate passes).
+    assert.equal(validateViewEnvelope(knownSection({
+      rate: { unit: "percent_scaled", value: "100" },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      rate: { unit: "list_USD_micros_per_million", perUnit: "tokens", value: "100" },
+    }, OPTS)), true);
   });
 
   test("builders refuse unregistered code/param combinations", () => {

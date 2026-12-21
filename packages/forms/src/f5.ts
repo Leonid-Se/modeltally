@@ -522,7 +522,7 @@ function buildCountsSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<CountsStatusData> {
-  if (inputs.factsFailed) {
+  if (inputs.factsFailed || inputs.failedSections.includes("counts")) {
     return unknownSection([makeUnknown("counts", "request_failed")], {
       ...opts(nowMs),
       error: makeError("internal_error"),

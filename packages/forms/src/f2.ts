@@ -359,7 +359,6 @@ function buildPrivacy(
   provider: string,
   model: string,
   selected: readonly CatalogSnapshot[],
-  demotionReasons: readonly string[],
 ): Section<ModelPrivacyView> {
   const classification: PrivacyClassification =
     privacyAttributesConsensus(selected, provider, model);
@@ -399,7 +398,6 @@ function buildPrivacy(
       ? { limitedRegions: classification.limitedRegions } : {}),
     appliedLevel: applied.level,
     policySource: source,
-    demotionReasons: [...demotionReasons],
     provenance,
   };
   return knownSection(data, opts(nowMs, asOfMs, {
@@ -646,7 +644,7 @@ export function buildModelCard(
   // Demotion reasons are read-time policy outcomes of the CURRENT
   // recommendation, not of the dated privacy classification: the
   // privacy section stays purely classifier+policy-level.
-  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected, []);
+  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected);
   const hostAllowed = knownSection({ status: "unreported" as const }, opts(nowMs, nowMs, {
     provenance: { sourceKinds: ["sidecar"] },
   }));

@@ -764,8 +764,6 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
             <dd>{privacy()?.data?.limitedRegions === undefined ? "unknown" : privacy()?.data?.limitedRegions ? "yes" : "no"}</dd>
             <dt>Applied level (today's policy)</dt><dd>{privacy()?.data?.appliedLevel}</dd>
             <dt>Policy source</dt><dd>{privacy()?.data?.policySource}</dd>
-            <dt>Demotion reasons</dt>
-            <dd>{(privacy()?.data?.demotionReasons ?? []).join(", ") || "none"}</dd>
             <dt>Provenance</dt><dd><ProvenanceSummary provenance={privacy()?.provenance} /></dd>
           </dl>
         </Show>

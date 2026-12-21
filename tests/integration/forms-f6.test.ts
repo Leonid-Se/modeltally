@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON envelope navigation in tests */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -604,5 +605,22 @@ describe("F6 transfer preview and report", () => {
     assert.equal(loaded[0]?.errorCode, undefined);
     assert.equal(loaded[0]?.preview?.cursor, "7");
     assert.equal(existsSync(path), true);
+  });
+
+  // Sol minor 9: a FIFO must not hang startup. POSIX-only (Windows
+  // has no FIFOs; there the non-blocking open is verified statically
+  // and non-regular files classify via fstat as unreadable).
+  test("FIFO artifact does not hang and classifies unreadable (POSIX)", { skip: process.platform === "win32" }, () => {
+    const root = tmpRoot();
+    const fifoPath = join(root, "pipe.json");
+    try {
+      execFileSync("mkfifo", [fifoPath], { timeout: 10_000 });
+    } catch {
+      return; // mkfifo unavailable in this environment: covered on POSIX CI.
+    }
+    const startedAt = Date.now();
+    const loaded = loadArtifacts([{ id: "fifo1", kind: "envelope", path: fifoPath }]);
+    assert.ok(Date.now() - startedAt < 10_000, "must not block on FIFO open");
+    assert.equal(loaded[0]?.errorCode, "artifact_unreadable");
   });
 });

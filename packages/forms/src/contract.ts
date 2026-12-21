@@ -486,7 +486,9 @@ export interface ModelPrivacyView {
   readonly limitedRegions?: boolean;
   readonly appliedLevel: "advise" | "shadow" | "deny";
   readonly policySource: "builtin" | "owner" | "unknown";
-  readonly demotionReasons: readonly string[];
+  // Demotion reasons are read-time outcomes of the CURRENT
+  // recommendation (ModelRecommendationView), never of this dated
+  // classification — intentionally absent here.
   readonly provenance: Provenance;
 }
 export interface ModelRecommendationView {

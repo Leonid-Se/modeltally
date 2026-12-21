@@ -239,7 +239,10 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       resetsByKey[key] = row.resetsAtMs;
     }
   }
-  const devices = devicesInfo(inputs.facts.map((f) => f.deviceId), inputs.deviceId);
+  const devices = devicesInfo(
+    [...inputs.facts.map((f) => f.deviceId), ...(inputs.unpricedFacts ?? []).map((u) => u.deviceId)],
+    inputs.deviceId,
+  );
   const accountCoverage = {
     scope: "account" as const,
     devicesIncluded: devices.devicesIncluded,
@@ -343,8 +346,11 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
     for (const spec of specs) {
       if (residualKeys.has(spec.key)) continue;
       const info = computedByKey.get(spec.key);
-      if (info === undefined || info.contributors === 0) continue;
+      if (info === undefined) continue;
+      // Missing contributors count even when nothing computable
+      // exists in the window (unpriced-only windows are partial).
       if (info.missing > 0) anyMissing = true;
+      if (info.contributors === 0) continue;
       rows.push({
         accountScope: "opencode-go",
         windowKey: spec.key,
@@ -359,7 +365,12 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       : [];
     const reconOpts: EnvelopeOptions = {
       ...sectionOpts(nowMs, {
-        provenance: { ...provenanceForFacts(inputs.facts, inputs.snapshots, inputs.deviceId), sourceKinds: ["sidecar", "go"] },
+        provenance: {
+          ...provenanceForFacts(inputs.facts, inputs.snapshots, inputs.deviceId),
+          // Same priced+unpriced population as coverage above.
+          devices: devices.entries,
+          sourceKinds: ["sidecar", "go"],
+        },
         coverage: accountCoverage,
         notices: reconNotices,
         freshness: "unknown",

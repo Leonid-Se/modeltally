@@ -102,6 +102,39 @@ describe("reconciliation failure shape", () => {
     assert.equal(env.data?.windows.completeness, "known");
     assert.equal(env.completeness, "partial");
   });
+
+  test("unpriced-only window without observation is partial, devices from unpriced population (Sol major 2)", () => {
+    const MONTH = 30 * 24 * 3_600_000;
+    const plans: Plan[] = [{
+      id: "plan-unit-2" as never,
+      providerId: "opencode-go",
+      tierKey: "go",
+      versions: [{
+        id: "pv-unit-2" as never,
+        version: 1,
+        monthlyPriceUsdMicros: 1_000_000n as never,
+        effectiveFromMs: 0,
+        windows: [{ key: "monthly", kind: "fixed", lengthMs: MONTH, anchorMs: 0, capPercent: 100 }],
+        tierKey: "go",
+      }],
+    }];
+    const inputs: ReportInputs = {
+      facts: [], snapshots: [], plans, residuals: [], deviceId: "device-unit-1",
+      unpricedFacts: [{
+        revisionId: "rev-unpriced-1", deviceId: "device-unit-2",
+        providerId: "opencode-go", modelId: "model-a", timestampMs: NOW - 1000,
+      }],
+      unpricedTruncated: false,
+    } as never;
+    const env = buildQuota(NOW, inputs);
+    const recon = env.data?.reconciliation;
+    assert.equal(recon?.completeness, "partial");
+    assert.ok(recon?.unknown?.some((u) => u.code === "share" && u.reason === "insufficient_evidence"));
+    assert.equal((recon?.data ?? []).some((r) => r.status === "computed_only"), false);
+    assert.ok(recon?.coverage?.devicesIncluded.includes("device-unit-2"));
+    assert.ok(recon?.provenance.devices?.some(
+      (d) => d.deviceId === "device-unit-2" && d.origin === "imported"));
+  });
 });
 
 describe("aggregate provenance factIds cap", () => {

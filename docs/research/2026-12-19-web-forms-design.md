@@ -1425,7 +1425,6 @@ interface ModelPrivacyView {
   readonly limitedRegions?: boolean;
   readonly appliedLevel: "advise" | "shadow" | "deny";
   readonly policySource: "builtin" | "owner" | "unknown";
-  readonly demotionReasons: readonly string[];
   readonly provenance: Provenance;
 }
 interface ModelRecommendationView {

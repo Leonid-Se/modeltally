@@ -688,6 +688,27 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       assert.equal(r.body.includes("SECRET_TOKEN_XYZ"), false);
       assert.equal(r.body.includes("secretPathField"), false);
       assert.equal(r.body.includes("/home/"), false);
+
+      // scope.sourceKind is the same closed enum (Terra major 1):
+      // a token-shaped unknown is invalid, never echoed.
+      const opened2 = openSidecar(sidecarPath, { create: true });
+      try {
+        opened2.database.transaction((tx) => {
+          opened2.store.insertRuleAssertion(tx, {
+            id: "rule-hostile-scope1", category: "multiplier",
+            scopeJson: JSON.stringify({ providerId: "opencode-go", sourceKind: "secret_password_abc" }),
+            valueJson: JSON.stringify({ factorScaled: 10_000 }),
+            recordedAtMs: T0, acceptedAtMs: T0,
+            ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+            evidenceJson: "[]", status: "active",
+          } as never);
+        });
+      } finally {
+        opened2.database.close();
+      }
+      const scoped = await getJson(started.origin, "/api/v1/rules/rule-hostile-scope1");
+      assert.equal(scoped.env.data.format, "invalid");
+      assert.equal(scoped.body.includes("secret_password_abc"), false);
     } finally {
       await started.close();
       readPort.close();
@@ -752,6 +773,70 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     // (falsely "applied") override row.
     assert.ok(rows.some((r) => r.source === "missing" && r.model === "model-a"));
     assert.equal(rows.filter((r) => r.source === "episode_override").length, 1);
+  });
+
+  test("fallback/partial facts never claim an applied denominator (Terra minor)", () => {
+    const plansFb = [{
+      id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: PV1, version: 1, monthlyPriceUsdMicros: 1_000_000n as never,
+        effectiveFromMs: T0, kind: "subscription", tierKey: "go", windows: [],
+        denominatorsByModelUsdMicros: { "model-a": 2_000_000n },
+      }],
+    }] as never;
+    const env = buildPlan(NOW, unitInputs({
+      facts: [
+        unitFact({ planVersionId: PV1, pricingBasis: "fallback_assumption" }),
+        unitFact({
+          revisionId: "rev-fb-p", factId: "fact-fbp00001", messageId: "msg-fbp",
+          planVersionId: PV1, completeness: "partial", exactScaledUsd: undefined,
+          knownExactScaledUsd: 5_000_000_000n, timestampMs: T0 + 2000,
+        }),
+      ],
+      plans: plansFb,
+    }), { kind: "ok", asOfMs: NOW });
+    const rows = env.data?.denominators.data ?? [];
+    assert.equal(rows.some((r) => r.source === "episode_override"), false);
+    assert.equal(rows.some((r) => r.denominator !== undefined), false);
+  });
+
+  test("slash alias denominator row resolves like the core; unpriced makes eras partial (Sol majors 4-5)", () => {
+    const snapSlash = {
+      id: "snap-go-0001", sourceKind: "go", sourceUrl: "https://example.invalid/x",
+      fetchedAtMs: T0, contentHash: "h",
+      models: [{
+        providerId: "opencode-go", modelId: "model-a", aliases: ["vendor/model-a"],
+        rates: [{
+          kind: "input", unit: "tokens",
+          usdMicrosPerMillionTokens: 1_000_000n, tierMinContextTokens: 0,
+        }],
+        goMonthlyUsageUsdMicros: { go: 10_000_000n },
+        timeMultipliers: [],
+      }],
+    } as never;
+    const plansSlash = [{
+      id: PLAN_ID, providerId: "opencode-go", tierKey: "go",
+      versions: [{
+        id: PV1, version: 1, monthlyPriceUsdMicros: 1_000_000n as never,
+        effectiveFromMs: T0, kind: "subscription", tierKey: "go", windows: [],
+      }],
+    }] as never;
+    const env = buildPlan(NOW, unitInputs({
+      facts: [unitFact({
+        modelId: "vendor/model-a", planVersionId: PV1,
+      })],
+      snapshots: [snapSlash],
+      plans: plansSlash,
+      unpricedFacts: [{ providerId: "opencode-go", timestampMs: T0 + 5000 }],
+      unpricedTruncated: false,
+    }), { kind: "ok", asOfMs: NOW });
+    const rows = env.data?.denominators.data ?? [];
+    const slashRow = rows.find((r) => r.model === "vendor/model-a");
+    assert.ok(slashRow !== undefined, "slash-alias fact must produce a denominator row");
+    assert.equal(slashRow.source, "catalog_snapshot");
+    assert.equal(slashRow.denominator?.value, "10000000");
+    // Known unpriced revision (no truncation) still makes eras partial.
+    assert.equal(env.data?.eras.completeness, "partial");
   });
 
   test("eras: rounded micros are never repackaged as exact; partial facts make eras partial", () => {
@@ -834,6 +919,12 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
         rawRule("rule-m6-b", { providerId: "prov-b" }, 20_000);
         rawRule("rule-m7-a", { providerId: "prov-m7", modelId: "model-m7" }, 10_000);
         rawRule("rule-m7-b", { providerId: "prov-m7", sourceKind: "go" }, 20_000);
+        // Lone conditional rule: applicability needs pricing inputs
+        // this projection lacks, so conflict is unknown even alone.
+        rule("rule-m8-lone", "model-m8", {
+          factorScaled: 10_000,
+          when: { op: "eq", field: "contextTokens", value: 100_000 },
+        });
       });
     } finally {
       opened.database.close();
@@ -857,6 +948,7 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       assert.equal(early.get("rule-m5-specific")?.conflict, true);
       assert.equal(early.get("rule-m6-a")?.conflict, false);
       assert.equal(early.get("rule-m6-b")?.conflict, false);
+      assert.equal(early.get("rule-m8-lone")?.conflict, null);
       assert.equal(early.get("rule-m7-a")?.conflict, true);
       assert.equal(early.get("rule-m7-b")?.conflict, true);
       const late = await at(T0 + 20 * DAY);
