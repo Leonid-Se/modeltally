@@ -85,9 +85,14 @@ function parseScopeView(rule: RuleAssertionInput): RuleScopeView | undefined {
 const PREDICATE_FIELDS = new Set(["providerId", "modelId", "sourceKind", "contextTokens"]);
 const SECRET_SHAPED_RE = /secret|password|passwd|api[_-]?key|cookie|bearer/i;
 
+const SOURCE_KINDS = new Set(["go", "zen", "modelsdev"]);
+
 function predicateStringValue(field: string, value: string): string | undefined {
   if (!PREDICATE_FIELDS.has(field)) return undefined;
   if (field === "contextTokens") return undefined;
+  // sourceKind is a closed catalog-source enum, not a free token:
+  // token-shaped unknowns (secret_password_abc) must not pass.
+  if (field === "sourceKind") return SOURCE_KINDS.has(value) ? value : undefined;
   if (SECRET_SHAPED_RE.test(value)) return undefined;
   return safeToken(value);
 }
@@ -215,12 +220,25 @@ function ruleFormatOf(rule: RuleAssertionInput): RuleDetailData["format"] {
   return "modeltally.tariff-rule.v1";
 }
 
-function canonicalScopeKey(rule: RuleAssertionInput): string {
-  const scope = parseScopeView(rule);
-  if (scope !== undefined) {
-    return `scope:${scope.providerId ?? ""}\u0000${scope.modelId ?? ""}\u0000${scope.sourceKind ?? ""}`;
+/**
+ * Scope overlap by core matching semantics: a rule matches a model
+ * when each present scope field equals the model's value. Two
+ * scopes overlap when no present field disagrees — a provider-wide
+ * rule and a model-specific rule for that provider both apply to
+ * the model, so their values can conflict there. Unparseable
+ * scopes yield undefined (unknown overlap).
+ */
+function scopesOverlap(
+  a: RuleScopeView | undefined,
+  b: RuleScopeView | undefined,
+): boolean | undefined {
+  if (a === undefined || b === undefined) return undefined;
+  for (const key of ["providerId", "modelId", "sourceKind"] as const) {
+    const av = a[key];
+    const bv = b[key];
+    if (av !== undefined && bv !== undefined && av !== bv) return false;
   }
-  return `raw:${rule.scopeJson ?? ""}`;
+  return true;
 }
 function inEffectAt(rule: RuleAssertionInput, asOfMs: number): boolean | null {
   const from = rule.effectiveFromMs;
@@ -273,7 +291,7 @@ export function derivedStatesOf(
   if (inEffect !== true) {
     conflict = inEffect === false ? false : null;
   } else if (!superseded) {
-    const myScope = canonicalScopeKey(rule);
+    const myScope = parseScopeView(rule);
     const myStored = storedStatusOf(rule);
     const mineValid = ruleFormatOf(rule) === "modeltally.tariff-rule.v1";
     const myParsed = mineValid ? parseValueView(rule) : undefined;
@@ -285,7 +303,12 @@ export function derivedStatesOf(
       if (!safeMs(other.acceptedAtMs) || other.acceptedAtMs > asOfMs) continue;
       if (supersededByAsOf(other.id)) continue;
       if (inEffectAt(other, asOfMs) !== true) continue;
-      if (canonicalScopeKey(other) !== myScope) continue;
+      const overlap = scopesOverlap(myScope, parseScopeView(other));
+      if (overlap === undefined) {
+        conflict = null;
+        continue;
+      }
+      if (!overlap) continue;
       // A conflicting value at equal authority makes the resolution
       // unknown; a differently-authoritative assertion does not.
       if (storedStatusOf(other) !== myStored) continue;

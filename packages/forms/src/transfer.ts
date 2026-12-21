@@ -10,7 +10,7 @@
 // checksum verification — then, and only then, a known preview.
 
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import { extname } from "node:path";
 import {
   countOf, isArtifactId, isOpaqueId,
@@ -317,13 +317,19 @@ export function loadArtifacts(
   return selections.map((sel): LoadedArtifact => {
     const base = { id: sel.id, kind: sel.kind, label: ARTIFACT_LABELS[sel.kind] };
     // One open descriptor per artifact: stat, size cap and content
-    // all come from the same fd (no stat/read race), and every
-    // per-file failure — including a validation throw — is isolated
+    // all come from the same fd (no stat/read race). The open is
+    // non-blocking where supported so a FIFO cannot hang startup;
+    // I/O failures classify as unreadable, content failures as
+    // invalid — never conflated. Every per-file failure is isolated
     // to this artifact's safe error code so startup never falls.
     let fd: number | undefined;
+    let text: string;
     try {
       try {
-        fd = openSync(sel.path, "r");
+        fd = openSync(
+          sel.path,
+          fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+        );
       } catch (err) {
         const code = (err as { code?: unknown }).code;
         return {
@@ -331,7 +337,12 @@ export function loadArtifacts(
           errorCode: code === "ENOENT" ? "artifact_missing" : "artifact_unreadable",
         };
       }
-      const stat = fstatSync(fd);
+      let stat;
+      try {
+        stat = fstatSync(fd);
+      } catch {
+        return { ...base, errorCode: "artifact_unreadable" };
+      }
       if (!stat.isFile()) return { ...base, errorCode: "artifact_unreadable" };
       if (extname(sel.path).toLowerCase() !== ".json") {
         return { ...base, errorCode: "artifact_invalid" };
@@ -342,16 +353,26 @@ export function loadArtifacts(
       const chunks: Buffer[] = [];
       let total = 0;
       const buffer = Buffer.alloc(64 * 1024);
-      for (;;) {
-        const read = readSync(fd, buffer, 0, buffer.length, null);
-        if (read === 0) break;
-        total += read;
-        if (total > ARTIFACT_MAX_BYTES) {
-          return { ...base, errorCode: "artifact_invalid" };
+      try {
+        for (;;) {
+          const read = readSync(fd, buffer, 0, buffer.length, null);
+          if (read === 0) break;
+          total += read;
+          if (total > ARTIFACT_MAX_BYTES) {
+            return { ...base, errorCode: "artifact_invalid" };
+          }
+          chunks.push(Buffer.from(buffer.subarray(0, read)));
         }
-        chunks.push(Buffer.from(buffer.subarray(0, read)));
+      } catch {
+        return { ...base, errorCode: "artifact_unreadable" };
       }
-      const text = Buffer.concat(chunks).toString("utf8");
+      text = Buffer.concat(chunks).toString("utf8");
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* already closed */ }
+      }
+    }
+    try {
       if (sel.kind === "envelope") {
         const result = validateEnvelopeText(text);
         return result.ok
@@ -361,13 +382,9 @@ export function loadArtifacts(
       const result = validateReportText(text);
       return result.ok
         ? { ...base, report: result.view, reportDroppedFields: result.droppedFields }
-        : { ...base, errorCode: result.code };
+        : { ...base, errorCode: "artifact_invalid" };
     } catch {
       return { ...base, errorCode: "artifact_invalid" };
-    } finally {
-      if (fd !== undefined) {
-        try { closeSync(fd); } catch { /* already closed */ }
-      }
     }
   });
 }

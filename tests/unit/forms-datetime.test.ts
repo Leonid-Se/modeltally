@@ -56,6 +56,17 @@ describe("spend filter datetime conversion", () => {
   // when dateStyle/timeStyle combine with timeZoneName in one Intl
   // call; that throw during render froze every view on Loading.
   // formatLocalWithZone must never throw and must keep the zone.
+  test("millisecond instants survive the wall-input round trip exactly", () => {
+    const wall = isoToWallInput("2026-01-15T12:00:00.500Z", 0);
+    assert.equal(wall, "2026-01-15T12:00:00.500");
+    assert.equal(
+      parseIsoTimestampMs(wallTimeToIso(wall, 0)),
+      Date.UTC(2026, 0, 15, 12, 0, 0, 500),
+    );
+    // Out-of-Date-range values never throw in the formatter.
+    assert.equal(formatLocalWithZone(9_000_000_000_000_000), "9000000000000000");
+  });
+
   test("formatLocalWithZone never throws in V8 and keeps date, time and zone", () => {
     for (const ms of [0, Date.UTC(2026, 0, 15, 12), Date.UTC(2026, 6, 1, 23, 59, 59)]) {
       const rendered = formatLocalWithZone(ms);

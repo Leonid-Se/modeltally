@@ -114,19 +114,19 @@ describe("forms message table", () => {
 
   test("amount validation rejects numeric values, missing allowance metadata and extra fields", () => {
     const valid = (data: unknown) => validateViewEnvelope(knownSection(data, OPTS));
-    assert.equal(valid({ amount: { unit: "exact_scaled_usd", value: "42" } }), true);
-    assert.equal(valid({ amount: { unit: "percent_scaled", value: 42 } }), false);
-    assert.equal(valid({ amount: { unit: "exact_scaled_usd", value: "42", perUnit: "tokens" } }), false);
-    assert.equal(valid({ amount: { unit: "list_USD_micros_per_million", value: "42" } }), false);
-    assert.equal(valid({ amount: { unit: "list_USD_micros_per_million", perUnit: "bogus", value: "42" } }), false);
-    assert.equal(valid({ amount: { unit: "list_USD_micros_per_million", perUnit: "tokens", value: "42" } }), true);
-    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "tokens" } }), false);
-    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", quantityUnit: "tokens", kind: "input" } }), false);
-    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", kind: "input" } }), false);
-    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "tokens", kind: "input" } }), true);
-    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "plan_points", kind: "input" } }), false);
-    assert.equal(valid({ amount: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "plan_points" } }), true);
-    assert.equal(valid({ amount: { unit: "percent_scaled", value: "-1" } }), false);
+    assert.equal(valid({ amt: { unit: "exact_scaled_usd", value: "42" } }), true);
+    assert.equal(valid({ amt: { unit: "percent_scaled", value: 42 } }), false);
+    assert.equal(valid({ amt: { unit: "exact_scaled_usd", value: "42", perUnit: "tokens" } }), false);
+    assert.equal(valid({ amt: { unit: "list_USD_micros_per_million", value: "42" } }), false);
+    assert.equal(valid({ amt: { unit: "list_USD_micros_per_million", perUnit: "bogus", value: "42" } }), false);
+    assert.equal(valid({ amt: { unit: "list_USD_micros_per_million", perUnit: "tokens", value: "42" } }), true);
+    assert.equal(valid({ amt: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "tokens" } }), false);
+    assert.equal(valid({ amt: { unit: "allowance_units", value: "5", quantityUnit: "tokens", kind: "input" } }), false);
+    assert.equal(valid({ amt: { unit: "allowance_units", value: "5", planVersionId: "pv1", kind: "input" } }), false);
+    assert.equal(valid({ amt: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "tokens", kind: "input" } }), true);
+    assert.equal(valid({ amt: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "plan_points", kind: "input" } }), false);
+    assert.equal(valid({ amt: { unit: "allowance_units", value: "5", planVersionId: "pv1", quantityUnit: "plan_points" } }), true);
+    assert.equal(valid({ amt: { unit: "percent_scaled", value: "-1" } }), false);
   });
 
   test("aggregate freshness is consistent: uniform passes through, stale dominates, mixed is unknown", () => {
@@ -191,6 +191,21 @@ describe("forms message table", () => {
     assert.equal(validateViewEnvelope(knownSection({ inner: innerBad }, OPTS)), false);
     const innerGood = knownSection({ a: 1 }, OPTS);
     assert.equal(validateViewEnvelope(knownSection({ inner: innerGood }, OPTS)), true);
+    // Null counts and wrong-major nested envelopes are rejected.
+    assert.equal(validateViewEnvelope(knownSection({ total: null }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      inner: { ...knownSection({ a: 1 }, OPTS), v: 2 },
+    }, OPTS)), false);
+    // A Percent shape in an ExactCost field (and vice versa).
+    assert.equal(validateViewEnvelope(knownSection({
+      amount: { unit: "percent_scaled", value: "100" },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      share: { unit: "exact_scaled_usd", value: "100" },
+    }, OPTS)), false);
+    assert.equal(validateViewEnvelope(knownSection({
+      amount: { unit: "exact_scaled_usd", value: "100" },
+    }, OPTS)), true);
   });
 
   test("builders refuse unregistered code/param combinations", () => {

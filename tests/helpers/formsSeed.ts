@@ -352,4 +352,3 @@ export const FORBIDDEN = [
 export function assertNoSecrets(body: string): void {
   for (const s of FORBIDDEN) assert.equal(body.includes(s), false, `leaked ${s}`);
 }
-

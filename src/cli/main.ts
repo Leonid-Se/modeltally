@@ -675,9 +675,55 @@ async function main(): Promise<void> {
   }
 
   if (command === "forms" && sub === "serve") {
-    const formsConfig = loadConfig(
-      flag(args, "config") || process.env["MODELTALLY_CONFIG"],
-    );
+    // Validate the whole launch argv before opening anything:
+    // unknown flags, missing values and non-decimal ports are
+    // rejected up front and never start the server.
+    {
+      const allowed = new Set(["config", "sidecar", "db", "port", "transfer", "report"]);
+      let expecting: string | undefined;
+      for (const token of process.argv.slice(2)) {
+        if (expecting !== undefined) {
+          if (token.startsWith("--")) {
+            fail(`forms serve: --${expecting} requires a value`);
+          }
+          if (expecting === "port" && !/^\d+$/.test(token)) {
+            fail("forms serve: --port must be a decimal integer in [0, 65535]");
+          }
+          expecting = undefined;
+          continue;
+        }
+        if (token.startsWith("--")) {
+          const body = token.slice(2);
+          const eq = body.indexOf("=");
+          const name = eq >= 0 ? body.slice(0, eq) : body;
+          if (!allowed.has(name)) fail("forms serve: unknown flag");
+          if (eq >= 0) {
+            const value = body.slice(eq + 1);
+            if (value === "") fail(`forms serve: --${name} requires a value`);
+            if (name === "port" && !/^\d+$/.test(value)) {
+              fail("forms serve: --port must be a decimal integer in [0, 65535]");
+            }
+          } else {
+            expecting = name;
+          }
+        } else if (token !== "forms" && token !== "serve") {
+          fail("forms serve: unexpected argument");
+        }
+      }
+      if (expecting !== undefined) {
+        fail(`forms serve: --${expecting} requires a value`);
+      }
+    }
+    // Config errors on this launch path stay generic: inner
+    // messages can embed config values and must not reach logs.
+    let formsConfig: ReturnType<typeof loadConfig>;
+    try {
+      formsConfig = loadConfig(
+        flag(args, "config") || process.env["MODELTALLY_CONFIG"],
+      );
+    } catch {
+      fail("forms serve: invalid config");
+    }
     const explicitDb = flag(args, "db") ?? formsConfig.paths?.opencodeDb ?? undefined;
     const resolvedForms = resolvePaths({
       ...(explicitDb !== undefined ? { explicitDbPath: explicitDb } : {}),

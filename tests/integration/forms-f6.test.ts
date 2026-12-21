@@ -324,6 +324,7 @@ describe("F6 transfer preview and report", () => {
       assert.ok(typeof view.payloadChecksum === "string" && /^[0-9a-f]{64}$/.test(view.payloadChecksum));
       assert.ok(view.counts.some((c: any) => c.entity === "msg_cost" && Number(c.count) >= 1));
       assert.ok(view.exportCommand.includes("modeltally export --out <file>"));
+      assert.ok(r.env.data.result.coverage.devicesIncluded.includes(DEVICE));
       assert.equal(view.exportCommand.includes(root), false);
       const afterEntries = readdirSync(root).sort();
       assert.deepEqual(afterEntries, beforeEntries);

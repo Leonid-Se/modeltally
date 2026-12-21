@@ -293,17 +293,48 @@ const COUNT_KEYS = new Set([
   "observerCommittedMarkerCap", "cursorRowid",
 ]);
 
+/** Field name -> the single amount unit that field may carry. */
+const FIELD_UNIT_EXPECTATIONS: Readonly<Record<string, string>> = {
+  amount: "exact_scaled_usd",
+  knownSubtotal: "exact_scaled_usd",
+  listUsdEquivalent: "exact_scaled_usd",
+  usedPercent: "percent_scaled",
+  computed: "percent_scaled",
+  reported: "percent_scaled",
+  share: "percent_scaled",
+  ownShare: "percent_scaled",
+  counterfactualShare: "percent_scaled",
+  computedShare: "percent_scaled",
+  usedSharePercent: "percent_scaled",
+  capUsedPercent: "percent_scaled",
+  successRate: "percent_scaled",
+  denominator: "go_denominator_USD_micros",
+  price: "subscription_USD_micros_per_month",
+  eraPrice: "subscription_USD_micros_per_month",
+};
+
 function scanAmounts(v: unknown, out: boolean[]): void {
   if (Array.isArray(v)) { for (const x of v) scanAmounts(x, out); return; }
   if (!isRecord(v)) return;
   if ("unit" in v && "value" in v) out.push(validAmount(v));
-  // Nested section envelopes must satisfy the same invariants.
-  if (v["v"] === 1 && "completeness" in v) out.push(validateViewEnvelope(v));
+  // Nested section envelopes must satisfy the same invariants
+  // (any envelope-shaped object, including a wrong major version).
+  if ("v" in v && "completeness" in v) out.push(validateViewEnvelope(v));
   // Count-typed fields are non-negative integer strings, never
-  // negative numbers or signed strings.
+  // negative numbers, signed strings, or null.
   for (const [key, value] of Object.entries(v)) {
-    if (COUNT_KEYS.has(key) && (typeof value === "string" || typeof value === "number")) {
+    if (COUNT_KEYS.has(key) && value !== undefined &&
+        (typeof value === "string" || typeof value === "number" || value === null)) {
       out.push(typeof value === "string" && SCALED_INT_RE.test(value));
+    }
+  }
+  // Amount fields have exactly one expected unit each (G1): a
+  // Percent in an ExactCost field (or vice versa) is invalid even
+  // though both are {unit,value} shapes.
+  for (const [key, value] of Object.entries(v)) {
+    const expected = FIELD_UNIT_EXPECTATIONS[key];
+    if (expected !== undefined && isRecord(value) && "unit" in value) {
+      out.push(value["unit"] === expected);
     }
   }
   // A fact line's rate must be denominated in the line's own unit.

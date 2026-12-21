@@ -122,7 +122,8 @@ export function loadConfig(path: string | undefined): ModeltallyConfig {
     }
     return parsed;
   } catch (err) {
-    // Generic message: never echo the config path into stderr/logs.
+    // Never echo the config path; inner validation messages are ours.
+    // (forms serve additionally maps these to one generic line.)
     throw new Error(
       `config: cannot parse: ${err instanceof Error ? err.message : String(err)}`,
     );

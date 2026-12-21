@@ -176,6 +176,8 @@ export interface StatusReadInputs {
   readonly residualPercentInvalid: boolean;
   /** listPricedFacts failed (e.g. corrupt exact amount): counts only. */
   readonly factsFailed: boolean;
+  /** Sections whose underlying read failed (isolated, never fatal). */
+  readonly failedSections: readonly string[];
   readonly catalogObservations: readonly CatalogObservationRow[];
   readonly interpretations: readonly InterpretationRow[];
   readonly residualObservations: readonly ResidualObservationRow[];
@@ -441,6 +443,10 @@ function unpricedCandidates(
   const limit =
     limitOption !== undefined && Number.isSafeInteger(limitOption) && limitOption > 0
       ? limitOption : 100_000;
+  // Fetch enough candidates to surface `limit` UNPRICED rows after
+  // priced exclusion (priced candidates can occupy at most
+  // pricedFacts.length slots), with one extra row to detect truncation.
+  const fetchCap = limit + pricedFacts.length + 1;
   const candidateRows = queryAll(
     tx,
     `SELECT r.revision_id, r.provider_id, r.model_id, r.device_id, r.time_created
@@ -453,10 +459,9 @@ function unpricedCandidates(
        SELECT 1 FROM src_message_revision newer
        WHERE newer.device_id = r.device_id AND newer.message_id = r.message_id
          AND newer.rowid > r.rowid)
-     ORDER BY r.time_created ASC, r.rowid ASC LIMIT ${limit + 1}`,
+     ORDER BY r.time_created ASC, r.rowid ASC LIMIT ${fetchCap}`,
   );
-  const truncated = candidateRows.length > limit;
-  const facts = candidateRows.slice(0, limit).flatMap((r) => {
+  const facts = candidateRows.flatMap((r) => {
     if (pricedRevisionIds.has(String(r["revision_id"]))) return [];
     const timestampMs = safeMs(r["time_created"]);
     if (timestampMs === undefined) return [];
@@ -469,7 +474,8 @@ function unpricedCandidates(
       timestampMs,
     }];
   });
-  return { facts, truncated };
+  const truncated = facts.length > limit || candidateRows.length >= fetchCap;
+  return { facts: facts.slice(0, limit), truncated };
 }
 
 export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort {
@@ -588,24 +594,40 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           ? { rawDataDays: options.retention.rawDataDays } : {}),
       };
       return current.database.transaction((tx): StatusReadInputs => {
+        // Per-section read isolation: a failing group marks only its
+        // own section(s) failed instead of throwing the whole read.
+        const failedSections = new Set<string>();
+        const guarded = <T,>(
+          names: string | readonly string[],
+          fn: () => T,
+          fallback: T,
+        ): T => {
+          try {
+            return fn();
+          } catch {
+            for (const n of typeof names === "string" ? [names] : names) failedSections.add(n);
+            return fallback;
+          }
+        };
         const deviceId = current.store.deviceId(tx);
         const { plans, invalidPlanVersionIds } = lenientPlans(tx);
         const ingestRow = deviceId !== undefined
-          ? tx.queryOne(
+          ? guarded("ingest", () => tx.queryOne(
               `SELECT cursor_rowid, updated_watermark_ms, last_full_resync_at, updated_at
                FROM ingest_state WHERE device_id = ?`,
               [deviceId],
               (row) => ({ ...row }) as AnyRow,
-            )
+            ), undefined)
           : undefined;
         // Residual observations with their windows (payload bytes and
         // payload_json contents never enter the projection).
+        let residualPercentInvalid = false;
+        const residualObservations: ResidualObservationRow[] = guarded("observations", () => {
         const windowRows = queryAll(
           tx,
           "SELECT observation_id, window_key, percent_scaled, resets_at, status FROM residual_window",
         );
         const windowsByObs = new Map<string, LatestResidualWindowRow[]>();
-        let residualPercentInvalid = false;
         for (const w of windowRows) {
           const obsId = String(w["observation_id"]);
           const list = windowsByObs.get(obsId) ?? [];
@@ -632,7 +654,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           } as LatestResidualWindowRow);
           windowsByObs.set(obsId, list);
         }
-        const residualObservations: ResidualObservationRow[] = queryAll(
+        return queryAll(
           tx,
           `SELECT id, account_scope, kind, observed_at, payload_json
            FROM residual_observation ORDER BY observed_at DESC, id DESC LIMIT 50`,
@@ -655,6 +677,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             windows: wins,
           }];
         });
+        }, [] as ResidualObservationRow[]);
         // Per-device activity aggregates (counts + first/last only).
         const deviceMap = new Map<string, {
           deviceId?: string; revisions: number; facts: number; outcomes: number; launches: number;
@@ -681,6 +704,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           if (l !== undefined) cur.lastActivityMs = cur.lastActivityMs === undefined ? l : Math.max(cur.lastActivityMs, l);
           deviceMap.set(key, cur);
         };
+        try {
         for (const r of queryAll(tx,
           "SELECT device_id, COUNT(*) AS c, MIN(created_at) AS f, MAX(created_at) AS l FROM src_message_revision GROUP BY device_id")) {
           bump(r["device_id"], "revisions", safeCount(r["c"]), r["f"], r["l"]);
@@ -697,6 +721,10 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         for (const r of queryAll(tx,
           "SELECT device_id, COUNT(*) AS c, MIN(launched_at) AS f, MAX(launched_at) AS l FROM launch GROUP BY device_id")) {
           bump(r["device_id"], "launches", safeCount(r["c"]), r["f"], r["l"]);
+        }
+        } catch {
+          failedSections.add("counts");
+          failedSections.add("identity");
         }
         const unpricedAgg = new Map<string, number>();
         // A corrupt fact row must not take down every status section:
@@ -722,19 +750,22 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         // its limit while invalid rows keep the kept list shorter.
         const tableCount = (table: string): number =>
           safeCount(queryAll(tx, `SELECT COUNT(*) AS c FROM ${table}`)[0]?.["c"]);
-        const truncated = {
+        const truncated = guarded(["observations", "retention", "launches"], () => ({
           catalogObservations: tableCount("observation") > 200,
           interpretations: tableCount("interpretation") > 200,
           residualObservations: tableCount("residual_observation") > 50,
           payloadBlobs: tableCount("payload_blob") > 200,
           launches: tableCount("launch") > 200,
-        };
+        }), {
+          catalogObservations: false, interpretations: false,
+          residualObservations: false, payloadBlobs: false, launches: false,
+        });
         return {
           deviceId: deviceId ?? undefined,
           plans,
           invalidPlanVersionIds,
-          trustedSnapshots: current.store.listSnapshots(tx),
-          archivedSnapshots: current.store.listArchivedSnapshots(tx),
+          trustedSnapshots: guarded("catalog", () => current.store.listSnapshots(tx), [] as CatalogSnapshot[]),
+          archivedSnapshots: guarded("catalog", () => current.store.listArchivedSnapshots(tx), [] as CatalogSnapshot[]),
           ingest: ingestRow === undefined ? undefined : {
             ...(safeMs(ingestRow["cursor_rowid"]) !== undefined
               ? { cursorRowid: safeMs(ingestRow["cursor_rowid"]) } : {}),
@@ -745,7 +776,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             ...(safeMs(ingestRow["updated_at"]) !== undefined
               ? { updatedAtMs: safeMs(ingestRow["updated_at"]) } : {}),
           },
-          catalogObservations: queryAll(tx,
+          catalogObservations: guarded("observations", () => queryAll(tx,
             `SELECT o.id, o.kind, o.source_kind, o.status, o.completeness, o.http_status,
                     o.observed_at, o.accepted_at, o.payload_blob_id,
                     (b.id IS NOT NULL) AS blob_exists,
@@ -769,8 +800,8 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             payloadPresent: Number(r["has_data"] ?? 0) !== 0,
             ...(safeMs(r["blob_expires_at"]) !== undefined
               ? { payloadExpiresAtMs: safeMs(r["blob_expires_at"]) } : {}),
-          })),
-          interpretations: queryAll(tx,
+          })), [] as CatalogObservationRow[]),
+          interpretations: guarded("observations", () => queryAll(tx,
             `SELECT id, observation_id, interpreter, interpreted_at,
                     inventory_status, prices_status, attributes_status
              FROM interpretation ORDER BY interpreted_at DESC, id DESC LIMIT 200`,
@@ -783,9 +814,9 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             ...(typeof r["inventory_status"] === "string" ? { inventoryStatus: r["inventory_status"] } : {}),
             ...(typeof r["prices_status"] === "string" ? { pricesStatus: r["prices_status"] } : {}),
             ...(typeof r["attributes_status"] === "string" ? { attributesStatus: r["attributes_status"] } : {}),
-          })),
+          })), [] as InterpretationRow[]),
           residualObservations,
-          payloadBlobs: queryAll(tx,
+          payloadBlobs: guarded("retention", () => queryAll(tx,
             `SELECT id, retention_expires_at, (data IS NOT NULL) AS has_data
              FROM payload_blob ORDER BY created_at DESC, id DESC LIMIT 200`,
           ).map((r) => ({
@@ -793,8 +824,8 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             ...(safeMs(r["retention_expires_at"]) !== undefined
               ? { expiresAtMs: safeMs(r["retention_expires_at"]) } : {}),
             present: Number(r["has_data"] ?? 0) !== 0,
-          })),
-          launches: queryAll(tx,
+          })), [] as StatusReadInputs["payloadBlobs"]),
+          launches: guarded("launches", () => queryAll(tx,
             `SELECT run_id, device_id, anchor, source, launched_at, heartbeat_at, closed_at, refresh_status
              FROM launch ORDER BY launched_at DESC, id DESC LIMIT 200`,
           ).map((r) => ({
@@ -806,13 +837,13 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
             ...(safeMs(r["heartbeat_at"]) !== undefined ? { heartbeatAtMs: safeMs(r["heartbeat_at"]) } : {}),
             ...(safeMs(r["closed_at"]) !== undefined ? { closedAtMs: safeMs(r["closed_at"]) } : {}),
             ...(typeof r["refresh_status"] === "string" ? { refreshStatus: r["refresh_status"] } : {}),
-          })),
-          normGenerations: queryAll(tx,
+          })), [] as LaunchRow[]),
+          normGenerations: guarded("generations", () => queryAll(tx,
             "SELECT norm_version AS stamp, COUNT(*) AS c FROM revision_norm GROUP BY norm_version ORDER BY stamp",
-          ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })),
-          priceGenerations: queryAll(tx,
+          ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })), [] as StatusReadInputs["normGenerations"]),
+          priceGenerations: guarded("generations", () => queryAll(tx,
             "SELECT algo_version AS stamp, COUNT(*) AS c FROM msg_cost GROUP BY algo_version ORDER BY stamp",
-          ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })),
+          ).map((r) => ({ stamp: String(r["stamp"]), rows: safeCount(r["c"]) })), [] as StatusReadInputs["priceGenerations"]),
           revisionsCount: safeCount(
             queryAll(tx, "SELECT COUNT(*) AS c FROM src_message_revision")[0]?.["c"]),
           facts: factsList,
@@ -827,6 +858,7 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
           unattributedActivity,
           truncated,
           residualPercentInvalid,
+          failedSections: [...failedSections],
           identityRaw: options.identityRaw,
           retentionSettings,
         };
@@ -939,22 +971,38 @@ export function openFormsReadPort(options: OpenFormsReadOptions): FormsReadPort 
         const cursor = deviceId !== undefined
           ? String(current.store.getIngestState(tx, deviceId)?.cursorRowid ?? 0)
           : "0";
+        // Devices from every population the export payload aggregates
+        // (revisions, outcomes, launches) — not revisions alone, so
+        // launch-only/outcome-only devices are not lost (G13).
         const deviceIds = queryAll(
           tx,
-          "SELECT DISTINCT device_id FROM src_message_revision LIMIT 1000",
+          `SELECT device_id FROM (
+             SELECT device_id FROM src_message_revision
+             UNION SELECT device_id FROM model_outcome
+             UNION SELECT device_id FROM launch
+           ) WHERE device_id IS NOT NULL AND device_id <> '' LIMIT 1000`,
         ).flatMap((r) => {
           const id = r["device_id"];
           return typeof id === "string" && id !== "" ? [id] : [];
         }).sort();
+        const hasUnattributed = queryAll(
+          tx,
+          `SELECT
+             (EXISTS(SELECT 1 FROM model_outcome WHERE device_id IS NULL OR device_id = '')
+              OR EXISTS(SELECT 1 FROM launch WHERE device_id IS NULL OR device_id = '')) AS e`,
+        ).some((r) => Number(r["e"] ?? 0) !== 0);
         return {
           ...(deviceId !== undefined ? { deviceId } : {}),
           cursor,
           payload,
-          devices: deviceIds.map((id) => ({
-            deviceId: id,
-            origin: (deviceId !== undefined && id === deviceId
-              ? "local" : "imported") as "local" | "imported",
-          })),
+          devices: [
+            ...deviceIds.map((id) => ({
+              deviceId: id,
+              origin: (deviceId !== undefined && id === deviceId
+                ? "local" : "imported") as "local" | "imported",
+            })),
+            ...(hasUnattributed ? [{ origin: "unknown" as const }] : []),
+          ],
         };
       });
     },

@@ -38,6 +38,20 @@ function stampOk(value: string, prefix: string): boolean {
   return new RegExp(`^${prefix}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).test(value);
 }
 
+/** Isolated per-section read failure: unknown + internal_error. */
+function sectionFailure(
+  nowMs: number,
+  inputs: StatusReadInputs,
+  name: string,
+  dimension: import("./contract.js").DimensionCode,
+): Section<never> | undefined {
+  if (!inputs.failedSections.includes(name)) return undefined;
+  return unknownSection<never>([makeUnknown(dimension, "request_failed")], {
+    ...opts(nowMs),
+    error: makeError("internal_error"),
+  });
+}
+
 function opts(nowMs: number, extra: Partial<EnvelopeOptions> = {}): EnvelopeOptions {
   return {
     asOfMs: nowMs,
@@ -79,6 +93,8 @@ function buildCatalogSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<StatusSectionMap["catalog"]> {
+  const failed = sectionFailure(nowMs, inputs, "catalog", "catalog");
+  if (failed !== undefined) return failed;
   const notices = [];
   const views: CatalogSnapshotView[] = [];
   const all: { snap: CatalogSnapshot; trust: CatalogSnapshotView["trustState"] }[] = [
@@ -158,6 +174,8 @@ function buildIdentitySection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<IdentityStatusData> {
+  const failed = sectionFailure(nowMs, inputs, "identity", "identity");
+  if (failed !== undefined) return failed;
   const identity = validateIdentityConfig(inputs.identityRaw, inputs.plans);
   const labels = identity.installationLabels;
   const devices: DeviceSeenView[] = [];
@@ -234,6 +252,8 @@ function buildIngestSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<IngestStatusData> {
+  const failed = sectionFailure(nowMs, inputs, "ingest", "ingest");
+  if (failed !== undefined) return failed;
   if (inputs.ingest === undefined) {
     return unknownSection([makeUnknown("ingest", "not_recorded")], opts(nowMs));
   }
@@ -268,6 +288,8 @@ function buildObservationsSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<ObservationsStatusData> {
+  const failed = sectionFailure(nowMs, inputs, "observations", "observations");
+  if (failed !== undefined) return failed;
   const blobById = new Map(inputs.payloadBlobs.map((b) => [b.id, b]));
   let skipped = 0;
   const catalogObservations: CatalogObservationView[] = [];
@@ -374,6 +396,8 @@ function buildRetentionSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<RetentionStatusData> {
+  const failed = sectionFailure(nowMs, inputs, "retention", "retention");
+  if (failed !== undefined) return failed;
   const s = inputs.retentionSettings;
   const expiries = inputs.payloadBlobs
     .filter((b) => isOpaqueId(b.id))
@@ -417,6 +441,8 @@ function buildLaunchesSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<LaunchesStatusData> {
+  const failed = sectionFailure(nowMs, inputs, "launches", "launches");
+  if (failed !== undefined) return failed;
   let skipped = 0;
   const launches = inputs.launches.flatMap((l) => {
     if (!isOpaqueId(l.runId)) { skipped++; return []; }
@@ -473,6 +499,8 @@ function buildGenerationsSection(
   nowMs: number,
   inputs: StatusReadInputs,
 ): Section<GenerationsStatusData> {
+  const failed = sectionFailure(nowMs, inputs, "generations", "generations");
+  if (failed !== undefined) return failed;
   let skipped = 0;
   const map = (
     rows: StatusReadInputs["normGenerations"], prefix: string,

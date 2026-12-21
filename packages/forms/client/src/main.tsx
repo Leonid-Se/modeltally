@@ -649,7 +649,7 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
         }}
       >
         <label for="card-asof">As of (catalog/privacy cutoff, local)
-          <input id="card-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+          <input id="card-asof" type="datetime-local" step="0.001" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
         </label>
         <label for="card-variant">Variant
           <input id="card-variant" type="text" value={variant()} onInput={(ev) => setVariant((ev.target as HTMLInputElement).value)} />
@@ -777,6 +777,8 @@ function ModelCardView(props: { readonly route: ParsedRoute; readonly env: ViewE
           <p>Ranking evidence only — not actionable advice while host eligibility is unreported.</p>
           <dl>
             <dt>Status</dt><dd>{data()?.recommendation.data?.status}</dd>
+            <dt>Demotion reasons (current, at read time)</dt>
+            <dd>{(data()?.recommendation.data?.demotionReasons ?? []).join(", ") || "none"}</dd>
             <dt>Success rate</dt>
             <dd><PercentText value={data()?.recommendation.data?.successRate} /></dd>
             <dt>Total (ranked sample)</dt><dd>{data()?.recommendation.data?.total}</dd>
@@ -878,7 +880,7 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
         }}
       >
         <label for="plan-asof">As of (local)
-          <input id="plan-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+          <input id="plan-asof" type="datetime-local" step="0.001" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
         </label>
         <label for="plan-provider">Provider
           <input id="plan-provider" type="text" value={provider()} onInput={(ev) => setProvider((ev.target as HTMLInputElement).value)} />
@@ -900,12 +902,14 @@ function PlanView(props: { readonly route: ParsedRoute; readonly env: ViewEnvelo
                 {e.toMs !== undefined ? <>{" to "}<TimeText ms={e.toMs} /></> : " (open-ended)"}
                 {e.price !== undefined ? ` — ${e.price.value} subscription_USD_micros_per_month` : ""}
                 {" — plan version "}<code>{e.planVersionId}</code>
-                <Show when={e.fromMs <= (props.env.generatedAtMs ?? e.fromMs)}>
+                <Show when={e.fromMs <= (props.env.generatedAtMs ?? e.fromMs) &&
+                    safeIsoMs(e.fromMs) !== null &&
+                    (e.toMs === undefined || safeIsoMs(e.toMs) !== null)}>
                   {" "}
                   <a href={buildHash(["spend"], {
                     provider: e.provider,
-                    from: new Date(e.fromMs).toISOString(),
-                    ...(e.toMs !== undefined ? { to: new Date(e.toMs).toISOString() } : {}),
+                    from: safeIsoMs(e.fromMs) as string,
+                    ...(e.toMs !== undefined ? { to: safeIsoMs(e.toMs) as string } : {}),
                   })}>Facts in spend</a>
                 </Show>
               </li>
@@ -1099,7 +1103,7 @@ function RulesView(props: { readonly route: ParsedRoute; readonly env: ViewEnvel
           <input id="rules-model" type="text" value={model()} onInput={(ev) => setModel((ev.target as HTMLInputElement).value)} />
         </label>
         <label for="rules-asof">As of (derived states, local)
-          <input id="rules-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+          <input id="rules-asof" type="datetime-local" step="0.001" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
         </label>
         <button type="submit">Apply filters</button>
       </form>
@@ -1115,7 +1119,12 @@ function RulesView(props: { readonly route: ParsedRoute; readonly env: ViewEnvel
             <tbody>
               {(data()?.items.data ?? []).map((r) => (
                 <tr>
-                  <td><a href={buildHash(["rules", r.id])}><code>{r.id}</code></a></td>
+                  <td>
+                    <a href={buildHash(["rules", r.id], {
+                      ...(props.route.query["asOf"] !== undefined
+                        ? { asOf: props.route.query["asOf"] as string } : {}),
+                    })}><code>{r.id}</code></a>
+                  </td>
                   <td>{r.category}</td>
                   <td>{r.storedStatus === "imported_unverified" ? "imported_unverified (unverified)" : r.storedStatus}</td>
                   <td><TriStateText value={r.derived.inEffect} /></td>
@@ -1433,6 +1442,7 @@ function QuotaView(props: { readonly env: ViewEnvelope<QuotaData> }) {
         <h2>Last observation</h2>
         <p>
           <a href={buildHash(["status"], { section: "catalog" })}>Catalog status and freshness</a>
+          {" — Host limits: No source in standalone v1 (persisted observations only)."}
         </p>
         <Show when={windows()?.data !== undefined} fallback={<EnvelopeMessages env={windows() ?? props.env} />}>
           <Show when={(windows()?.data ?? []).length > 0} fallback={
@@ -1571,7 +1581,7 @@ function TariffReportViewSection(props: {
           }}
         >
           <label for="tariff-asof">Tariff as of (local)
-            <input id="tariff-asof" type="datetime-local" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
+            <input id="tariff-asof" type="datetime-local" step="0.001" value={asOf()} onInput={(ev) => setAsOf((ev.target as HTMLInputElement).value)} />
           </label>
           <label for="tariff-clock">Clock
             <select id="tariff-clock" value={clock()} onChange={(ev) => setClock((ev.target as HTMLSelectElement).value)}>
@@ -1700,6 +1710,13 @@ function SpendDetailView(props: { readonly route: ParsedRoute; readonly section:
   );
 }
 
+/** ISO string for a millisecond value, or null when no valid Date
+ * exists for it (never throws like toISOString on invalid dates). */
+function safeIsoMs(ms: number): string | null {
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
 function isoToLocalInput(value: string | undefined): string {
   return value === undefined ? "" : isoToWallInput(value);
 }
@@ -1752,10 +1769,10 @@ function SpendFilters(props: { readonly route: ParsedRoute }) {
       }}
     >
       <label for="spend-from">From (message time, local)
-        <input id="spend-from" type="datetime-local" value={from()} onInput={(ev) => setFrom((ev.target as HTMLInputElement).value)} />
+        <input id="spend-from" type="datetime-local" step="0.001" value={from()} onInput={(ev) => setFrom((ev.target as HTMLInputElement).value)} />
       </label>
       <label for="spend-to">To (message time, local)
-        <input id="spend-to" type="datetime-local" value={to()} onInput={(ev) => setTo((ev.target as HTMLInputElement).value)} />
+        <input id="spend-to" type="datetime-local" step="0.001" value={to()} onInput={(ev) => setTo((ev.target as HTMLInputElement).value)} />
       </label>
       <label for="spend-provider">Provider
         <input id="spend-provider" type="text" value={provider()} onInput={(ev) => setProvider((ev.target as HTMLInputElement).value)} />
@@ -2002,6 +2019,7 @@ function TransferView(props: { readonly route: ParsedRoute; readonly env: ViewEn
               <dt>Schema version</dt><dd>{resultData()?.["schemaVersion"]}</dd>
               <dt>Source device</dt><dd><code>{resultData()?.["sourceDeviceId"]}</code></dd>
               <dt>Cursor</dt><dd>{resultData()?.["cursor"] ?? "unknown"}</dd>
+              <dt>Exported at</dt><dd><TimeOrUnknown ms={resultData()?.["exportedAtMs"]} /></dd>
             </dl>
             <Show when={((resultData()?.["counts"] ?? []) as AnyRecord[]).length > 0}>
               <table>

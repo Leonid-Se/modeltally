@@ -267,9 +267,16 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
         facts: windowFacts, snapshots: inputs.snapshots,
         tierKey: tierInfo.tier, plans: inputs.plans,
       });
-      const missing = windowFacts.filter((f) =>
+      const missingPriced = windowFacts.filter((f) =>
         f.providerId === "opencode-go" &&
         factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans) === undefined).length;
+      // Unpriced revisions in the window are missing contributors
+      // too: a computed side over priced facts alone is a subtotal.
+      const missingUnpriced = (inputs.unpricedFacts ?? []).filter((u) =>
+        u.providerId === "opencode-go" &&
+        u.timestampMs >= interval.startMs && u.timestampMs < interval.endMs &&
+        u.timestampMs <= cutoffMs).length;
+      const missing = missingPriced + missingUnpriced;
       return {
         percentScaled: windowPercentFromMonthlyShare(totalComputedShare(shares), spec.capPercent),
         contributors: shares.length,
@@ -285,13 +292,15 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
     const specByKey = new Map(specs.map((s) => [s.key, s]));
     const rows: ReconciliationRowView[] = [];
     let incomparable = false;
-    let anyMissing = false;
+    let anyMissing = inputs.unpricedTruncated === true;
     const residualKeys = new Set<string>();
     for (const row of inputs.residuals) {
       const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
       const key = safeProviderToken(row.windowKey);
       if (key === undefined) continue;
-      residualKeys.add(key);
+      // Only Go-scope residuals suppress the computed_only row for
+      // their key; another scope's same-named window must not hide it.
+      if (scope === "opencode-go") residualKeys.add(key);
       const reported = row.percentScaled !== undefined && row.percentScaled >= 0n && row.percentScaled <= FULL_SCALED
         ? row.percentScaled : undefined;
       const spec = specByKey.get(key);
@@ -301,8 +310,10 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       // and only facts recorded by then (never spend after it).
       const intervalAtObserved = spec !== undefined && isSafeMs(row.observedAtMs)
         ? windowInterval(spec, row.observedAtMs) : undefined;
-      const resetMatches = intervalAtObserved === undefined ||
-        row.resetsAtMs === undefined || row.resetsAtMs === intervalAtObserved.endMs;
+      // An absent reset confirms nothing: boundary match requires
+      // the stored reset to equal the grid window's end.
+      const resetMatches = intervalAtObserved !== undefined &&
+        row.resetsAtMs !== undefined && row.resetsAtMs === intervalAtObserved.endMs;
       const comparable = scope === "opencode-go" && spec !== undefined &&
         basis !== "all_history_no_plan" && intervalAtObserved !== undefined && resetMatches;
       let computedInfo: { percentScaled: bigint; contributors: number; missing: number } | undefined;
@@ -312,7 +323,7 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       }
       const hasComputed = comparable && computedInfo !== undefined && computedInfo.contributors > 0;
       const deltaReady = hasComputed && computedInfo !== undefined &&
-        computedInfo.missing === 0 && reported !== undefined;
+        computedInfo.missing === 0 && !inputs.unpricedTruncated && reported !== undefined;
       const interval = floorIntervalOf(row);
       rows.push({
         accountScope: scope,
@@ -525,19 +536,20 @@ export function buildSpendList(
         (sel.device === undefined || u.deviceId === sel.device));
   // Full facts whose quota share could not be computed (missing
   // denominator/snapshot) are disclosed, not silently share-less.
-  const shareMissing = filtered.some((f) => {
-    if (f.completeness !== "full") return false;
-    const provider = safeProviderToken(f.providerId);
-    const model = safeDisplayToken(f.modelId);
-    if (provider === undefined || model === undefined) return false;
-    return !shareByModel.has(`${provider}\u0000${model}`);
-  });
+  // Per-fact (not per-model-key): a model aggregate can hide one
+  // non-computable fact (fallback basis, missing snapshot or
+  // denominator) behind another fact's computable share.
+  const shareMissing = filtered.some((f) =>
+    f.completeness === "full" && f.providerId !== undefined && f.modelId !== undefined &&
+    factQuotaShareScaled(f, inputs.snapshots, tierInfo.tier, inputs.plans) === undefined);
 
   const devices = devicesInfo(
     [...filtered.map((f) => f.deviceId), ...filteredUnpriced.map((u) => u.deviceId)],
     inputs.deviceId,
   );
-  const provenance = provenanceForFacts(filtered, inputs.snapshots, inputs.deviceId);
+  // Provenance devices come from the same selected population as
+  // coverage (priced + unpriced), never priced facts alone (G13).
+  const provenance = { ...provenanceForFacts(filtered, inputs.snapshots, inputs.deviceId), devices: devices.entries };
   const data: SpendListData = {
     period: {
       clock: "message_time",
@@ -550,8 +562,11 @@ export function buildSpendList(
     groups,
     models,
   };
+  // Truncation of the unpriced population only breaks this
+  // selection when unpriced revisions are part of it (no basis filter).
+  const truncationInScope = inputs.unpricedTruncated && sel.basis === undefined;
   const unknowns = [];
-  if (partialFacts > 0 || filteredUnpriced.length > 0 || inputs.unpricedTruncated) {
+  if (partialFacts > 0 || filteredUnpriced.length > 0 || truncationInScope) {
     unknowns.push(makeUnknown("facts", "insufficient_evidence"));
   }
   if (invalidFacts) unknowns.push(makeUnknown("facts", "invalid_data"));
@@ -565,7 +580,7 @@ export function buildSpendList(
         devicesIncluded: devices.devicesIncluded,
         unattributed: devices.unattributed,
         complete: !devices.unattributed && filteredUnpriced.length === 0 &&
-          !inputs.unpricedTruncated,
+          !truncationInScope,
       },
       freshness: "not_applicable",
       notices: partialFacts > 0

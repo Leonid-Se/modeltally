@@ -1430,6 +1430,9 @@ interface ModelPrivacyView {
 }
 interface ModelRecommendationView {
   readonly status: "advise" | "shadow" | "denied";
+  // Current-policy demotions from the read-time recommendation only;
+  // the dated privacy section never carries them.
+  readonly demotionReasons: readonly string[];
   readonly successRate?: Percent;
   readonly total: Count;
   readonly outcomesSeen: Count;

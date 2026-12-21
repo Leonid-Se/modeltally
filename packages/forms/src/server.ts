@@ -587,6 +587,17 @@ function handleTransfer(
     ...opts,
     provenance: { sourceKinds: ["transfer_artifact"] as const },
   };
+  // Outer transfer envelopes carry the section's coverage/devices
+  // (export preview aggregates device-scoped payload rows, G13).
+  const withCoverage = (result: Section<unknown>) => ({
+    ...opts,
+    provenance: {
+      ...opts.provenance,
+      ...(result.provenance.devices !== undefined
+        ? { devices: result.provenance.devices } : {}),
+    },
+    ...(result.coverage !== undefined ? { coverage: result.coverage } : {}),
+  });
   if (selectors.kind === "summary") {
     const artifactsSection = knownSection(
       [...artifacts]
@@ -596,12 +607,12 @@ function handleTransfer(
     );
     const preview = exportPreview();
     const data = { artifacts: artifactsSection, exportPreview: preview };
-    return { status: 200, env: aggregateEnvelope(data, [artifactsSection, preview], opts) };
+    return { status: 200, env: aggregateEnvelope(data, [artifactsSection, preview], withCoverage(preview)) };
   }
   if (selectors.kind === "export") {
     const result = exportPreview();
     const data = { section: "export" as const, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
   }
   const kind = selectors.kind === "import" ? "envelope" : "report";
   const artifact = artifacts.find((a) => a.id === selectors.id && a.kind === kind);
@@ -614,14 +625,14 @@ function handleTransfer(
   if (artifact.errorCode !== undefined) {
     const result = artifactErrorSection(nowMs, selectors.id, artifact.errorCode);
     const data = { section: selectors.kind, id: selectors.id, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
   }
   if (kind === "envelope") {
     const result = artifact.preview !== undefined
       ? knownSection(artifact.preview, artifactOpts)
       : artifactErrorSection(nowMs, selectors.id, "artifact_invalid");
     const data = { section: "import" as const, id: selectors.id, result };
-    return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+    return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
   }
   const dropped = artifact.reportDroppedFields ?? 0;
   const report = artifact.report;
@@ -636,7 +647,7 @@ function handleTransfer(
         ? partialSection(report, [makeUnknown("report", "invalid_data")], artifactOpts)
         : knownSection(report, artifactOpts);
   const data = { section: "report" as const, id: selectors.id, result };
-  return { status: 200, env: aggregateEnvelope(data, [result], opts) };
+  return { status: 200, env: aggregateEnvelope(data, [result], withCoverage(result)) };
 }
 
 async function handleStatic(

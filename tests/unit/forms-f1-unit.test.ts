@@ -251,6 +251,61 @@ describe("reconciliation window binding (Sol major)", () => {
     assert.equal("computed" in (row ?? {}), false);
   });
 
+  test("unpriced revision inside the observed window blocks delta; after it does not; truncation is partial", () => {
+    const base = quotaInputs([qFact({})], [residual()]);
+    const withUnpriced = (ts: number) => ({
+      ...base,
+      unpricedFacts: [{ revisionId: "rev-uq", providerId: "opencode-go", modelId: "model-a", deviceId: "device-unit-1", timestampMs: ts }],
+    });
+    const before = buildQuota(NOW, withUnpriced(T0 + 2000));
+    const beforeRow = before.data?.reconciliation.data?.[0];
+    assert.equal(before.data?.reconciliation.completeness, "partial");
+    assert.equal("delta" in (beforeRow ?? {}), false);
+    assert.ok(before.data?.reconciliation.unknown?.some((u) => u.code === "share"));
+
+    const after = buildQuota(NOW, withUnpriced(T0 + 2 * 86_400_000));
+    assert.equal(after.data?.reconciliation.data?.[0]?.delta?.value, "0");
+
+    const truncated = buildQuota(NOW, { ...base, unpricedTruncated: true });
+    assert.equal(truncated.data?.reconciliation.completeness, "partial");
+    assert.equal("delta" in (truncated.data?.reconciliation.data?.[0] ?? {}), false);
+  });
+
+  test("one non-computable fact makes the model share partial (fallback basis)", () => {
+    const env = buildSpendList(NOW, {
+      facts: [
+        qFact({}),
+        qFact({
+          revisionId: "rev-fb", factId: "fact-fb000001", messageId: "msg-fb",
+          pricingBasis: "fallback_assumption", timestampMs: T0 + 2000,
+        }),
+      ],
+      snapshots: [goSnapshot], plans, residuals: [], deviceId: "device-unit-1",
+      unpricedFacts: [], unpricedTruncated: false,
+    }, { kind: "list", toMs: NOW });
+    const list = env.data !== undefined && "list" in env.data ? env.data.list : undefined;
+    assert.equal(list?.completeness, "partial");
+    assert.ok(list?.unknown?.some((u) => u.code === "share"));
+    // The computable fact's share is still shown as a subtotal share.
+    assert.equal(list?.data?.models[0]?.share?.value, "10000000");
+  });
+
+  test("spend provenance.devices matches coverage population incl. unpriced device", () => {
+    const env = buildSpendList(NOW, {
+      facts: [qFact({})],
+      snapshots: [goSnapshot], plans, residuals: [], deviceId: "device-unit-1",
+      unpricedFacts: [{
+        revisionId: "rev-u2", providerId: "opencode-go", modelId: "model-a",
+        deviceId: "device-unit-2", timestampMs: T0 + 5000,
+      }],
+      unpricedTruncated: false,
+    }, { kind: "list", toMs: NOW });
+    assert.ok(env.coverage?.devicesIncluded.includes("device-unit-2"));
+    const origins = new Map((env.provenance.devices ?? []).map((d) => [d.deviceId, d.origin]));
+    assert.equal(origins.get("device-unit-1"), "local");
+    assert.equal(origins.get("device-unit-2"), "imported");
+  });
+
   test("spend period with only unpriced revisions is partial, never known-empty", () => {
     const env = buildSpendList(NOW, {
       facts: [], snapshots: [], plans: [], residuals: [], deviceId: undefined,

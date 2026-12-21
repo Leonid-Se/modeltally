@@ -559,6 +559,28 @@ describe("forms CLI group rejects before opening any database (blocker)", () => 
     assert.equal(existsSync(missingDir), false);
   });
 
+  test("invalid launch flags are rejected before any server starts", () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const sourcePath = join(root, "opencode.db");
+    makeSidecar(sidecarPath);
+    makeSource(sourcePath);
+    const before = fileDigest(sidecarPath);
+    for (const extra of [
+      ["--port"],
+      ["--port=0x0"],
+      ["--port", "99999"],
+      ["--bogus-flag=1"],
+      ["--sidecar"],
+    ]) {
+      const r = runCli([
+        "forms", "serve", "--sidecar", sidecarPath, "--db", sourcePath, ...extra,
+      ]);
+      assert.equal(r.status, 1, extra.join(" "));
+      assert.deepEqual(fileDigest(sidecarPath), before, extra.join(" "));
+    }
+  });
+
   test("typo subcommand creates nothing and leaves an existing WAL sidecar untouched", () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

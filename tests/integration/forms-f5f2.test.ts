@@ -37,6 +37,9 @@ describe("F5 data status", () => {
       assert.equal(identity.installation.deviceId, DEVICE);
       assert.equal(identity.installation.localLabel, "laptop");
       assert.equal(identity.subscriptions[0].localLabel, "main-sub");
+      assert.ok(summary.env.data.identity.provenance.devices.some((d: any) =>
+        d.deviceId === DEVICE && d.origin === "local"));
+      assert.ok(summary.env.data.launches.coverage.devicesIncluded.includes(DEVICE));
       assert.deepEqual(summary.env.data.counts.data.populations.map((p: any) => p.code),
         ["revisions", "full_facts", "partial_facts", "unpriced_revisions", "pricing_attempts"]);
       assert.ok(summary.env.data.generations.data.priceGenerations
@@ -184,6 +187,8 @@ describe("F2 model list and card", () => {
       assert.ok(["advise", "shadow"].includes(rec.status));
       assert.equal(rec.manual, "2");
       assert.equal(rec.untaggedFailures, "1");
+      assert.ok(card.env.data.recommendation.provenance.devices.some((d: any) =>
+        d.deviceId === DEVICE && d.origin === "local"));
       const perDevice = card.env.data.perDeviceOutcomes.data;
       assert.equal(perDevice.length, 2);
       assert.ok(perDevice.some((d: any) => d.origin === "local" && d.successes === "2"));
@@ -259,8 +264,11 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
     const plain = await startForms(sidecarPath);
     try {
       const card = await getJson(plain.started.origin, "/api/v1/models/opencode-go/model-a");
-      assert.deepEqual(card.env.data.privacy.data.demotionReasons,
+      // Demotion reasons live on the current recommendation (read
+      // time), not inside the dated privacy classification.
+      assert.deepEqual(card.env.data.recommendation.data.demotionReasons,
         ["untagged_requires_explicit_default"]);
+      assert.deepEqual(card.env.data.privacy.data.demotionReasons, []);
 
       const beforeAll = await getJson(plain.started.origin,
         `/api/v1/models/opencode-go/model-a?asOf=${new Date(T0 - DAY).toISOString()}`);
@@ -497,6 +505,19 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
           anchor: "SECRET_ANCHOR_XYZ", source: "evil-source",
           launchedAtMs: T0, refreshStatus: "SECRET_REFRESH_XYZ",
         });
+        opened.store.insertInterpretation(tx, {
+          id: "interp-hostile", observationId: "obs-hostile-01",
+          interpreter: "SECRET_INTERP_XYZ", interpretedAtMs: T0 + 20,
+          inventoryStatus: "complete", pricesStatus: "complete",
+          attributesStatus: "complete",
+        });
+        opened.store.saveResidualObservation(tx, {
+          id: "res-hostile-01" as never, accountScope: "opencode-go",
+          kind: "SECRET_RESID_XYZ" as never, observedAtMs: T0,
+          payloadJson: JSON.stringify({
+            windows: [{ key: "monthly", percent: 1, status: "ok" }],
+          }),
+        });
       });
     } finally {
       opened.database.close();
@@ -518,6 +539,14 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       assert.equal("refreshStatus" in launch, false);
       assert.equal(launches.body.includes("SECRET_ANCHOR_XYZ"), false);
       assert.equal(launches.body.includes("SECRET_REFRESH_XYZ"), false);
+      const interp = obs.env.data.result.data.interpretations
+        .find((i: any) => i.id === "interp-hostile");
+      assert.equal(interp.interpreter, "unknown");
+      assert.equal(obs.body.includes("SECRET_INTERP_XYZ"), false);
+      const resid = obs.env.data.result.data.residualObservations
+        .find((r: any) => r.observationId === "res-hostile-01");
+      assert.equal(resid.kind, "unknown");
+      assert.equal(obs.body.includes("SECRET_RESID_XYZ"), false);
     } finally {
       await started.close();
       readPort.close();
@@ -646,6 +675,50 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
       const obs = r.env.data.result.data.catalogObservations
         .find((o: any) => o.id === "obs-blob-0001");
       assert.equal(obs.payloadState, "present");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
+  test("real retention eviction removes the blob and the link; state reads missing, not guessed evicted", async () => {
+    const root = tmpRoot();
+    const sidecarPath = join(root, "sidecar.db");
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.setDeviceId(tx, DEVICE);
+        const bytes = new TextEncoder().encode("evict-me");
+        const hash = createHash("sha256").update(bytes).digest("hex");
+        opened.store.insertPayloadBlob(tx, {
+          contentHash: hash, mediaType: "application/json", bytes,
+          createdAtMs: T0, retentionExpiresAtMs: T0 + 1000,
+        });
+        const blobId = tx.queryOne(
+          "SELECT id FROM payload_blob WHERE content_hash = ?",
+          [hash], (r: any) => String(r["id"]),
+        ) ?? "";
+        opened.store.insertObservation(tx, {
+          id: "obs-evict-0001", kind: "catalog", sourceKind: "go",
+          sourceUrl: "https://example.invalid/x",
+          observedAtMs: T0, acceptedAtMs: T0 + 10,
+          payloadBlobId: blobId,
+          status: "success", completeness: "complete",
+        });
+        // Real eviction path (not a manual UPDATE): deletes the blob
+        // row and nulls the observation link, after expiry.
+        opened.store.evictPayloadBlobs(tx, T0 + 2000);
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const r = await getJson(started.origin, "/api/v1/status?section=observations");
+      const obs = r.env.data.result.data.catalogObservations
+        .find((o: any) => o.id === "obs-evict-0001");
+      assert.ok(obs !== undefined, "observation row itself survives eviction");
+      assert.equal(obs.payloadState, "missing");
     } finally {
       await started.close();
       readPort.close();

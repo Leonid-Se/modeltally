@@ -491,6 +491,8 @@ export interface ModelPrivacyView {
 }
 export interface ModelRecommendationView {
   readonly status: "advise" | "shadow" | "denied";
+  /** Current-policy demotion reasons (closed codes), read-time only. */
+  readonly demotionReasons: readonly string[];
   readonly successRate?: Percent;
   readonly total: Count;
   readonly outcomesSeen: Count;

@@ -21,6 +21,8 @@ import type { PlanSelectors } from "./selectors.js";
 import {
   buildReportWindowSpecs, resolveReportTier,
 } from "../../../src/core/report-read.js";
+import { resolveCatalogModel } from "../../../src/core/catalog.js";
+import { catalogProviderIdFor } from "../../../src/core/policy.js";
 import { windowPace, type UsagePoint } from "../../../src/core/plan.js";
 import {
   comparePlanEras, computedModelShares, factQuotaShareScaled,
@@ -96,6 +98,7 @@ function buildPaceSection(
   devicesIncluded: readonly string[],
   unattributed: boolean,
   localDeviceId?: string,
+  unpricedTruncated = false,
 ): Section<WindowPaceView> {
   const paceOpts = (complete: boolean): EnvelopeOptions => ({
     asOfMs,
@@ -127,7 +130,7 @@ function buildPaceSection(
     // snapshot/denominator, partial, fallback) are missing
     // contributors, not zeros: an incomplete sum is unknown here,
     // never a known 0% and never exhaustion-bearing.
-    const missingInWindow = missingShareTimestamps.some((t) =>
+    const missingInWindow = unpricedTruncated || missingShareTimestamps.some((t) =>
       t >= pace.interval.startMs && t < pace.interval.endMs);
     if (missingInWindow) {
       return unknownSection(
@@ -370,7 +373,7 @@ export function buildPlan(
       basis: "plan" as const,
       planVersionId: coveringVersion.id,
       spec: view,
-      pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed, inputs.deviceId),
+      pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed, inputs.deviceId, inputs.unpricedTruncated),
     }));
     windowsSection = planSpecsInvalid
       ? partialSection(views, [makeUnknown("plan", "invalid_data")], sectionOpts())
@@ -400,7 +403,7 @@ export function buildPlan(
         observedAtMs: row.observedAtMs,
         spec: view,
         assumedFields: ["lengthMs", "capPercent"],
-        pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed, inputs.deviceId),
+        pace: buildPaceSection(nowMs, asOfMs, spec, usagePoints, missingShareTimestamps, coverageComplete, devicesIncluded, unattributed, inputs.deviceId, inputs.unpricedTruncated),
       });
     }
     windowsSection = views.length === 0
@@ -505,7 +508,14 @@ export function buildPlan(
       const tier = version?.tierKey ?? tierInfo.tier;
       const assumedTier = version === undefined && tierInfo.tierAssumed;
       const override = version?.denominatorsByModelUsdMicros?.[model];
-      if (override !== undefined && override > 0n) {
+      // factQuotaShareScaled requires the fact's own Go snapshot
+      // before any denominator (override included) can apply: with
+      // the snapshot missing, the override is recorded but NOT
+      // applied, so the row must not claim episode_override.
+      const factSnap = f.snapshotId !== undefined
+        ? snapshotsById.get(String(f.snapshotId)) : undefined;
+      const snapshotUsable = factSnap !== undefined && factSnap.sourceKind === "go";
+      if (override !== undefined && override > 0n && snapshotUsable) {
         addRow({
           provider, tier, model,
           denominator: { unit: "go_denominator_USD_micros", value: override.toString() },
@@ -514,10 +524,13 @@ export function buildPlan(
         });
         continue;
       }
-      const snap = f.snapshotId !== undefined ? snapshotsById.get(String(f.snapshotId)) : undefined;
-      const catalogModel = snap?.models.find((m) => m.providerId === provider && m.modelId === model);
+      const snap = factSnap;
+      // Same resolution as factQuotaShareScaled: alias/canonical ids
+      // resolve to the catalog model, never exact-match only.
+      const catalogModel = snap !== undefined
+        ? resolveCatalogModel(snap, catalogProviderIdFor(provider), model) : undefined;
       const usage = catalogModel?.goMonthlyUsageUsdMicros?.[tier];
-      if (usage !== undefined && usage > 0n && snap !== undefined) {
+      if (usage !== undefined && usage > 0n && snap !== undefined && snap.sourceKind === "go") {
         addRow({
           provider, tier, model,
           denominator: { unit: "go_denominator_USD_micros", value: usage.toString() },
@@ -556,7 +569,7 @@ export function buildPlan(
   // Eras: counterfactual shares are labelled comparison assumptions
   // and never feed the quota/window totals above.
   let hasCounterfactual = false;
-  let anyEraExcluded = false;
+  let anyEraExcluded = inputs.unpricedTruncated;
   const eraViews: EraRowView[] = [];
   try {
     const eraFacts = inputs.facts.flatMap((f) => {

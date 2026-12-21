@@ -484,6 +484,7 @@ function buildRecommendation(
   const { group, filtered } = lookup;
   const data: ModelRecommendationView = {
     status: group.status,
+    demotionReasons: [...lookup.demotionReasons],
     ...(group.total > 0 ? { successRate: percent(group.successRatePercentScaled) } : {}),
     total: countOf(group.total),
     outcomesSeen: countOf(group.outcomesSeen),
@@ -642,10 +643,10 @@ export function buildModelCard(
   // section and the privacy section's demotion reasons (closed
   // mapping of the core PrivacyInfo.reason codes).
   const lookup = lookupRecommendation(nowMs, inputs, provider, model, sel);
-  const privacy = buildPrivacy(
-    nowMs, asOfMs, inputs, provider, model, selected,
-    lookup.kind === "found" ? lookup.demotionReasons : [],
-  );
+  // Demotion reasons are read-time policy outcomes of the CURRENT
+  // recommendation, not of the dated privacy classification: the
+  // privacy section stays purely classifier+policy-level.
+  const privacy = buildPrivacy(nowMs, asOfMs, inputs, provider, model, selected, []);
   const hostAllowed = knownSection({ status: "unreported" as const }, opts(nowMs, nowMs, {
     provenance: { sourceKinds: ["sidecar"] },
   }));

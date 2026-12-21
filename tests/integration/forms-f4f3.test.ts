@@ -35,6 +35,7 @@ describe("F4 plan, windows and limits", () => {
       assert.equal(windows[0].pace.data, undefined);
       assert.ok(windows[0].pace.unknown.some((u: any) =>
         u.code === "share" && u.reason === "insufficient_evidence"));
+      assert.ok((windows[0].pace.provenance.devices ?? []).length >= 1);
       const denoms = plan.env.data.denominators.data;
       const denomA = denoms.find((r: any) => r.model === "model-a");
       assert.equal(denomA.source, "episode_override");
@@ -730,6 +731,12 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
           revisionId: "rev-p2", factId: "fact-p200001", messageId: "msg-p2",
           planVersionId: PV2, snapshotId: "snap-go-0002", timestampMs: T0 + 11 * DAY,
         }),
+        // Override episode but the fact's snapshot is gone: the
+        // override was recorded, never applied to any share.
+        unitFact({
+          revisionId: "rev-p3", factId: "fact-p300001", messageId: "msg-p3",
+          planVersionId: PV1, snapshotId: "snap-missing-9", timestampMs: T0 + 3000,
+        }),
       ],
       snapshots: [snap1, snap2],
       plans: plans2,
@@ -741,6 +748,10 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     const catalogRow = rows.find((r) => r.source === "catalog_snapshot");
     assert.equal(catalogRow?.denominator?.value, "3000000");
     assert.equal(catalogRow?.snapshotId, "snap-go-0002");
+    // The snapshot-less fact contributes a missing row, not a second
+    // (falsely "applied") override row.
+    assert.ok(rows.some((r) => r.source === "missing" && r.model === "model-a"));
+    assert.equal(rows.filter((r) => r.source === "episode_override").length, 1);
   });
 
   test("eras: rounded micros are never repackaged as exact; partial facts make eras partial", () => {
@@ -806,6 +817,23 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
         rule("rule-m4-new", "model-m4", { factorScaled: 20_000 }, {
           supersedes: "rule-m4-old", acceptedAtMs: T0 + 10 * DAY,
         });
+        // Overlapping scopes (Terra major 3): provider-wide vs
+        // model-specific, disjoint providers, and cross scopes.
+        const rawRule = (id: string, scope: unknown, factor: number) =>
+          opened.store.insertRuleAssertion(tx, {
+            id: id as never, category: "multiplier",
+            scopeJson: JSON.stringify(scope),
+            valueJson: JSON.stringify({ factorScaled: factor }),
+            effectiveFromMs: T0, recordedAtMs: T0, acceptedAtMs: T0 + 10,
+            ruleFormat: "modeltally.tariff-rule.v1", interpreterStamp: "test-v1",
+            evidenceJson: "[]", status: "active",
+          } as never);
+        rawRule("rule-m5-wide", { providerId: "prov-m5" }, 10_000);
+        rawRule("rule-m5-specific", { providerId: "prov-m5", modelId: "model-m5" }, 20_000);
+        rawRule("rule-m6-a", { providerId: "prov-a" }, 10_000);
+        rawRule("rule-m6-b", { providerId: "prov-b" }, 20_000);
+        rawRule("rule-m7-a", { providerId: "prov-m7", modelId: "model-m7" }, 10_000);
+        rawRule("rule-m7-b", { providerId: "prov-m7", sourceKind: "go" }, 20_000);
       });
     } finally {
       opened.database.close();
@@ -825,6 +853,12 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
       assert.equal(early.get("rule-m3-b")?.conflict, true);
       assert.equal(early.get("rule-m4-old")?.superseded, false);
       assert.equal(early.get("rule-m4-old")?.conflict, false);
+      assert.equal(early.get("rule-m5-wide")?.conflict, true);
+      assert.equal(early.get("rule-m5-specific")?.conflict, true);
+      assert.equal(early.get("rule-m6-a")?.conflict, false);
+      assert.equal(early.get("rule-m6-b")?.conflict, false);
+      assert.equal(early.get("rule-m7-a")?.conflict, true);
+      assert.equal(early.get("rule-m7-b")?.conflict, true);
       const late = await at(T0 + 20 * DAY);
       assert.equal(late.get("rule-m4-old")?.superseded, true);
       assert.equal(late.get("rule-m4-old")?.conflict, false);
@@ -883,8 +917,9 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
         });
         // Pre-fork duplicate revision: excluded by the fork guard.
         insertRevision("rev-fork", DEVICE, "msg-fork", "sess-fork", T0 + 2000);
-        // Genuinely unpriced latest revision on the second device.
+        // Genuinely unpriced latest revisions on the second device.
         insertRevision("rev-unpriced", DEVICE2, "msg-lonely", "sess-a", T0 + 3000);
+        insertRevision("rev-unpriced-2", DEVICE2, "msg-lonely-2", "sess-a", T0 + 4000);
       });
     } finally {
       opened.database.close();
@@ -892,7 +927,7 @@ describe("F4/F3 acceptance fixes (round 3)", () => {
     const port = openFormsReadPort({ sidecarPath, sourceConfigured: false });
     try {
       const inputs = port.planInputs();
-      assert.deepEqual(inputs.unpricedFacts.map((u) => u.timestampMs), [T0 + 3000]);
+      assert.deepEqual(inputs.unpricedFacts.map((u) => u.timestampMs), [T0 + 3000, T0 + 4000]);
       assert.equal(inputs.unpricedFacts[0]?.deviceId, DEVICE2);
       assert.equal(inputs.unpricedTruncated, false);
     } finally {
