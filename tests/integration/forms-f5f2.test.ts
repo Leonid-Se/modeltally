@@ -807,7 +807,7 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
     }
   });
 
-  test("arbitrary stored source_kind is skipped, never projected as a known source (blocker G4)", async () => {
+  test("invalid snapshot source kind is disclosed without projecting the raw value", async () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");
     seedMain(sidecarPath);
@@ -827,11 +827,19 @@ describe("F5/F2 acceptance fixes (round 3)", () => {
     try {
       const catalog = await getJson(started.origin, "/api/v1/status?section=catalog");
       assert.equal(catalog.status, 200);
+      assert.equal(catalog.env.data.result.completeness, "partial");
+      const invalid = [{ code: "catalog", reason: "invalid_data", messageKey: "unknown.invalid_data" }];
+      assert.deepEqual(catalog.env.data.result.unknown, invalid);
       assert.equal(catalog.body.includes("evil-kind-secret"), false);
       assert.equal(catalog.body.includes("snap-evil-001"), false);
       const detail = await getJson(started.origin,
         "/api/v1/status?section=catalog&id=snap-evil-001");
-      assert.equal(detail.status, 404);
+      assert.equal(detail.status, 200);
+      assert.equal(detail.env.completeness, "unknown");
+      assert.deepEqual(detail.env.unknown, invalid);
+      assert.equal("data" in detail.env, false);
+      assert.equal("error" in detail.env, false);
+      assert.equal(detail.body.includes("evil-kind-secret"), false);
     } finally {
       await started.close();
       readPort.close();

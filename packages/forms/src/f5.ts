@@ -154,7 +154,9 @@ export function buildCatalogDetailSection(
   const snap = trusted ?? archived;
   if (snap === undefined) return undefined;
   const view = snapshotView(snap, trusted !== undefined ? "trusted" : "archived", nowMs);
-  if (view === undefined) return undefined;
+  if (view === undefined) {
+    return unknownSection([makeUnknown("catalog", "invalid_data")], opts(nowMs));
+  }
   const notices = [
     ...(view.trustState === "archived"
       ? [makeNotice("snapshot_archived", "warning", { snapshotId: id })] : []),

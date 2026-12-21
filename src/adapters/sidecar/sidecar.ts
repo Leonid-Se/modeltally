@@ -2008,17 +2008,18 @@ export class SqliteSidecar implements SidecarStorePort, ObserverWritePort {
   }
 
   /**
-   * Latest residual observation per account scope, with its
+   * Latest provider-observed residual per account scope, with its
    * structured windows. Read-only forms input: the payload is
    * parsed here only to recover the provider percent (floor
    * evidence for integer percents); raw payload never leaves the
    * adapter through this shape beyond that numeric percent.
    */
-  listLatestResidualWindows(tx: StorageTransaction): LatestResidualWindowRow[] {
+  listLatestObservedResidualWindows(tx: StorageTransaction): LatestResidualWindowRow[] {
     const observations = this.all(
       tx,
       `SELECT id, account_scope, kind, observed_at, payload_json
-       FROM residual_observation ORDER BY observed_at DESC, id DESC`,
+       FROM residual_observation WHERE kind = 'observed'
+       ORDER BY observed_at DESC, id DESC`,
     );
     const latestByScope = new Map<string, AnyRow>();
     for (const row of observations) {

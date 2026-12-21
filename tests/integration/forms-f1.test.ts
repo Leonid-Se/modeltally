@@ -182,6 +182,43 @@ const FORBIDDEN = [
 ];
 
 describe("forms F1 quota", () => {
+  test("a newer estimate does not hide the latest provider observation", async () => {
+    const sidecarPath = join(tmpRoot(), "sidecar.db");
+    seedSidecar(sidecarPath);
+    const estimateId = createUlid(NOW - 1000, new Uint8Array(10).fill(6));
+    const opened = openSidecar(sidecarPath, { create: true });
+    try {
+      opened.database.transaction((tx) => {
+        opened.store.saveResidualObservation(tx, {
+          id: estimateId, accountScope: "opencode-go", kind: "estimated", observedAtMs: NOW - 1000,
+          payloadJson: JSON.stringify({
+            windows: [{ key: "monthly", percent: 80, resetsAtMs: NOW + 86_400_000, status: "ok" }],
+          }),
+        });
+      });
+    } finally {
+      opened.database.close();
+    }
+    const { started, readPort } = await startForms(sidecarPath);
+    try {
+      const { status, body, env } = await getJson(started.origin, "/api/v1/quota");
+      assert.equal(status, 200);
+      assert.equal(env.data.windows.completeness, "known");
+      const monthly = env.data.windows.data.find((w: any) =>
+        w.accountScope === "opencode-go" && w.windowKey === "monthly");
+      assert.equal(monthly?.observationId, OBS_ID);
+      assert.equal(body.includes(estimateId), false);
+
+      const observations = await getJson(started.origin, "/api/v1/status?section=observations");
+      const stored = observations.env.data.result.data.residualObservations.find((r: any) =>
+        r.observationId === estimateId);
+      assert.equal(stored?.kind, "estimated");
+    } finally {
+      await started.close();
+      readPort.close();
+    }
+  });
+
   test("stored residuals only: ok/unknown status mapping, floor interval only with evidence, provisional reconciliation without verdict", async () => {
     const root = tmpRoot();
     const sidecarPath = join(root, "sidecar.db");

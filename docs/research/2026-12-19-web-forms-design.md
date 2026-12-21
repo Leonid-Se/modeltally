@@ -383,7 +383,9 @@ and coverage of recorded usage through a chosen date.
 
 - Standalone v1 reads persisted `residual_observation` + `residual_window`
   (scope, used percent, reset, source status, observed time): show the latest
-  observation at its stored timestamp and keep history separately. Any
+  `observed` record per scope at its stored timestamp. Estimates do not
+  replace observations or feed quota reconciliation; F5 shows recorded
+  kinds in the diagnostic timeline. Any
   remaining bound is for that observation. `residual_window.status` is a
   free-form source string (`ok` in current data); the DTO maps only a
   recognized safe code and treats missing/unknown text as unknown status,
@@ -678,6 +680,9 @@ with captions; "estimated" always a word, not a color.
   associate observations to subscriptions merely by `account_scope`.
 - Catalog: snapshots with source kind, fetched/last seen, stored counts,
   trusted/archived (trust marker from `meta`, not exported), stale flags.
+  An existing snapshot with an unsupported stored source kind is omitted
+  from the partial list; requesting its detail gives `unknown` with
+  `invalid_data`. HTTP 404 means the selected snapshot does not exist.
 - Ingest: last state update, last full resync, cursor, watermark.
   Change flags are not stored (`change_json` is a source fingerprint,
   not a flag set) and are never projected: the field is omitted,
@@ -688,6 +693,9 @@ with captions; "estimated" always a word, not a color.
 - Retention: payload max size, TTL/budget/expiry, raw-data days,
   committed observer marker cap. Distinguish missing, evicted and never
   retained bytes only where the stored state can support the distinction.
+  Current storage does not record an eviction marker: retention removes
+  the blob and clears its link, and imports can contain only metadata.
+  Both cases show `missing`; an expiry timestamp alone does not prove eviction.
 - Launches: run id, anchor/source, refresh status, heartbeat, closed or not,
   covered/uncovered. `covered` is true on client launches and false on
   server launches; it is `null` when the launch source is unavailable
@@ -1243,7 +1251,9 @@ when they cut): outcomes 100_000 rows for ranking/per-device counts
 limit), unpriced revisions 100_000 candidates, and status lists of up
 to 200 rows per section (50 residual observations). Plan reads select
 at most one usable reset per supported window key for the requested
-scope and `asOf`, before applying any injected read bound. Model/provider/
+scope and `asOf`, before applying any injected read bound. The indexed lookup
+can scan older observations when usable resets are rare or absent; a
+fixed history cutoff could hide a usable reset. Model/provider/
 tier tokens reject empty, `.` and `..` slash segments, drive prefixes
 and URL schemes on both the client hash parser and the server.
 

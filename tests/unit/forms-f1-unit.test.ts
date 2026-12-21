@@ -419,21 +419,19 @@ describe("reconciliation usable observations (Sol major 1)", () => {
     ...overrides,
   });
 
-  test("estimated/unknown-status row is incomparable: no provisional, no delta, computed_only kept", () => {
+  test("an estimated residual is outside quota and leaves only the computed side", () => {
     const inputs: ReportInputs = {
       facts: [fact], snapshots: [snap], plans,
-      residuals: [residual({ kind: "estimated", status: "unknown" }) as never],
+      residuals: [residual({ kind: "estimated" }) as never],
       deviceId: "device-unit-1", unpricedFacts: [], unpricedTruncated: false,
     };
-    const recon = buildQuota(NOW, inputs).data?.reconciliation;
-    const rows = recon?.data ?? [];
-    const incomparable = rows.find((r) => r.status === "incomparable");
-    assert.ok(incomparable !== undefined);
-    assert.equal(incomparable.reported, undefined);
-    assert.equal(incomparable.delta, undefined);
-    assert.equal(incomparable.computed, undefined);
-    assert.ok(rows.some((r) => r.status === "computed_only" && r.computed !== undefined));
-    assert.deepEqual(buildQuota(NOW, inputs).data?.windows.data, []);
+    const quota = buildQuota(NOW, inputs).data;
+    assert.equal(quota?.windows.completeness, "known");
+    assert.deepEqual(quota?.windows.data, []);
+    assert.deepEqual(quota?.reconciliation.data?.map((row) => row.status), ["computed_only"]);
+    assert.ok(quota?.reconciliation.data?.[0]?.computed !== undefined);
+    const withoutEstimate = buildQuota(NOW, { ...inputs, residuals: [] }).data;
+    assert.deepEqual(quota, withoutEstimate);
   });
 
   test("reset-mismatched observed row does not suppress computed_only", () => {

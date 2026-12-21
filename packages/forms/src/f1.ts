@@ -182,11 +182,11 @@ function floorIntervalOf(row: LatestResidualWindowRow): { lower: bigint; upperEx
 }
 
 export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<QuotaData> {
+  const observedRows = inputs.residuals.filter((row) => row.kind === "observed");
   let skippedWindows = 0;
   const windowRows: ResidualWindowView[] = [];
   const notices = [];
-  for (const row of inputs.residuals) {
-    if (row.kind !== "observed") continue;
+  for (const row of observedRows) {
     // An unsafe stored scope is an opaque label we cannot echo: show
     // the row under a generic scope instead of leaking or dropping it.
     const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
@@ -229,12 +229,11 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
   // Reconciliation (computed side from stored facts; v1 provisional).
   const tierInfo = resolveReportTier(inputs.plans, undefined, nowMs);
   const resetsByKey: Record<string, number | undefined> = {};
-  for (const row of inputs.residuals) {
+  for (const row of observedRows) {
     // Derived Go window grids anchor only on USABLE provider
-    // observations: Go scope, kind observed, status ok. An
-    // estimated/unknown-status row must never supply the anchor,
-    // and a same-named windowKey from another scope neither.
-    if (row.accountScope !== "opencode-go" || row.kind !== "observed" ||
+    // observations: Go scope, status ok. A same-named window
+    // from another scope does not supply the anchor.
+    if (row.accountScope !== "opencode-go" ||
         row.status !== "ok" || !isOpaqueId(row.observationId) ||
         !isSafeMs(row.observedAtMs) || row.observedAtMs > nowMs) continue;
     const key = safeProviderToken(row.windowKey);
@@ -258,7 +257,7 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
     const { specs, basis } = buildReportWindowSpecs({
       version: tierInfo.version,
       resetsByKey,
-      hasProviderSnapshot: inputs.residuals.length > 0,
+      hasProviderSnapshot: observedRows.length > 0,
       nowMs,
     });
     const computedByKey = new Map<string, { percentScaled: bigint; contributors: number; missing: number }>();
@@ -302,7 +301,7 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
     let incomparable = false;
     let anyMissing = inputs.unpricedTruncated === true;
     const residualKeys = new Set<string>();
-    for (const row of inputs.residuals) {
+    for (const row of observedRows) {
       const scope = safeProviderToken(row.accountScope) ?? "unknown-scope";
       const key = safeProviderToken(row.windowKey);
       if (key === undefined) continue;
@@ -317,11 +316,9 @@ export function buildQuota(nowMs: number, inputs: ReportInputs): ViewEnvelope<Qu
       // the stored reset to equal the grid window's end.
       const resetMatches = intervalAtObserved !== undefined &&
         row.resetsAtMs !== undefined && row.resetsAtMs === intervalAtObserved.endMs;
-      // Only a usable provider observation (Go scope, observed
-      // kind, ok status) with a matching reset can be compared:
-      // estimated/unknown-status rows stay incomparable — shown
-      // separately, never provisional, never with a delta.
-      const observed = row.kind === "observed" && row.status === "ok" &&
+      // Unknown-status observations stay incomparable and never
+      // supply a reported percent or delta.
+      const observed = row.status === "ok" &&
         isOpaqueId(row.observationId) && isSafeMs(row.observedAtMs) && row.observedAtMs <= nowMs;
       const reported = observed && row.percentScaled !== undefined &&
         row.percentScaled >= 0n && row.percentScaled <= FULL_SCALED ? row.percentScaled : undefined;
